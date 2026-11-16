@@ -33,6 +33,7 @@ Rewritten lines (only 2, path configuration):
 Boundary asserts guard against judge-loop line drift before cloning.
 """
 from pathlib import Path
+import re
 
 HERE = Path(__file__).resolve().parent          # vidi-mine/tools
 ROOT = HERE.parents[1]                          # monorepo root
@@ -286,8 +287,14 @@ def main() -> None:
     tail_pos = out.find("网络环（mine_8b_net 新增段")
     assert out.find('update(b"norma', tail_pos) == -1, "norma domain update leaked into new segment"
     # hygiene: no internal archive paths anywhere in the generated product
-    for banned in ["技术验证/", "运营/", ".local/"]:
+    for banned in ["技术验证/", "运营/", ".local/", "分析/", "参考项目/",
+                   "E:\\github_project", "github_project"]:
         assert banned not in out, f"internal path leaked: {banned}"
+    # hygiene: no absolute machine paths (Windows drive letters, POSIX homes)
+    assert not re.search(r"[A-Za-z]:[\\/]{1,2}[A-Za-z0-9_]", out), \
+        "absolute machine path leaked into generated product"
+    assert "/home/" not in out and "/Users/" not in out, \
+        "absolute machine path leaked into generated product"
     print("clone integrity: all probes in place; domain substitution + hygiene checks passed")
 
 

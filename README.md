@@ -58,3 +58,7 @@ from `../vidi-kernels`. Weight packs and fixtures ship as release artifacts
 with `SHA256SUMS` manifests — never committed to git.
 
 Testnet tokens have no value.
+
+## License
+
+Apache-2.0 — see [`LICENSE`](LICENSE).
