@@ -1,0 +1,295 @@
+# -*- coding: utf-8 -*-
+"""
+gen_mine_8b_net.py — mine_8b_net.rs generator (mechanical enforcement of the
+program-of-programs discipline: this repo ships the generator AND its product;
+the miner source is never hand-edited).
+
+Clone source = ../../vidi-kernels/crates/kernels-wgsl/src/bin/mine_8b.rs
+               (frozen judge-loop base, zero modifications).
+Tail input   = mine_8b_net_tail.rs (this directory; a fragment by design —
+               it completes main() and adds the network loop; it is NOT
+               compiled standalone and has no imports of its own).
+Output       = ../crates/vidi-mine/src/bin/mine_8b_net.rs (testnet miner bin).
+
+Assembly rules:
+  [header] + mine_8b.rs lines 2..=1417 (judge loop verbatim: WGSL / kernels /
+  pipeline primitives / pow_seed / chacha20 / draws_bytes / SMP1 sampler
+  family) + main() opening clone segment (manifest / gains / embed constants /
+  fx constants gate / device / pipelines / buffers / stage wrappers,
+  fixture-only lines excluded) + tail (network loop + forward closure +
+  domain-string substitution notes).
+
+Excluded lines (fixture-only, not needed by the network loop):
+  1446-1458  fixture_ids / exp_tape / exp_logits_full (U4 anchors, skips the
+             471MB logits.bin read)
+  1465       prompts.bin read (net prompts all come from pow2)
+  1484-1494  M8_OUT / units load / units print
+
+Rewritten lines (only 2, path configuration):
+  1419  pack dir      -> TN_PACK_DIR env (fallback points into vidi-kernels
+                         vectors via a monorepo-relative path)
+  1461  fixtures dir  -> TN_U4DIR env (same scheme)
+
+Boundary asserts guard against judge-loop line drift before cloning.
+"""
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent          # vidi-mine/tools
+ROOT = HERE.parents[1]                          # monorepo root
+SRC = ROOT / "vidi-kernels" / "crates" / "kernels-wgsl" / "src" / "bin" / "mine_8b.rs"
+TAIL = HERE / "mine_8b_net_tail.rs"
+OUT = ROOT / "vidi-mine" / "crates" / "vidi-mine" / "src" / "bin" / "mine_8b_net.rs"
+
+HEADER = """\
+//! [mine_8b_net — 测试网 v0 矿工（mine_8b.rs 程序化克隆 + 网络环）；克隆纪律：本文件由
+//! tools/gen_mine_8b_net.py 从冻结判定环件 mine_8b.rs（vidi-kernels 仓）机械组装——
+//! 2..=1417 行逐字 + main() 开头挑选克隆，域串替换逐处注记于尾段，冻结件本体零改动。
+//! 环境变量：TN_PACK_DIR / TN_U4DIR / TN_NODE_RPC / TN_MINER_RPC / TN_MINER_ID /
+//! TN_KEY / TN_STOP_FILE。]
+"""
+
+def main() -> None:
+    lines = SRC.read_text(encoding="utf-8").splitlines(keepends=True)
+    tail = TAIL.read_text(encoding="utf-8")
+
+    def seg(a: int, b: int) -> str:
+        return "".join(lines[a - 1 : b])  # 1-indexed inclusive
+
+    # boundary asserts (protect against judge-loop line drift before cloning)
+    assert lines[1417].startswith("fn main()"), f"line 1418 = {lines[1417]!r}"
+    assert lines[1229].startswith("fn pow_seed"), f"line 1230 = {lines[1229]!r}"
+    assert lines[1374].startswith("fn sampler"), f"line 1375 = {lines[1374]!r}"
+    assert lines[1415].rstrip() == "}", f"line 1416 = {lines[1415]!r}"
+    assert "let dir = PathBuf" in lines[1418], f"line 1419 = {lines[1418]!r}"
+    assert "u4dir" in lines[1460], f"line 1461 = {lines[1460]!r}"
+    assert "prompts_bin = read" in lines[1464], f"line 1465 = {lines[1464]!r}"
+    assert "out_path" in lines[1483], f"line 1484 = {lines[1483]!r}"
+    assert lines[1494].strip().startswith("// ---- 常量"), f"line 1495 = {lines[1494]!r}"
+    assert "let mut x0_bytes" in lines[1870], f"line 1871 = {lines[1870]!r}"
+    assert "log2e_b" in lines[1976], f"line 1977 = {lines[1976]!r}"
+
+    # rewrite 1419 (pack dir) and 1461 (fixtures dir) as env-configurable,
+    # with monorepo-relative fallbacks resolvable from this crate's manifest
+    line_1419 = lines[1418].replace(
+        'let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../vectors/p0-8b");',
+        'let dir = PathBuf::from(std::env::var("TN_PACK_DIR")\n'
+        '        .unwrap_or_else(|_| format!("{}/../../../vidi-kernels/vectors/p0-8b", env!("CARGO_MANIFEST_DIR"))));',
+    )
+    assert line_1419 != lines[1418], "1419 rewrite missed"
+    line_1461 = lines[1460].replace(
+        'let u4dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../vectors/u4-mining");',
+        'let u4dir = PathBuf::from(std::env::var("TN_U4DIR")\n'
+        '        .unwrap_or_else(|_| format!("{}/../../../vidi-kernels/vectors/u4-mining", env!("CARGO_MANIFEST_DIR"))));',
+    )
+    assert line_1461 != lines[1460], "1461 rewrite missed"
+
+    parts = [
+        HEADER,
+        seg(2, 1417),                      # doc tail line + WGSL/judge loop verbatim (skips original line 1)
+        "fn main() {\n",
+        line_1419,
+        seg(1420, 1445),                   # manifest/config/gains/w8/s
+        seg(1459, 1460),                   # u4dir comment context
+        line_1461,
+        seg(1462, 1464),                   # mfix parse
+        seg(1466, 1483),                   # constants -> max_n
+        seg(1495, 1977),                   # constants/device/pipelines/buffers/stage wrappers (through log2e_b)
+        tail,
+    ]
+    out = "".join(parts)
+    # 221 no-ReBAR compatibility rewrite (net clone only; frozen base untouched):
+    # mapped_at_creation on huge buffers needs resizable-BAR headroom (221 = BAR
+    # 256MB), so staging is driven with explicit MAP_WRITE staging + queue writes;
+    # the bytes entering VRAM stay bit-identical, forward semantics unchanged.
+    STORAGE_BUF_OLD = """    fn storage_buf(device: &wgpu::Device, bytes: &[u8], extra: wgpu::BufferUsages) -> wgpu::Buffer {
+        let b = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (bytes.len() as u64).max(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
+            mapped_at_creation: true,
+        });
+        if !bytes.is_empty() {
+            b.slice(..).get_mapped_range_mut()[..bytes.len()].copy_from_slice(bytes);
+        }
+        b.unmap();
+        b
+    }"""
+    STORAGE_BUF_NEW = """    // 【221 no-ReBAR 兼容改写 v5（net 克隆专用）】write_buffer 的内部 staging 由
+    // gpu-alloc 偏好落在 BAR1（256MB/空闲 ~29MB，dwm 波动下 4MB 也可能瞬时不足 →
+    // 硬 panic 不可恢复）。改为显式 MAP staging：4MB MAP_WRITE 缓冲 map_async+memcpy
+    // +unmap + copy_buffer_to_buffer + Wait 提交；map 失败在回调内可恢复（重试 5 次）。
+    // 进入 VRAM 的字节逐位不变，前向语义不变。
+    let bar1_write = |device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::Buffer, offset: u64, chunk: &[u8]| {
+        let st = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: chunk.len() as u64,
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let mut mapped = false;
+        for _ in 0..5 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let s = st.slice(..chunk.len() as u64);
+            s.map_async(wgpu::MapMode::Write, move |r| {
+                tx.send(r).unwrap();
+            });
+            device.poll(wgpu::Maintain::Wait);
+            if rx.recv().unwrap().is_ok() {
+                s.get_mapped_range_mut()[..chunk.len()].copy_from_slice(chunk);
+                drop(s.get_mapped_range_mut());
+                st.unmap();
+                mapped = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert!(mapped, "BAR1 map 重试耗尽");
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        enc.copy_buffer_to_buffer(&st, 0, target, offset, chunk.len() as u64);
+        queue.submit(Some(enc.finish()));
+        device.poll(wgpu::Maintain::Wait);
+        drop(st);
+    };
+    let storage_buf = |device: &wgpu::Device, bytes: &[u8], extra: wgpu::BufferUsages| -> wgpu::Buffer {
+        let b = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (bytes.len() as u64).max(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
+            mapped_at_creation: false,
+        });
+        const CHUNK: usize = 4 * 1024 * 1024;
+        for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
+            bar1_write(device, &queue, &b, (i * CHUNK) as u64, chunk);
+        }
+        b
+    };"""
+    assert STORAGE_BUF_OLD in out, "storage_buf pattern missed (clone drift)"
+    out = out.replace(STORAGE_BUF_OLD, STORAGE_BUF_NEW)
+
+    READBACK_OLD = """    fn readback(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, size: u64) -> Vec<u8> {
+        let rb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        enc.copy_buffer_to_buffer(b, 0, &rb, 0, size);
+        queue.submit(Some(enc.finish()));
+        let s = rb.slice(..);
+        let (t, r) = std::sync::mpsc::channel();
+        s.map_async(wgpu::MapMode::Read, move |res| {
+            t.send(res).unwrap();
+        });
+        let _ = device.poll(wgpu::Maintain::Wait);
+        r.recv().unwrap().expect("map");
+        let out = s.get_mapped_range().to_vec();
+        drop(s.get_mapped_range());
+        rb.unmap();
+        out
+    }"""
+    READBACK_NEW = """    // 【221 no-ReBAR 兼容改写 v7（net 克隆专用）】自适应分块回读：32MB 起步（快机
+    // 少块数低开销）；MAP 被拒（BAR1 受限）→ 丢弃 cand 重建折半（无跨尝试 map 状态），
+    // 下限 4MB。单轮 Wait（map 请求→copy→submit→poll 一次双达）。字节逐位不变。
+    fn readback_at(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, src: u64, size: u64) -> Vec<u8> {
+        let mut chunk_size: u64 = 32 * 1024 * 1024;
+        let mut out = Vec::with_capacity(size as usize);
+        let mut off: u64 = 0;
+        while off < size {
+            let mut len = chunk_size.min(size - off);
+            let rb;
+            let mut mapped = false;
+            loop {
+                let cand = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: None,
+                    size: chunk_size,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                enc.copy_buffer_to_buffer(b, src + off, &cand, 0, len);
+                queue.submit(Some(enc.finish()));
+                let s = cand.slice(..len);
+                let (t, r) = std::sync::mpsc::channel();
+                s.map_async(wgpu::MapMode::Read, move |res| {
+                    t.send(res).unwrap();
+                });
+                let _ = device.poll(wgpu::Maintain::Wait);
+                if r.recv().unwrap().is_ok() {
+                    rb = cand;
+                    mapped = true;
+                    break;
+                }
+                // MAP 被拒（BAR1 空闲不足）→ cand 带旧 map 状态整体丢弃，折半重建
+                drop(cand);
+                if chunk_size > 4 * 1024 * 1024 {
+                    chunk_size /= 2;
+                    len = chunk_size.min(size - off);
+                    continue;
+                }
+                panic!("BAR1 read map 重试耗尽");
+            }
+            let _ = mapped;
+            let s = rb.slice(..len);
+            out.extend_from_slice(&s.get_mapped_range()[..len as usize]);
+            drop(s.get_mapped_range());
+            rb.unmap();
+            drop(rb);
+            off += len;
+        }
+        out
+    }
+    fn readback(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, size: u64) -> Vec<u8> {
+        readback_at(device, queue, b, 0, size)
+    }
+"""
+    assert READBACK_OLD in out, "readback pattern missed (clone drift)"
+    out = out.replace(READBACK_OLD, READBACK_NEW)
+
+    READBACK_R_OLD = """    fn readback_range(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, offset: u64, size: u64) -> Vec<u8> {
+        let rb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        enc.copy_buffer_to_buffer(b, offset, &rb, 0, size);
+        queue.submit(Some(enc.finish()));
+        let s = rb.slice(..);
+        let (t, r) = std::sync::mpsc::channel();
+        s.map_async(wgpu::MapMode::Read, move |res| {
+            t.send(res).unwrap();
+        });
+        let _ = device.poll(wgpu::Maintain::Wait);
+        r.recv().unwrap().expect("map");
+        let out = s.get_mapped_range().to_vec();
+        drop(s.get_mapped_range());
+        rb.unmap();
+        out
+    }"""
+    READBACK_R_NEW = """    // 【221 no-ReBAR 兼容改写（net 克隆专用）】定点回读 = readback_at 别名
+    fn readback_range(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, offset: u64, size: u64) -> Vec<u8> {
+        readback_at(device, queue, b, offset, size)
+    }"""
+    assert READBACK_R_OLD in out, "readback_range pattern missed (clone drift)"
+    out = out.replace(READBACK_R_OLD, READBACK_R_NEW)
+
+    OUT.write_text(out, encoding="utf-8")
+    print(f"mine_8b_net.rs generated: {len(out.splitlines())} lines")
+    # clone integrity spot checks: WGSL constants and key judge-loop fns in place
+    for probe in ["fn rne_f64", "fn pow_seed(", "fn chacha20_block(", "fn draws_bytes(",
+                  "fn smp1_rne_shift", "fn sampler(", "fn consume(", "let mut embed_x0",
+                  "vidi/test/v0/pow/seed/v1", "vidi/test/v0/draws/v1", "vidi/test/v0/fx/v1|"]:
+        assert probe in out, f"clone integrity: {probe} missing"
+    # frozen norma domain strings must not appear in the new network-loop segment
+    tail_pos = out.find("网络环（mine_8b_net 新增段")
+    assert out.find('update(b"norma', tail_pos) == -1, "norma domain update leaked into new segment"
+    # hygiene: no internal archive paths anywhere in the generated product
+    for banned in ["技术验证/", "运营/", ".local/"]:
+        assert banned not in out, f"internal path leaked: {banned}"
+    print("clone integrity: all probes in place; domain substitution + hygiene checks passed")
+
+
+if __name__ == "__main__":
+    main()

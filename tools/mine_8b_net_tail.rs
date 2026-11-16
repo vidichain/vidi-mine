@@ -1,0 +1,537 @@
+
+    // =========================================================================
+    // ===== 网络环（mine_8b_net 新增段；克隆纪律见 gen_mine_8b_net.py（tools/ 同目录））=====
+    // 判定环语义 = 上方克隆段逐字（sampler/consume/draws_bytes/chacha20_block/
+    // embed_x0/q16/gemm/层循环），仅以下域串替换（逐处注记）：
+    //   pow_seed:  b"norma/pow/seed/v1" → b"vidi/test/v0/pow/seed/v1"（pow_seed_test_net）
+    //   draws 域:  b"norma/draws/v1"    → b"vidi/test/v0/draws/v1"   （调用处）
+    //   fx 前缀:   b"norma/fx/v1|"      → b"vidi/test/v0/fx/v1|"     （logits/pow 两处）
+    //   pow tag:   b"norma/pow/v1|"     → b"vidi/test/v0/pow/v1|"    （tag 组装处）
+    // prompt 生成 = pow2-pcg64::prompt_from_seed（G1 门 110/110 位精确，PCG64 Rust 移植）。
+    // =========================================================================
+    use std::io::Write as _;
+    use std::io::BufRead as _;
+
+    /// 【域串替换注记】mine_8b.rs:1230 `pow_seed` 测试网形态包装：域串
+    /// b"norma/pow/seed/v1" → b"vidi/test/v0/pow/seed/v1"，其余逐字。
+    fn pow_seed_test_net(prev: &[u8], miner: &[u8], nonce: u64, height: u64) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"vidi/test/v0/pow/seed/v1");
+        h.update(prev);
+        h.update(miner);
+        h.update(nonce.to_le_bytes());
+        h.update(&[0u8; 32]); // tx_root（v0 无 tx）
+        h.update(height.to_le_bytes());
+        h.finalize().into()
+    }
+
+    fn host_name() -> String {
+        std::env::var("TN_MINER_ID")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "unknown".into())
+    }
+
+    // v0.1: 矿工密钥（TN_KEY → 4032B 私钥文件；缺文件自动生成）
+    let key_path = std::path::PathBuf::from(
+        std::env::var("TN_KEY").unwrap_or_else(|_| "miner.key".into()),
+    );
+    let (miner_sk, miner_pk_bytes, miner_hex32, _addr_v1) = if key_path.exists() {
+        let sk = tnet_core::keys::sk_load(&key_path).expect("读取密钥失败");
+        let (addr_v1, pk) = tnet_core::keys::addr_of_sk(&sk).expect("私钥解析失败");
+        let h = Sha256::digest(&pk);
+        let m32: String = h.iter().take(32).map(|b| format!("{b:02x}")).collect();
+        (sk, pk, m32, addr_v1)
+    } else {
+        let seed = tnet_core::keys::seed_random();
+        let seed32: [u8; 32] = seed.try_into().expect("seed 长度");
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&seed32);
+        tnet_core::keys::bytes_save(&key_path, &sk).expect("写密钥失败");
+        let (addr_v1, pk) = tnet_core::keys::addr_of_sk(&sk).expect("私钥解析失败");
+        let h = Sha256::digest(&pk);
+        let m32: String = h.iter().take(32).map(|b| format!("{b:02x}")).collect();
+        (sk, pk, m32, addr_v1)
+    };
+    let miner_pk_hex = hexs(&miner_pk_bytes);
+    let miner_id: [u8; 32] = {
+        let mut a = [0u8; 32];
+        for i in 0..32 {
+            a[i] = u8::from_str_radix(&miner_hex32[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        a
+    };
+
+    let node_rpc = std::env::var("TN_NODE_RPC").unwrap_or_else(|_| "127.0.0.1:9111".into());
+    let miner_rpc_listen =
+        std::env::var("TN_MINER_RPC").unwrap_or_else(|_| "127.0.0.1:9121".into());
+    let miner_hex: String = miner_hex32.clone();
+    println!("M8NET miner={miner_hex}(v1:{_addr_v1}) node={node_rpc} host={}", host_name());
+
+    // untied lm 键 fail-closed 解析（mine_8b.rs:2287 语义；tied→embed / untied→lm_head.weight）
+    let lm_wname: &'static str = if man["tied"].as_bool().unwrap_or(false) {
+        "model.embed_tokens.weight"
+    } else {
+        "lm_head.weight"
+    };
+
+    // ---- verify RPC 服务线程（节点收远端块时经此请求本机 GPU 全重算；G4 门核心）。
+    // 作业排队，主环 GPU 空档处理（12G 单上下文纪律：挖矿与验证串行）。
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<(
+        [u8; 32],
+        u64,
+        u64,
+        [u8; 32],
+        std::sync::mpsc::Sender<String>,
+    )>();
+    {
+        let l = std::net::TcpListener::bind(&miner_rpc_listen).expect("bind miner verify rpc");
+        std::thread::spawn(move || {
+            for st in l.incoming() {
+                let Ok(s) = st else { continue };
+                let job_tx = job_tx.clone();
+                std::thread::spawn(move || {
+                    let mut w = match s.try_clone() {
+                        Ok(w) => w,
+                        Err(_) => return,
+                    };
+                    let mut r = std::io::BufReader::new(s);
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let v: serde_json::Value = match serde_json::from_str(line.trim()) {
+                        Ok(v) => v,
+                        Err(_) => return,
+                    };
+                    let Some(vin) = v.get("verify") else { return };
+                    let seed_b = hexb_v(vin["seed"].as_str().unwrap_or(""));
+                    let miner_b = hexb_v(vin["miner"].as_str().unwrap_or(""));
+                    if seed_b.len() != 32 || miner_b.len() != 32 {
+                        return;
+                    }
+                    let mut seed_a = [0u8; 32];
+                    seed_a.copy_from_slice(&seed_b);
+                    let mut miner_a = [0u8; 32];
+                    miner_a.copy_from_slice(&miner_b);
+                    let (back, rx) = std::sync::mpsc::channel::<String>();
+                    let _ = job_tx.send((
+                        seed_a,
+                        vin["nonce"].as_u64().unwrap_or(0),
+                        vin["height"].as_u64().unwrap_or(0),
+                        miner_a,
+                        back,
+                    ));
+                    if let Ok(resp) = rx.recv_timeout(std::time::Duration::from_secs(590)) {
+                        let _ = w.write_all(resp.as_bytes());
+                    }
+                });
+            }
+        });
+    }
+
+    // ---- 单元前向闭包（克隆段层循环原语；挖矿与 GPU 全重算 verify 共用同一路径）
+    let mut forward_unit = |seed: &[u8; 32],
+         dr: &[u8],
+         prompt: Vec<i64>|
+         -> Result<(Vec<i64>, String), String> {
+        let mut seq: Vec<i64> = prompt;
+        let mut toks: Vec<i64> = Vec::new();
+        let mut logits_digest = String::new();
+        for step in 0..(4 + 1) {
+            let n = seq.len(); // n_run 遮蔽 (384..388); 克隆段层循环适用
+            embed_x0(&seq, &mut x0_bytes);
+            // 【221 no-ReBAR 兼容 v5】x0 12.7MB 走 bar1_write（MAP staging + 可重试）
+            const EMB_CHUNK: usize = 4 * 1024 * 1024;
+            for (i, chunk) in x0_bytes.chunks(EMB_CHUNK).enumerate() {
+                bar1_write(&device, &queue, &x_b, (i * EMB_CHUNK) as u64, chunk);
+            }
+            let idb: Vec<u8> = seq.iter().flat_map(|v| (*v as i32).to_le_bytes()).collect();
+            queue.write_buffer(&idsb, 0, &idb);
+            for li in 0..layers {
+                let pfx = format!("model.layers.{li}.");
+                {
+                    let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
+                    let gb = gain_bufs.get(&(pfx.clone() + "input_layernorm.weight")).unwrap();
+                    if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
+                }
+                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b);
+                for (wname, outb, rows) in [
+                    (pfx.clone() + "self_attn.q_proj.weight", &q_raw_b, qdim),
+                    (pfx.clone() + "self_attn.k_proj.weight", &k_raw_b, kvdim),
+                    (pfx.clone() + "self_attn.v_proj.weight", &v_b, kvdim),
+                ] {
+                    gemm(&a_b, &a_b, n, h_dim, rows, 0, 0, &wname, outb, &dummy_b, &zero_f_b, &zero_f_b, &step_b);
+                }
+                for (wname, inb, rows, outb) in [
+                    (pfx.clone() + "self_attn.q_norm.weight", &q_raw_b, n * nh, &qn_b),
+                    (pfx.clone() + "self_attn.k_norm.weight", &k_raw_b, n * kvh, &kn_b),
+                ] {
+                    let prm = storage_buf(&device, &u32p(&[rows as u32, hd as u32, 0, 1]), wgpu::BufferUsages::empty());
+                    let gb = gain_bufs.get(&wname).unwrap();
+                    if fastgemm { dispatch(&gpu, "norm2", &[inb, inb, gb, outb, &prm], rows * 256, 256, 0); } else { dispatch(&gpu, "norm", &[inb, inb, gb, outb, &prm], rows, 64, 0); }
+                }
+                {
+                    let cst = storage_buf(&device, &[pi, two_pi, cgain].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
+                    let prmq = storage_buf(&device, &u32p(&[n as u32, nh as u32, hd as u32, 1]), wgpu::BufferUsages::empty());
+                    dispatch2(&gpu, "rope", &[(0, vec![(0u32, &qn_b), (1u32, &q_fx_b), (2u32, &freqs_b), (3u32, &pos_b), (4u32, &prmq), (5u32, &cst)]), (1, vec![(1u32, &atan_b)])], n * nh * (hd / 2), 256);
+                    let prmk = storage_buf(&device, &u32p(&[n as u32, kvh as u32, hd as u32, rep as u32]), wgpu::BufferUsages::empty());
+                    dispatch2(&gpu, "rope", &[(0, vec![(0u32, &kn_b), (1u32, &k_fx_b), (2u32, &freqs_b), (3u32, &pos_b), (4u32, &prmk), (5u32, &cst)]), (1, vec![(1u32, &atan_b)])], n * nh * (hd / 2), 256);
+                }
+                q16(&q_fx_b, n * qdim, n, qdim, &qa_b, &qs_b);
+                q16(&k_fx_b, n * qdim, n, qdim, &ka_b, &ks_b);
+                q16(&v_b, n * kvdim, n, kvdim, &va_b, &vs_b);
+                {
+                    let scst = storage_buf(&device, &[sqrt_hd, 4096.0f64].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
+                    if fastgemm && hd == 128 {
+                        let qb = n.div_ceil(16);
+                        let ntile = nh * qb * qb;
+                        let d = (ntile as u32).min(65535);
+                        let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32, hd as u32, d, qb as u32]), wgpu::BufferUsages::empty());
+                        dispatch(&gpu, "scores2", &[&qa_b, &ka_b, &qs_b, &ks_b, &sc_b, &prm, &scst], d as usize * 256, 256, 0);
+                    } else {
+                        let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32, hd as u32, kvh as u32]), wgpu::BufferUsages::empty());
+                        dispatch(&gpu, "scores", &[&qa_b, &ka_b, &qs_b, &ks_b, &sc_b, &prm, &scst], n * nh * n, 256, 0);
+                    }
+                }
+                {
+                    let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32]), wgpu::BufferUsages::empty());
+                    if fastgemm { dispatch2(&gpu, "softmax2", &[(0, vec![(0u32, &sc_b), (1u32, &probs_b), (2u32, &prm), (3u32, &log2e_b)]), (1, vec![(0u32, &chain_b)])], n * nh * 256, 256); } else { dispatch2(&gpu, "softmax", &[(0, vec![(0u32, &sc_b), (1u32, &probs_b), (2u32, &prm), (3u32, &log2e_b)]), (1, vec![(0u32, &chain_b)])], n * nh, 64); }
+                }
+                {
+                    let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32, kvh as u32, hd as u32]), wgpu::BufferUsages::empty());
+                    dispatch(&gpu, "wsum2", &[&probs_b, &va_b, &attn_b, &prm], n * qdim, 256, 0);
+                }
+                gemm(&v_b, &attn_b, n, qdim, h_dim, 1, 1, &(pfx.clone() + "self_attn.o_proj.weight"), &dummy_b, &o_out_b, &vs_b, &gain_f_b, &zero_f_b);
+                {
+                    let prm = storage_buf(&device, &u32p(&[(n * h_dim) as u32]), wgpu::BufferUsages::empty());
+                    dispatch(&gpu, "addres", &[&x_b, &o_out_b, &x2_b, &prm], n * h_dim, 256, 0);
+                }
+                std::mem::swap(&mut x_b, &mut x2_b);
+                {
+                    let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
+                    let gb = gain_bufs.get(&(pfx.clone() + "post_attention_layernorm.weight")).unwrap();
+                    if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
+                }
+                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b);
+                gemm(&a_b, &a_b, n, h_dim, inter, 0, 0, &(pfx.clone() + "mlp.gate_proj.weight"), &g_rawb, &dummy_b, &zero_f_b, &zero_f_b, &step_b);
+                gemm(&a_b, &a_b, n, h_dim, inter, 0, 0, &(pfx.clone() + "mlp.up_proj.weight"), &u_rawb, &dummy_b, &zero_f_b, &zero_f_b, &step_b);
+                {
+                    let prm = storage_buf(&device, &u32p(&[(n * inter) as u32]), wgpu::BufferUsages::empty());
+                    dispatch2(&gpu, "silumul", &[(0, vec![(0u32, &g_rawb), (1u32, &u_rawb), (2u32, &act_b), (3u32, &prm), (4u32, &log2e_b)]), (1, vec![(0u32, &chain_b)])], n * inter, 256);
+                }
+                gemm(&act_b, &act_b, n, inter, h_dim, 2, 1, &(pfx.clone() + "mlp.down_proj.weight"), &dummy_b, &d_outb, &zero_f_b, &gain_f_b, &zero_f_b);
+                {
+                    let prm = storage_buf(&device, &u32p(&[(n * h_dim) as u32]), wgpu::BufferUsages::empty());
+                    dispatch(&gpu, "addres", &[&x_b, &d_outb, &x2_b, &prm], n * h_dim, 256, 0);
+                }
+                std::mem::swap(&mut x_b, &mut x2_b);
+            }
+            device.poll(wgpu::Maintain::Wait);
+            {
+                let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
+                let gb = gain_bufs.get("model.norm.weight").unwrap();
+                if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
+                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b); // 占位（lm 不消费 step；克隆段语义）
+                gemm(&h_b, &h_b, n, h_dim, vocab, 3, 0, lm_wname, &dummy_b, &logits_b, &zero_f_b, &gain_f_b, &zero_f_b);
+            }
+            let need_full = step == 4;
+            let row_off = ((n - 1) * vocab * 8) as u64;
+            let last_row: Vec<u8>;
+            if need_full {
+                let fb = readback(&device, &queue, &logits_b, (n * vocab * 8) as u64);
+                let mut hh = Sha256::new();
+                hh.update(b"vidi/test/v0/fx/v1|"); // 【域串替换注记】norma/fx/v1| → test
+                hh.update(b"logits");
+                hh.update(b"|");
+                hh.update(b"int64");
+                hh.update(b"|");
+                hh.update(format!("(1, {n}, {vocab})").as_bytes());
+                hh.update(b"|");
+                hh.update(&fb);
+                hh.update(b";");
+                logits_digest = hh.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                last_row = fb[row_off as usize..row_off as usize + vocab * 8].to_vec();
+            } else {
+                last_row = readback_range(&device, &queue, &logits_b, row_off, (vocab * 8) as u64);
+            }
+            if step < 4 {
+                let lg_row: Vec<i64> = last_row.chunks_exact(8)
+                    .map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect();
+                let draw_u = u64::from_le_bytes(dr[step * 8..step * 8 + 8].try_into().unwrap());
+                let tok = sampler(&lg_row, draw_u, Some(t_mul), Some(t_shift), Some(top_k), None,
+                                  act_q, big_q, log2e_v, &chain);
+                toks.push(tok as i64);
+                seq.push(tok as i64);
+            }
+        }
+        Ok((toks, logits_digest))
+    };
+
+    // ---- 挖矿主环
+    let dom_draws: &[u8] = b"vidi/test/v0/draws/v1"; // 【域串替换注记】norma/draws/v1 → test
+    let mut tip: Option<(u64, String, u32)> = None; // (height, prev_hex, bits)
+    let mut nonce: u64 = {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let d = Sha256::digest(t.to_le_bytes());
+        u64::from_le_bytes(d[..8].try_into().unwrap())
+    };
+    let mut n_hit: u64 = 0;
+    let mut t_win = std::time::Instant::now();
+    let mut n_win: u64 = 0;
+
+    loop {
+        // (a) verify 作业优先（GPU 空档服务；对端收块全重算 = v0 工作证明核心）
+        while let Ok((vseed, _vnonce, vheight, _vminer, back)) = job_rx.try_recv() {
+            let t0v = std::time::Instant::now();
+            let resp = match (|| -> Result<(Vec<i64>, String, String, String), String> {
+                let prompt = pow2_pcg64::prompt_from_seed(&vseed, 151936, 384);
+                let ps = {
+                    let mut hh = Sha256::new();
+                    for t in &prompt {
+                        hh.update(t.to_le_bytes());
+                    }
+                    hexs(&hh.finalize())
+                };
+                let dr = draws_bytes(&vseed, 4, dom_draws);
+                let (toks, ld) = forward_unit(&vseed, &dr, prompt)?;
+                let tag = format!("vidi/test/v0/pow/v1|{ld}"); // 【域串替换注记】
+                let pd = {
+                    let mut hh = Sha256::new();
+                    hh.update(b"vidi/test/v0/fx/v1|"); // 【域串替换注记】
+                    hh.update(tag.as_bytes());
+                    hh.update(b"|int64|(4,)|");
+                    for t in &toks {
+                        hh.update(&t.to_le_bytes());
+                    }
+                    hh.update(b";");
+                    hexs(&hh.finalize())
+                };
+                Ok((toks, ld, pd, ps))
+            })() {
+                Ok((toks, ld, pd, ps)) => serde_json::json!({"vr": {"ok": true, "err": null,
+                    "toks": toks, "logits_digest": ld, "pow_digest": pd, "prompt_sha": ps}}),
+                Err(e) => serde_json::json!({"vr": {"ok": false, "err": e, "toks": null,
+                    "logits_digest": null, "pow_digest": null, "prompt_sha": null}}),
+            };
+            println!(
+                "M8NET verify seed={}.. h={vheight} → {} ({:.1}s)",
+                &hexs(&vseed)[..16],
+                if resp["vr"]["ok"].as_bool().unwrap() { "PASS" } else { "FAIL" },
+                t0v.elapsed().as_secs_f64()
+            );
+            let _ = back.send(serde_json::to_string(&resp).unwrap() + "\n");
+        }
+
+        // (b) tip 刷新（对端断连 → 降级本地等待续挖；G5 条款）
+        let got: Option<(u64, String, u32)> = (|| {
+            let s = std::net::TcpStream::connect(&node_rpc).ok()?;
+            s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+            let mut w = &s;
+            w.write_all(b"{\"tip\":null}\n").ok()?;
+            let mut r = std::io::BufReader::new(s);
+            let mut line = String::new();
+            r.read_line(&mut line).ok()?;
+            let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+            let t = v.get("tipr")?;
+            Some((
+                t["height"].as_u64()?,
+                t["prev"].as_str()?.to_string(),
+                t["bits"].as_u64()? as u32,
+            ))
+        })();
+        match got {
+            Some(t) => tip = Some(t),
+            None => {
+                if tip.is_none() {
+                    println!("M8NET 节点不可达，3s 重试");
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    continue;
+                }
+                // 持旧 tip 本地续挖（G5 降级条款）；下轮再试刷新
+            }
+        }
+        let (tip_h, prev_hex, bits) = tip.clone().unwrap();
+        let h = tip_h + 1; // TIP 返回链顶高度，待挖高度 = +1（v0.1 修：首版误挖 h=0 被节点正确拒绝）
+        // 优雅停机钩子（§2.1-1 纪律）：检测到停机文件即自然退出（每单元一次检查）
+        if std::env::var("TN_STOP_FILE").ok()
+            .map(|p| std::fs::metadata(p).is_ok())
+            .unwrap_or(false)
+        {
+            println!("M8NET stop-file 检出，优雅退出");
+            break;
+        }
+
+        // (c) 一次挖矿尝试（判定环：seed→prompt→draws→5×前向→digests→check_target）
+        let seed = pow_seed_test_net(&prev_hex_bytes(&prev_hex), &miner_id, nonce, h);
+        let seed_hex = hexs(&seed);
+        let prompt = pow2_pcg64::prompt_from_seed(&seed, 151936, 384);
+        let psha = {
+            let mut hh = Sha256::new();
+            for t in &prompt {
+                hh.update(t.to_le_bytes());
+            }
+            hexs(&hh.finalize())
+        };
+        let dr = draws_bytes(&seed, 4, dom_draws);
+        let u_t0 = std::time::Instant::now();
+        let fwd = forward_unit(&seed, &dr, prompt);
+        let unit_ms = u_t0.elapsed().as_secs_f64() * 1e3;
+        n_win += 1;
+        let (toks, logits_digest) = match fwd {
+            Ok(v) => v,
+            Err(e) => {
+                println!("M8NET 前向失败: {e}");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                continue;
+            }
+        };
+
+        // pow_digest（【域串替换注记】norma/fx/v1| → vidi/test/v0/fx/v1|；tag norma/pow/v1| → test）
+        let tag_bytes = format!("vidi/test/v0/pow/v1|{logits_digest}");
+        let pow_digest: String = {
+            let mut hh = Sha256::new();
+            hh.update(b"vidi/test/v0/fx/v1|");
+            hh.update(tag_bytes.as_bytes());
+            hh.update(b"|");
+            hh.update(b"int64");
+            hh.update(b"|");
+            hh.update(b"(4,)");
+            hh.update(b"|");
+            for t in &toks {
+                hh.update(&t.to_le_bytes());
+            }
+            hh.update(b";");
+            hh.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        };
+        // 命中判定（复盘 §1.1 高度门控，与节点 validate::cheap 同源同门）：
+        // h ≥ RETARGET2_HEIGHT → 位粒度 v2（前导零位 ≥ bits，2^-bits/单元）；
+        // 否则历史 hex 规则（前 bits/4 个 hex 零）。prims::check_target 冻结不动。
+        let hit = if h >= tnet_core::RETARGET2_HEIGHT {
+            tnet_core::validate::check_target_v2(&pow_digest, bits as usize)
+        } else {
+            pow_digest[..(bits as usize / 4)].chars().all(|c| c == '0') // check_target floor 逐字
+        };
+        if t_win.elapsed().as_secs() >= 60 {
+            println!(
+                "M8NET stats: {n_win} units/{:.0}s ({:.2} u/s) nonce={nonce} hits={n_hit}",
+                t_win.elapsed().as_secs_f64(),
+                n_win as f64 / t_win.elapsed().as_secs_f64()
+            );
+            t_win = std::time::Instant::now();
+            n_win = 0;
+        }
+        if !hit {
+            nonce = nonce.wrapping_add(1);
+            continue;
+        }
+        n_hit += 1;
+        // (d) POST hit → 出块请求
+        let ts_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let (cb_m, cb_s) = tnet_core::coinbase_split(tnet_core::REWARD_ATOMS, h);
+        let cb_m: u64 = cb_m.try_into().unwrap();
+        let cb_s: u64 = cb_s.try_into().unwrap();
+        // v0.1: 拉取 mempool txs（≤32 条，tx_id = sha256(serde_json 序列化)）
+        let pool_txs: Vec<serde_json::Value> = (|| {
+            let s = std::net::TcpStream::connect(&node_rpc).ok()?;
+            s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+            let mut w = &s;
+            w.write_all(b"{\"pool\":null}
+").ok()?;
+            let mut r = std::io::BufReader::new(s);
+            let mut line = String::new();
+            r.read_line(&mut line).ok()?;
+            let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+            Some(v.get("poolr")?["txs"].as_array()?.clone())
+        })()
+        .unwrap_or_default();
+        let pool_txs = pool_txs.into_iter().take(32).collect::<Vec<_>>();
+        let tx_ids: Vec<String> = pool_txs
+            .iter()
+            .map(|t| {
+                // 与节点同源：反序列化为 Tx 结构后用 canonical_preimage+sig 计算
+                let tx: tnet_core::tx::Tx = serde_json::from_value(t.clone())
+                    .expect("mempool tx 反序列化失败");
+                tnet_core::tx::tx_id(&tx)
+            })
+            .collect();
+        let tx_root_hex = {
+            let mut hh = Sha256::new();
+            for id in &tx_ids {
+                let bytes = (0..id.len() / 2)
+                    .map(|i| u8::from_str_radix(&id[i * 2..i * 2 + 2], 16).unwrap());
+                for bb in bytes {
+                    hh.update([bb]);
+                }
+            }
+            hexs(&hh.finalize())
+        };
+        let mut block = serde_json::json!({
+            "height": h, "prev": prev_hex, "ts": ts_now, "bits": bits,
+            "unit": {"seed": seed_hex, "nonce": nonce, "prompt_sha": psha,
+                     "toks": toks, "logits_digest": logits_digest, "pow_digest": pow_digest},
+            "miner": miner_hex32,
+            "coinbase_miner": cb_m,
+            "coinbase_stake": cb_s,
+            "txs": pool_txs,
+            "tx_root": tx_root_hex,
+            "miner_pk": miner_pk_hex,
+            "sig": ""
+        });
+        // v0.1: 矿工签名（canonical 无 sig 行）
+        {
+            let blk: tnet_core::Block = serde_json::from_value(block.clone()).expect("块反序列化");
+            let canon = tnet_core::canonical_block_without_sig(&blk);
+            let sig = tnet_core::keys::sign(&miner_sk, canon.as_bytes()).unwrap();
+            block["sig"] = serde_json::Value::String(hexs(&sig));
+        }
+        let req = serde_json::json!({"hit": {"b": block}});
+        let hit_res: Option<serde_json::Value> = (|| {
+            let s = std::net::TcpStream::connect(&node_rpc).ok()?;
+            s.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok()?;
+            let mut w = &s;
+            w.write_all(format!("{req}\n").as_bytes()).ok()?;
+            let mut r = std::io::BufReader::new(s);
+            let mut line = String::new();
+            r.read_line(&mut line).ok()?;
+            serde_json::from_str(line.trim()).ok()
+        })();
+        let ok = hit_res
+            .as_ref()
+            .and_then(|v| v.get("okr"))
+            .map(|o| o["ok"].as_bool().unwrap_or(false))
+            .unwrap_or(false);
+        if ok {
+            let bh = hit_res.unwrap()["okr"]["hash"].as_str().unwrap_or("?").to_string();
+            println!(
+                "M8NET HIT h={h} nonce={nonce} unit_ms={unit_ms:.0} hash={}.. toks={toks:?}",
+                &bh[..16.min(bh.len())]
+            );
+        } else {
+            println!("M8NET hit 被拒 h={h}: {hit_res:?}");
+        }
+        tip = None; // 强制刷新 tip
+        nonce = nonce.wrapping_add(1);
+    }
+}
+
+// ---- 网络环辅助（新增；非克隆段）
+fn hexs(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn prev_hex_bytes(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn hexb_v(s: &str) -> Vec<u8> {
+    prev_hex_bytes(s)
+}
