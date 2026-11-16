@@ -491,7 +491,24 @@
         {
             let blk: tnet_core::Block = serde_json::from_value(block.clone()).expect("failed to deserialize block");
             let canon = tnet_core::canonical_block_without_sig(&blk);
-            let sig = tnet_core::keys::sign(&miner_sk, canon.as_bytes()).unwrap();
+            // A0/A+: deterministic rnd=0 signing with a mandatory self-verify;
+            // SelfVerifyFailed is fatal — the miner stops, it must never submit
+            // a block its own key cannot verify.
+            let miner_pk = tnet_core::tx::hex_to_bytes(&miner_pk_hex).expect("miner pk hex");
+            let sig = match tnet_core::keys::sign_checked(&miner_sk, &miner_pk, canon.as_bytes()) {
+                Ok(s) => s,
+                Err(tnet_core::keys::SignError::SelfVerifyFailed) => {
+                    eprintln!("M8NET FATAL: self-verify failed on block signature; stopping miner");
+                    std::process::exit(3);
+                }
+                Err(e) => {
+                    // a miner that cannot sign is done: library errors on the
+                    // block signature are fatal as well (ctx is fixed, so this
+                    // should never happen in practice)
+                    eprintln!("M8NET FATAL: block signing failed: {e}");
+                    std::process::exit(3);
+                }
+            };
             block["sig"] = serde_json::Value::String(hexs(&sig));
         }
         let req = serde_json::json!({"hit": {"b": block}});
