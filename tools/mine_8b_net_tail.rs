@@ -1,26 +1,27 @@
 
     // =========================================================================
-    // ===== 网络环（mine_8b_net 新增段；克隆纪律见 gen_mine_8b_net.py（tools/ 同目录））=====
-    // 判定环语义 = 上方克隆段逐字（sampler/consume/draws_bytes/chacha20_block/
-    // embed_x0/q16/gemm/层循环），仅以下域串替换（逐处注记）：
-    //   pow_seed:  b"norma/pow/seed/v1" → b"vidi/test/v0/pow/seed/v1"（pow_seed_test_net）
-    //   draws 域:  b"norma/draws/v1"    → b"vidi/test/v0/draws/v1"   （调用处）
-    //   fx 前缀:   b"norma/fx/v1|"      → b"vidi/test/v0/fx/v1|"     （logits/pow 两处）
-    //   pow tag:   b"norma/pow/v1|"     → b"vidi/test/v0/pow/v1|"    （tag 组装处）
-    // prompt 生成 = pow2-pcg64::prompt_from_seed（G1 门 110/110 位精确，PCG64 Rust 移植）。
+    // ===== Network loop (mine_8b_net new segment; clone discipline: see gen_mine_8b_net.py in the same tools/ directory) =====
+    // Judge-loop semantics = the cloned segment above, verbatim (sampler/consume/draws_bytes/
+    // chacha20_block/embed_x0/q16/gemm/layer loop); only the domain-string substitutions below
+    // apply (annotated case by case):
+    //   pow_seed:      b"norma/pow/seed/v1" -> b"vidi/test/v0/pow/seed/v1" (pow_seed_test_net)
+    //   draws domain:  b"norma/draws/v1"    -> b"vidi/test/v0/draws/v1"   (call sites)
+    //   fx prefix:     b"norma/fx/v1|"      -> b"vidi/test/v0/fx/v1|"     (logits/pow, two places)
+    //   pow tag:       b"norma/pow/v1|"     -> b"vidi/test/v0/pow/v1|"    (tag assembly site)
+    // Prompt generation = pow2-pcg64::prompt_from_seed (G1 gate 110/110 bit-exact; PCG64 ported to Rust).
     // =========================================================================
     use std::io::Write as _;
     use std::io::BufRead as _;
 
-    /// 【域串替换注记】mine_8b.rs:1230 `pow_seed` 测试网形态包装：域串
-    /// b"norma/pow/seed/v1" → b"vidi/test/v0/pow/seed/v1"，其余逐字。
+    /// [Domain-string substitution note] mine_8b.rs:1230 `pow_seed` wrapped in its testnet form:
+    /// domain string b"norma/pow/seed/v1" -> b"vidi/test/v0/pow/seed/v1", everything else verbatim.
     fn pow_seed_test_net(prev: &[u8], miner: &[u8], nonce: u64, height: u64) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(b"vidi/test/v0/pow/seed/v1");
         h.update(prev);
         h.update(miner);
         h.update(nonce.to_le_bytes());
-        h.update(&[0u8; 32]); // tx_root（v0 无 tx）
+        h.update(&[0u8; 32]); // tx_root (v0 has no txs)
         h.update(height.to_le_bytes());
         h.finalize().into()
     }
@@ -32,22 +33,22 @@
             .unwrap_or_else(|_| "unknown".into())
     }
 
-    // v0.1: 矿工密钥（TN_KEY → 4032B 私钥文件；缺文件自动生成）
+    // v0.1: miner key (TN_KEY -> 4032B private-key file; generated automatically if missing)
     let key_path = std::path::PathBuf::from(
         std::env::var("TN_KEY").unwrap_or_else(|_| "miner.key".into()),
     );
     let (miner_sk, miner_pk_bytes, miner_hex32, _addr_v1) = if key_path.exists() {
-        let sk = tnet_core::keys::sk_load(&key_path).expect("读取密钥失败");
-        let (addr_v1, pk) = tnet_core::keys::addr_of_sk(&sk).expect("私钥解析失败");
+        let sk = tnet_core::keys::sk_load(&key_path).expect("failed to load miner key");
+        let (addr_v1, pk) = tnet_core::keys::addr_of_sk(&sk).expect("failed to parse private key");
         let h = Sha256::digest(&pk);
         let m32: String = h.iter().take(32).map(|b| format!("{b:02x}")).collect();
         (sk, pk, m32, addr_v1)
     } else {
         let seed = tnet_core::keys::seed_random();
-        let seed32: [u8; 32] = seed.try_into().expect("seed 长度");
+        let seed32: [u8; 32] = seed.try_into().expect("seed length");
         let (sk, pk) = tnet_core::keys::keypair_from_seed(&seed32);
-        tnet_core::keys::bytes_save(&key_path, &sk).expect("写密钥失败");
-        let (addr_v1, pk) = tnet_core::keys::addr_of_sk(&sk).expect("私钥解析失败");
+        tnet_core::keys::bytes_save(&key_path, &sk).expect("failed to write miner key");
+        let (addr_v1, pk) = tnet_core::keys::addr_of_sk(&sk).expect("failed to parse private key");
         let h = Sha256::digest(&pk);
         let m32: String = h.iter().take(32).map(|b| format!("{b:02x}")).collect();
         (sk, pk, m32, addr_v1)
@@ -67,15 +68,17 @@
     let miner_hex: String = miner_hex32.clone();
     println!("M8NET miner={miner_hex}(v1:{_addr_v1}) node={node_rpc} host={}", host_name());
 
-    // untied lm 键 fail-closed 解析（mine_8b.rs:2287 语义；tied→embed / untied→lm_head.weight）
+    // untied lm weight-name resolution, fail-closed (mine_8b.rs:2287 semantics; tied -> embed / untied -> lm_head.weight)
     let lm_wname: &'static str = if man["tied"].as_bool().unwrap_or(false) {
         "model.embed_tokens.weight"
     } else {
         "lm_head.weight"
     };
 
-    // ---- verify RPC 服务线程（节点收远端块时经此请求本机 GPU 全重算；G4 门核心）。
-    // 作业排队，主环 GPU 空档处理（12G 单上下文纪律：挖矿与验证串行）。
+    // ---- verify RPC service thread (when the node accepts a remote block it asks this miner
+    // for a full local-GPU recomputation; core of the G4 gate). Jobs are queued and handled in
+    // the main loop's GPU idle windows (12G single-context discipline: mining and verification
+    // run serially).
     let (job_tx, job_rx) = std::sync::mpsc::channel::<(
         [u8; 32],
         u64,
@@ -129,7 +132,7 @@
         });
     }
 
-    // ---- 单元前向闭包（克隆段层循环原语；挖矿与 GPU 全重算 verify 共用同一路径）
+    // ---- per-unit forward closure (cloned-segment layer-loop primitives; mining and full-GPU-recompute verify share the same path)
     let mut forward_unit = |seed: &[u8; 32],
          dr: &[u8],
          prompt: Vec<i64>|
@@ -138,9 +141,9 @@
         let mut toks: Vec<i64> = Vec::new();
         let mut logits_digest = String::new();
         for step in 0..(4 + 1) {
-            let n = seq.len(); // n_run 遮蔽 (384..388); 克隆段层循环适用
+            let n = seq.len(); // shadows n_run (384..388); applies to the cloned-segment layer loop
             embed_x0(&seq, &mut x0_bytes);
-            // 【221 no-ReBAR 兼容 v5】x0 12.7MB 走 bar1_write（MAP staging + 可重试）
+            // [221 no-ReBAR compatibility v5] x0 (12.7MB) goes through bar1_write (MAP staging + retries)
             const EMB_CHUNK: usize = 4 * 1024 * 1024;
             for (i, chunk) in x0_bytes.chunks(EMB_CHUNK).enumerate() {
                 bar1_write(&device, &queue, &x_b, (i * EMB_CHUNK) as u64, chunk);
@@ -231,7 +234,7 @@
                 let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
                 let gb = gain_bufs.get("model.norm.weight").unwrap();
                 if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
-                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b); // 占位（lm 不消费 step；克隆段语义）
+                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b); // placeholder (lm does not consume step; cloned-segment semantics)
                 gemm(&h_b, &h_b, n, h_dim, vocab, 3, 0, lm_wname, &dummy_b, &logits_b, &zero_f_b, &gain_f_b, &zero_f_b);
             }
             let need_full = step == 4;
@@ -240,7 +243,7 @@
             if need_full {
                 let fb = readback(&device, &queue, &logits_b, (n * vocab * 8) as u64);
                 let mut hh = Sha256::new();
-                hh.update(b"vidi/test/v0/fx/v1|"); // 【域串替换注记】norma/fx/v1| → test
+                hh.update(b"vidi/test/v0/fx/v1|"); // [domain-string substitution note] norma/fx/v1| -> test
                 hh.update(b"logits");
                 hh.update(b"|");
                 hh.update(b"int64");
@@ -267,8 +270,8 @@
         Ok((toks, logits_digest))
     };
 
-    // ---- 挖矿主环
-    let dom_draws: &[u8] = b"vidi/test/v0/draws/v1"; // 【域串替换注记】norma/draws/v1 → test
+    // ---- mining main loop
+    let dom_draws: &[u8] = b"vidi/test/v0/draws/v1"; // [domain-string substitution note] norma/draws/v1 -> test
     let mut tip: Option<(u64, String, u32)> = None; // (height, prev_hex, bits)
     let mut nonce: u64 = {
         let t = std::time::SystemTime::now()
@@ -283,7 +286,7 @@
     let mut n_win: u64 = 0;
 
     loop {
-        // (a) verify 作业优先（GPU 空档服务；对端收块全重算 = v0 工作证明核心）
+        // (a) verify jobs first (served in GPU idle windows; peer-side full recomputation on block acceptance = core of v0 proof of work)
         while let Ok((vseed, _vnonce, vheight, _vminer, back)) = job_rx.try_recv() {
             let t0v = std::time::Instant::now();
             let resp = match (|| -> Result<(Vec<i64>, String, String, String), String> {
@@ -297,10 +300,10 @@
                 };
                 let dr = draws_bytes(&vseed, 4, dom_draws);
                 let (toks, ld) = forward_unit(&vseed, &dr, prompt)?;
-                let tag = format!("vidi/test/v0/pow/v1|{ld}"); // 【域串替换注记】
+                let tag = format!("vidi/test/v0/pow/v1|{ld}"); // [domain-string substitution note]
                 let pd = {
                     let mut hh = Sha256::new();
-                    hh.update(b"vidi/test/v0/fx/v1|"); // 【域串替换注记】
+                    hh.update(b"vidi/test/v0/fx/v1|"); // [domain-string substitution note]
                     hh.update(tag.as_bytes());
                     hh.update(b"|int64|(4,)|");
                     for t in &toks {
@@ -325,7 +328,7 @@
             let _ = back.send(serde_json::to_string(&resp).unwrap() + "\n");
         }
 
-        // (b) tip 刷新（对端断连 → 降级本地等待续挖；G5 条款）
+        // (b) tip refresh (peer disconnect -> fall back to local wait-and-keep-mining; G5 clause)
         let got: Option<(u64, String, u32)> = (|| {
             let s = std::net::TcpStream::connect(&node_rpc).ok()?;
             s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
@@ -346,25 +349,25 @@
             Some(t) => tip = Some(t),
             None => {
                 if tip.is_none() {
-                    println!("M8NET 节点不可达，3s 重试");
+                    println!("M8NET node unreachable, retrying in 3s");
                     std::thread::sleep(std::time::Duration::from_secs(3));
                     continue;
                 }
-                // 持旧 tip 本地续挖（G5 降级条款）；下轮再试刷新
+                // keep the old tip and keep mining locally (G5 degradation clause); retry the refresh next round
             }
         }
         let (tip_h, prev_hex, bits) = tip.clone().unwrap();
-        let h = tip_h + 1; // TIP 返回链顶高度，待挖高度 = +1（v0.1 修：首版误挖 h=0 被节点正确拒绝）
-        // 优雅停机钩子（§2.1-1 纪律）：检测到停机文件即自然退出（每单元一次检查）
+        let h = tip_h + 1; // TIP returns the chain-top height; height to mine = +1 (v0.1 fix: the first version mistakenly mined h=0 and was correctly rejected by the node)
+        // graceful-shutdown hook (§2.1-1 discipline): exit naturally once the stop file is detected (checked once per unit)
         if std::env::var("TN_STOP_FILE").ok()
             .map(|p| std::fs::metadata(p).is_ok())
             .unwrap_or(false)
         {
-            println!("M8NET stop-file 检出，优雅退出");
+            println!("M8NET stop-file detected, exiting gracefully");
             break;
         }
 
-        // (c) 一次挖矿尝试（判定环：seed→prompt→draws→5×前向→digests→check_target）
+        // (c) one mining attempt (judge loop: seed -> prompt -> draws -> 5x forward -> digests -> check_target)
         let seed = pow_seed_test_net(&prev_hex_bytes(&prev_hex), &miner_id, nonce, h);
         let seed_hex = hexs(&seed);
         let prompt = pow2_pcg64::prompt_from_seed(&seed, 151936, 384);
@@ -383,13 +386,13 @@
         let (toks, logits_digest) = match fwd {
             Ok(v) => v,
             Err(e) => {
-                println!("M8NET 前向失败: {e}");
+                println!("M8NET forward failed: {e}");
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 continue;
             }
         };
 
-        // pow_digest（【域串替换注记】norma/fx/v1| → vidi/test/v0/fx/v1|；tag norma/pow/v1| → test）
+        // pow_digest ([domain-string substitution note] norma/fx/v1| -> vidi/test/v0/fx/v1|; tag norma/pow/v1| -> test)
         let tag_bytes = format!("vidi/test/v0/pow/v1|{logits_digest}");
         let pow_digest: String = {
             let mut hh = Sha256::new();
@@ -406,13 +409,14 @@
             hh.update(b";");
             hh.finalize().iter().map(|b| format!("{b:02x}")).collect()
         };
-        // 命中判定（复盘 §1.1 高度门控，与节点 validate::cheap 同源同门）：
-        // h ≥ RETARGET2_HEIGHT → 位粒度 v2（前导零位 ≥ bits，2^-bits/单元）；
-        // 否则历史 hex 规则（前 bits/4 个 hex 零）。prims::check_target 冻结不动。
+        // Hit test (post-mortem §1.1 height gating; same origin and same gate as the node's
+        // validate::cheap): h >= RETARGET2_HEIGHT -> bit-granularity v2 (leading zero bits >=
+        // bits, 2^-bits per unit); otherwise the legacy hex rule (first bits/4 hex chars zero).
+        // prims::check_target is frozen and untouched.
         let hit = if h >= tnet_core::RETARGET2_HEIGHT {
             tnet_core::validate::check_target_v2(&pow_digest, bits as usize)
         } else {
-            pow_digest[..(bits as usize / 4)].chars().all(|c| c == '0') // check_target floor 逐字
+            pow_digest[..(bits as usize / 4)].chars().all(|c| c == '0') // check_target floor, verbatim
         };
         if t_win.elapsed().as_secs() >= 60 {
             println!(
@@ -428,7 +432,7 @@
             continue;
         }
         n_hit += 1;
-        // (d) POST hit → 出块请求
+        // (d) on hit -> submit block request
         let ts_now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -436,7 +440,7 @@
         let (cb_m, cb_s) = tnet_core::coinbase_split(tnet_core::REWARD_ATOMS, h);
         let cb_m: u64 = cb_m.try_into().unwrap();
         let cb_s: u64 = cb_s.try_into().unwrap();
-        // v0.1: 拉取 mempool txs（≤32 条，tx_id = sha256(serde_json 序列化)）
+        // v0.1: pull mempool txs (<=32 entries; tx_id = sha256 of the serde_json serialization)
         let pool_txs: Vec<serde_json::Value> = (|| {
             let s = std::net::TcpStream::connect(&node_rpc).ok()?;
             s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
@@ -454,9 +458,9 @@
         let tx_ids: Vec<String> = pool_txs
             .iter()
             .map(|t| {
-                // 与节点同源：反序列化为 Tx 结构后用 canonical_preimage+sig 计算
+                // same origin as the node: deserialize into the Tx struct, then compute via canonical_preimage+sig
                 let tx: tnet_core::tx::Tx = serde_json::from_value(t.clone())
-                    .expect("mempool tx 反序列化失败");
+                    .expect("failed to deserialize mempool tx");
                 tnet_core::tx::tx_id(&tx)
             })
             .collect();
@@ -483,9 +487,9 @@
             "miner_pk": miner_pk_hex,
             "sig": ""
         });
-        // v0.1: 矿工签名（canonical 无 sig 行）
+        // v0.1: miner signature (canonical form without the sig line)
         {
-            let blk: tnet_core::Block = serde_json::from_value(block.clone()).expect("块反序列化");
+            let blk: tnet_core::Block = serde_json::from_value(block.clone()).expect("failed to deserialize block");
             let canon = tnet_core::canonical_block_without_sig(&blk);
             let sig = tnet_core::keys::sign(&miner_sk, canon.as_bytes()).unwrap();
             block["sig"] = serde_json::Value::String(hexs(&sig));
@@ -513,14 +517,14 @@
                 &bh[..16.min(bh.len())]
             );
         } else {
-            println!("M8NET hit 被拒 h={h}: {hit_res:?}");
+            println!("M8NET hit rejected h={h}: {hit_res:?}");
         }
-        tip = None; // 强制刷新 tip
+        tip = None; // force a tip refresh
         nonce = nonce.wrapping_add(1);
     }
 }
 
-// ---- 网络环辅助（新增；非克隆段）
+// ---- network-loop helpers (new; not part of the cloned segment)
 fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }

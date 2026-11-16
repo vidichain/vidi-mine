@@ -53,11 +53,13 @@ HEADER = """\
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
 //!
-//! [mine_8b_net — 测试网 v0 矿工（mine_8b.rs 程序化克隆 + 网络环）；克隆纪律：本文件由
-//! tools/gen_mine_8b_net.py 从冻结判定环件 mine_8b.rs（vidi-kernels 仓）机械组装——
-//! 2..=1417 行逐字 + main() 开头挑选克隆，域串替换逐处注记于尾段，冻结件本体零改动。
-//! 环境变量：TN_PACK_DIR / TN_U4DIR / TN_NODE_RPC / TN_MINER_RPC / TN_MINER_ID /
-//! TN_KEY / TN_STOP_FILE。]
+//! [mine_8b_net — testnet v0 miner (programmatic clone of mine_8b.rs + network loop);
+//! clone discipline: this file is assembled mechanically by tools/gen_mine_8b_net.py from
+//! the frozen judge-loop base mine_8b.rs (vidi-kernels repo) — lines 2..=1417 verbatim +
+//! selected clones from the opening of main(), domain-string substitutions annotated case
+//! by case in the tail segment, the frozen base itself unmodified. Environment variables:
+//! TN_PACK_DIR / TN_U4DIR / TN_NODE_RPC / TN_MINER_RPC / TN_MINER_ID / TN_KEY /
+//! TN_STOP_FILE.]
 """
 
 def main() -> None:
@@ -76,7 +78,7 @@ def main() -> None:
     assert "u4dir" in lines[1460], f"line 1461 = {lines[1460]!r}"
     assert "prompts_bin = read" in lines[1464], f"line 1465 = {lines[1464]!r}"
     assert "out_path" in lines[1483], f"line 1484 = {lines[1483]!r}"
-    assert lines[1494].strip().startswith("// ---- 常量"), f"line 1495 = {lines[1494]!r}"
+    assert lines[1494].strip().startswith("// ---- constants"), f"line 1495 = {lines[1494]!r}"
     assert "let mut x0_bytes" in lines[1870], f"line 1871 = {lines[1870]!r}"
     assert "log2e_b" in lines[1976], f"line 1977 = {lines[1976]!r}"
 
@@ -126,11 +128,12 @@ def main() -> None:
         b.unmap();
         b
     }"""
-    STORAGE_BUF_NEW = """    // 【221 no-ReBAR 兼容改写 v5（net 克隆专用）】write_buffer 的内部 staging 由
-    // gpu-alloc 偏好落在 BAR1（256MB/空闲 ~29MB，dwm 波动下 4MB 也可能瞬时不足 →
-    // 硬 panic 不可恢复）。改为显式 MAP staging：4MB MAP_WRITE 缓冲 map_async+memcpy
-    // +unmap + copy_buffer_to_buffer + Wait 提交；map 失败在回调内可恢复（重试 5 次）。
-    // 进入 VRAM 的字节逐位不变，前向语义不变。
+    STORAGE_BUF_NEW = """    // [221 no-ReBAR compatibility rewrite v5 (net clone only)] write_buffer's internal staging
+    // lands in BAR1 by gpu-alloc preference (256MB total / ~29MB free; under dwm churn even 4MB
+    // can be momentarily short -> unrecoverable hard panic). Switch to explicit MAP staging: a
+    // 4MB MAP_WRITE buffer with map_async + memcpy + unmap + copy_buffer_to_buffer + a Wait
+    // submit; map failure is recoverable inside the callback (5 retries). The bytes entering
+    // VRAM stay bit-identical; forward semantics unchanged.
     let bar1_write = |device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::Buffer, offset: u64, chunk: &[u8]| {
         let st = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -155,7 +158,7 @@ def main() -> None:
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        assert!(mapped, "BAR1 map 重试耗尽");
+        assert!(mapped, "BAR1 map retries exhausted");
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         enc.copy_buffer_to_buffer(&st, 0, target, offset, chunk.len() as u64);
         queue.submit(Some(enc.finish()));
@@ -200,9 +203,11 @@ def main() -> None:
         rb.unmap();
         out
     }"""
-    READBACK_NEW = """    // 【221 no-ReBAR 兼容改写 v7（net 克隆专用）】自适应分块回读：32MB 起步（快机
-    // 少块数低开销）；MAP 被拒（BAR1 受限）→ 丢弃 cand 重建折半（无跨尝试 map 状态），
-    // 下限 4MB。单轮 Wait（map 请求→copy→submit→poll 一次双达）。字节逐位不变。
+    READBACK_NEW = """    // [221 no-ReBAR compatibility rewrite v7 (net clone only)] adaptive chunked readback:
+    // starts at 32MB (fewer chunks, lower overhead on fast machines); on MAP rejection (BAR1
+    // constrained) drop cand and rebuild halved (no map state carried across attempts), floor
+    // 4MB. One Wait per round (map request -> copy -> submit -> poll complete in a single pass).
+    // Bytes bit-identical.
     fn readback_at(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, src: u64, size: u64) -> Vec<u8> {
         let mut chunk_size: u64 = 32 * 1024 * 1024;
         let mut out = Vec::with_capacity(size as usize);
@@ -232,14 +237,14 @@ def main() -> None:
                     mapped = true;
                     break;
                 }
-                // MAP 被拒（BAR1 空闲不足）→ cand 带旧 map 状态整体丢弃，折半重建
+                // MAP rejected (BAR1 headroom insufficient) -> cand dropped whole with its stale map state, rebuilt halved
                 drop(cand);
                 if chunk_size > 4 * 1024 * 1024 {
                     chunk_size /= 2;
                     len = chunk_size.min(size - off);
                     continue;
                 }
-                panic!("BAR1 read map 重试耗尽");
+                panic!("BAR1 read map retries exhausted");
             }
             let _ = mapped;
             let s = rb.slice(..len);
@@ -280,7 +285,7 @@ def main() -> None:
         rb.unmap();
         out
     }"""
-    READBACK_R_NEW = """    // 【221 no-ReBAR 兼容改写（net 克隆专用）】定点回读 = readback_at 别名
+    READBACK_R_NEW = """    // [221 no-ReBAR compatibility rewrite (net clone only)] fixed-offset readback = alias of readback_at
     fn readback_range(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, offset: u64, size: u64) -> Vec<u8> {
         readback_at(device, queue, b, offset, size)
     }"""
@@ -295,10 +300,11 @@ def main() -> None:
                   "vidi/test/v0/pow/seed/v1", "vidi/test/v0/draws/v1", "vidi/test/v0/fx/v1|"]:
         assert probe in out, f"clone integrity: {probe} missing"
     # frozen norma domain strings must not appear in the new network-loop segment
-    tail_pos = out.find("网络环（mine_8b_net 新增段")
+    tail_pos = out.find("Network loop (mine_8b_net new segment")
     assert out.find('update(b"norma', tail_pos) == -1, "norma domain update leaked into new segment"
     # hygiene: no internal archive paths anywhere in the generated product
-    for banned in ["技术验证/", "运营/", ".local/", "分析/", "参考项目/",
+    for banned in ["\u6280\u672f\u9a8c\u8bc1/", "\u8fd0\u8425/", ".local/",
+                   "\u5206\u6790/", "\u53c2\u8003\u9879\u76ee/",
                    "E:\\github_project", "github_project"]:
         assert banned not in out, f"internal path leaked: {banned}"
     # hygiene: no absolute machine paths (Windows drive letters, POSIX homes)
