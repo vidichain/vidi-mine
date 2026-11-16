@@ -33,7 +33,7 @@
             .unwrap_or_else(|_| "unknown".into())
     }
 
-    // v0.1: miner key (TN_KEY -> 4032B private-key file; generated automatically if missing)
+    // v0.2: miner key (TN_KEY -> 4896B private-key file; generated automatically if missing)
     let key_path = std::path::PathBuf::from(
         std::env::var("TN_KEY").unwrap_or_else(|_| "miner.key".into()),
     );

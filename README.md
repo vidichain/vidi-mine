@@ -11,7 +11,7 @@ the chain rules in [`vidi-node/`](../vidi-node/).
 Each mining unit: derive a seed from (prev hash, miner id, nonce, height) →
 PCG64 prompt → deterministic int8 forward pass (5 tokens) → draws + digests
 → difficulty target check. On a hit, the miner assembles and signs a block
-(ML-DSA-65) and submits it to the node (submit-confirm settlement). The same
+(ML-DSA-87) and submits it to the node (submit-confirm settlement). The same
 binary also serves a GPU full-recompute verify RPC, so nodes can ask this
 machine to re-verify remote blocks during mining gaps (single GPU context).
 
@@ -41,7 +41,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 | `TN_NODE_RPC` | node RPC endpoint (default `127.0.0.1:9111`) |
 | `TN_MINER_RPC` | local verify-RPC listen address (default `127.0.0.1:9121`) |
 | `TN_MINER_ID` | miner label (defaults to hostname) |
-| `TN_KEY` | miner key file (4032-byte ML-DSA-65 secret; auto-generated; never commit — `*.key` is git-ignored) |
+| `TN_KEY` | miner key file (4896-byte ML-DSA-87 secret; auto-generated; never commit — `*.key` is git-ignored) |
 | `TN_STOP_FILE` | graceful-stop sentinel file (checked once per unit) |
 
 ## Layout
