@@ -38,6 +38,10 @@
         std::env::var("TN_KEY").unwrap_or_else(|_| "miner.key".into()),
     );
     let (miner_sk, miner_pk_bytes, miner_hex32, _addr_v1) = if key_path.exists() {
+        if let Err(e) = tnet_core::keys::sk_permissions_ok(&key_path) {
+            eprintln!("M8NET FATAL: {e}");
+            std::process::exit(4);
+        }
         let sk = tnet_core::keys::sk_load(&key_path).expect("failed to load miner key");
         let (addr_v1, pk) = tnet_core::keys::addr_of_sk(&sk).expect("failed to parse private key");
         let h = Sha256::digest(&pk);
