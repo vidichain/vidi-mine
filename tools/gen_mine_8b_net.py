@@ -1,3 +1,8 @@
+# Copyright 2026 The VIDI Project Authors
+# SPDX-License-Identifier: Apache-2.0
+# Licensed under the Apache License, Version 2.0 — see the LICENSE file
+# shipped alongside this crate. You may not use this file except in
+# compliance with the License.
 # -*- coding: utf-8 -*-
 """
 gen_mine_8b_net.py — mine_8b_net.rs generator (mechanical enforcement of the
@@ -42,6 +47,12 @@ TAIL = HERE / "mine_8b_net_tail.rs"
 OUT = ROOT / "vidi-mine" / "crates" / "vidi-mine" / "src" / "bin" / "mine_8b_net.rs"
 
 HEADER = """\
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
+//!
 //! [mine_8b_net — 测试网 v0 矿工（mine_8b.rs 程序化克隆 + 网络环）；克隆纪律：本文件由
 //! tools/gen_mine_8b_net.py 从冻结判定环件 mine_8b.rs（vidi-kernels 仓）机械组装——
 //! 2..=1417 行逐字 + main() 开头挑选克隆，域串替换逐处注记于尾段，冻结件本体零改动。
