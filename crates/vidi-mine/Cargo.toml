@@ -20,3 +20,10 @@ sha2 = "0.10"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tnet-core = { path = "../../../vidi-node/crates/tnet-core" }
 pow2-pcg64 = { path = "../../../vidi-kernels/crates/pow2-pcg64" }
+# CUDA mining backend (B1b-2): OPTIONAL so machines without the CUDA toolkit
+# still build the WGSL miner unchanged; `--features cuda` links the nvcc-built
+# kernels-cuda crate (its build.rs requires nvcc + a matching host toolchain).
+kernels-cuda = { path = "../../../vidi-kernels/crates/kernels-cuda", optional = true }
+
+[features]
+cuda = ["dep:kernels-cuda"]

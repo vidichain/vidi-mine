@@ -478,6 +478,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernels-cuda"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -979,6 +987,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vidi-mine"
 version = "0.1.0"
 dependencies = [
+ "kernels-cuda",
  "pollster",
  "pow2-pcg64",
  "serde_json",

@@ -2156,11 +2156,139 @@ fn main() {
         });
     }
 
+    // ---- backend selection (B1b-2): wgsl is the default and the live-network
+    // behavior; cuda is an explicit requirement (startup KAT gate, NO silent
+    // fallback); auto is the only spelling allowed to fall back to wgsl (with
+    // a loud WARN). Sampling/RNG/digests stay on the shared CPU path.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Backend { Wgsl, Cuda, Auto }
+    let flag_backend: Option<Backend> = (|| {
+        let mut it = std::env::args().skip(1);
+        let mut picked: Option<Backend> = None;
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--backend" => {
+                    let v = it.next().unwrap_or_default();
+                    picked = Some(match v.as_str() {
+                        "wgsl" => Backend::Wgsl,
+                        "cuda" => Backend::Cuda,
+                        "auto" => Backend::Auto,
+                        other => {
+                            eprintln!("M8NET FATAL: --backend expects wgsl|cuda|auto, got {other:?}");
+                            std::process::exit(2);
+                        }
+                    });
+                }
+                x => {
+                    eprintln!("M8NET FATAL: unknown argument {x} (supported: --backend wgsl|cuda|auto)");
+                    std::process::exit(2);
+                }
+            }
+        }
+        if picked.is_none() {
+            if let Ok(v) = std::env::var("TN_BACKEND") {
+                picked = Some(match v.as_str() {
+                    "wgsl" => Backend::Wgsl,
+                    "cuda" => Backend::Cuda,
+                    "auto" => Backend::Auto,
+                    other => {
+                        eprintln!("M8NET FATAL: TN_BACKEND expects wgsl|cuda|auto, got {other:?}");
+                        std::process::exit(2);
+                    }
+                });
+            }
+        }
+        picked
+    })();
+    #[cfg(feature = "cuda")]
+    let (backend, mut cuda_fwd): (Backend, Option<kernels_cuda::Forward>) = match flag_backend {
+        None | Some(Backend::Wgsl) => (Backend::Wgsl, None),
+        Some(want) => match kernels_cuda::kat_gemm() {
+            Err(e) if want == Backend::Auto => {
+                eprintln!("M8NET WARN: CUDA startup KAT failed ({e}); --backend auto falls back to WGSL");
+                (Backend::Wgsl, None)
+            }
+            Err(e) => {
+                eprintln!("M8NET FATAL: CUDA startup KAT failed: {e} (fail-closed; --backend cuda never falls back)");
+                std::process::exit(3);
+            }
+            Ok(digest) => {
+                println!("M8NET CUDA startup KAT ok (digest {digest})");
+                let n_tok = man["n_tokens"].as_u64().unwrap_or(0) as usize;
+                match kernels_cuda::Forward::load(&dir, n_tok) {
+                    Ok(f) => (want, Some(f)),
+                    Err(e) if want == Backend::Auto => {
+                        eprintln!("M8NET WARN: CUDA Forward load failed ({e}); --backend auto falls back to WGSL");
+                        (Backend::Wgsl, None)
+                    }
+                    Err(e) => {
+                        eprintln!("M8NET FATAL: CUDA Forward load failed: {e}");
+                        std::process::exit(3);
+                    }
+                }
+            }
+        },
+    };
+    #[cfg(not(feature = "cuda"))]
+    let backend: Backend = match flag_backend {
+        None | Some(Backend::Wgsl) => Backend::Wgsl,
+        Some(_) => {
+            eprintln!("M8NET FATAL: --backend cuda|auto requested but this binary is built without --features cuda (no CUDA toolkit link); refusing to run and refusing to fall back silently");
+            std::process::exit(3);
+        }
+    };
+    println!("M8NET backend={backend:?}");
+
     // ---- per-unit forward closure (cloned-segment layer-loop primitives; mining and full-GPU-recompute verify share the same path)
     let mut forward_unit = |seed: &[u8; 32],
          dr: &[u8],
          prompt: Vec<i64>|
          -> Result<(Vec<i64>, String), String> {
+        // CUDA arm (B1b-2): the same judge-loop semantics through the
+        // kernels-cuda Forward (int8-resident tensor-core path, bit-exact vs
+        // the pack oracle). Digest computation and sampling stay on the
+        // shared CPU code (SMP1/DRAW1/DIG1 — one source for both backends).
+        // NOTE (B1b-2a): logits() downloads the full n x vocab rows every
+        // step; correctness first, the last-row-only fast path lands with the
+        // B1b-2b optimization pass.
+        #[cfg(feature = "cuda")]
+        {
+            if let Some(f) = cuda_fwd.as_mut() {
+                let mut seq: Vec<i64> = prompt;
+                let mut toks: Vec<i64> = Vec::new();
+                let mut logits_digest = String::new();
+                for step in 0..(4 + 1) {
+                    let n = seq.len();
+                    f.set_ids(&seq).map_err(|e| format!("cuda set_ids: {e}"))?;
+                    let lg_all: Vec<i64> = f.logits();
+                    let row_off: usize = (n - 1) * vocab;
+                    let last_row: Vec<i64> = lg_all[row_off..row_off + vocab].to_vec();
+                    if step == 4 {
+                        let mut hh = Sha256::new();
+                        hh.update(b"vidi/test/v0/fx/v1|"); // [domain-string substitution note] same fx face as the wgsl arm
+                        hh.update(b"logits");
+                        hh.update(b"|");
+                        hh.update(b"int64");
+                        hh.update(b"|");
+                        hh.update(format!("(1, {n}, {vocab})").as_bytes());
+                        hh.update(b"|");
+                        for v in &lg_all {
+                            hh.update(&v.to_le_bytes());
+                        }
+                        hh.update(b";");
+                        logits_digest = hh.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                    }
+                    if step < 4 {
+                        let draw_u = u64::from_le_bytes(dr[step * 8..step * 8 + 8].try_into().unwrap());
+                        let tok = sampler(&last_row, draw_u, Some(t_mul), Some(t_shift), Some(top_k), None,
+                                          act_q, big_q, log2e_v, &chain);
+                        toks.push(tok as i64);
+                        seq.push(tok as i64);
+                    }
+                }
+                return Ok((toks, logits_digest));
+            }
+        }
         let mut seq: Vec<i64> = prompt;
         let mut toks: Vec<i64> = Vec::new();
         let mut logits_digest = String::new();
