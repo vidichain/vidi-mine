@@ -3162,8 +3162,22 @@ fn main() {
                 let answer = (|| -> Result<serde_json::Value, String> {
                     let s = std::net::TcpStream::connect(&node_rpc)
                         .map_err(|e| format!("connect: {e}"))?;
-                    s.set_read_timeout(Some(std::time::Duration::from_secs(30)))
-                        .map_err(|e| format!("set_read_timeout: {e}"))?;
+                    // L1: the ordering answers hitr only after its GPU recompute
+                    // of this block. The old fixed 30s died against every real
+                    // verify (cuda 56.6s -> 100% accept-unknown, miner
+                    // bookkeeping blind, seal candidates never built); align to
+                    // the ordering-side verify wait budget (genesis.rs
+                    // Duration::from_secs(600)) — two distinct timers, only
+                    // this one moves. Env-overridable for drills; rollback
+                    // value = 30.
+                    let hit_answer_timeout_s: u64 = std::env::var("TN_HIT_ANSWER_TIMEOUT_S")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(600);
+                    s.set_read_timeout(Some(std::time::Duration::from_secs(
+                        hit_answer_timeout_s,
+                    )))
+                    .map_err(|e| format!("set_read_timeout: {e}"))?;
                     let mut w = &s;
                     w.write_all(format!("{req}\n").as_bytes())
                         .map_err(|e| format!("send: {e}"))?;
