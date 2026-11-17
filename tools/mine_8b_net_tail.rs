@@ -611,17 +611,41 @@
         }
 
         // (b) tip refresh (peer disconnect -> fall back to local wait-and-keep-mining; G5 clause)
+        // Diagnosis rule (S8a): a connect failure is the NORMAL node-down
+        // case (peer loading/restarting) and stays silent. Every OTHER
+        // failure is a confused state — a lockstep miner silently mining on
+        // a stale tip is a fork seed — so the failing step names itself and
+        // echoes the raw line before the G5 fallback below takes over.
+        // (The macro lives INSIDE the closure, after `line`: macro_rules!
+        // binds local identifiers at the definition site's scope, so `line`
+        // must be visible there.)
         let got: Option<(u64, String)> = (|| {
-            let s = std::net::TcpStream::connect(&node_rpc).ok()?;
-            s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
-            let mut w = &s;
-            w.write_all(b"{\"tip\":null}\n").ok()?;
-            let mut r = std::io::BufReader::new(s);
             let mut line = String::new();
-            r.read_line(&mut line).ok()?;
-            let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-            let t = v.get("tip")?;
-            Some((t["height"].as_u64()?, t["hash"].as_str()?.to_string()))
+            macro_rules! poll_step {
+                ($step:expr, $opt:expr) => {
+                    match $opt {
+                        Some(v) => v,
+                        None => {
+                            eprintln!("M8NET tip poll: failed at {} (raw={:?})", $step, line);
+                            return None;
+                        }
+                    }
+                };
+            }
+            let s = match std::net::TcpStream::connect(&node_rpc) {
+                Ok(s) => s,
+                Err(_) => return None, // node down/loading: the normal case, silent
+            };
+            poll_step!("set_read_timeout", s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok());
+            let mut w = &s;
+            poll_step!("send", w.write_all(b"{\"tip\":null}\n").ok());
+            let mut r = std::io::BufReader::new(s);
+            poll_step!("read", r.read_line(&mut line).ok());
+            let v: serde_json::Value = poll_step!("json", serde_json::from_str(line.trim()).ok());
+            let t = poll_step!("tip key", v.get("tip"));
+            let height = poll_step!("height u64", t["height"].as_u64());
+            let hash = poll_step!("hash str", t["hash"].as_str());
+            Some((height, hash.to_string()))
         })();
         match got {
             Some(t) => tip = Some(t),
@@ -788,8 +812,20 @@
                             "M8NET seal refused for h={qf}; dropping that entry (its escrow is unrecoverable via this seal)"
                         );
                         mined.retain(|(mh, _)| *mh != qf);
+                        // the drop must reach DISK now, not at the next accept:
+                        // a dropped entry left in the log resurrects on restart
+                        // and re-enters a seal candidate (harmless — the node
+                        // refuses it again — but it burns rounds and violates
+                        // the frontier-persisted-before-next-seal contract)
+                        rewrite_mined_log(&mined_log_path, &mined);
                     } else {
-                        let mid = qf + (ql - qf + 1) / 2;
+                        // S8 gate found this: the old `qf + (ql-qf+1)/2` maps a
+                        // 2-entry range to mid=ql, so lo equals the FULL range
+                        // and hi is empty — a refused 2-entry candidate (the
+                        // trigger=2 norm) retried itself forever. floor-halving
+                        // gives lo=[qf..=mid], hi=[mid+1..=ql] with lo strictly
+                        // smaller for every range size >= 2.
+                        let mid = qf + (ql - qf) / 2;
                         let lo = build_seal_hex_range(
                             &mined,
                             &miner_addr,
@@ -871,16 +907,37 @@
                     tip = None; // force a refresh; the chain may have moved past it
                     continue;
                 }
+                // Same diagnosis rule as the tip poll (S8a): connect is the
+                // normal node-down case (silent); every other failure names
+                // itself and echoes the raw line — an empty pool silently
+                // mined into blocks would look like throughput loss, not a
+                // node confusion. Macro inside the closure after `line`
+                // (macro_rules binds locals at the definition site).
                 let pool_txs: Vec<tnet_core::v03::TxV03> = (|| {
-                    let s = std::net::TcpStream::connect(&node_rpc).ok()?;
-                    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
-                    let mut w = &s;
-                    w.write_all(b"{\"pool\":null}\n").ok()?;
-                    let mut r = std::io::BufReader::new(s);
                     let mut line = String::new();
-                    r.read_line(&mut line).ok()?;
-                    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-                    let arr = v.get("pool")?["txs"].as_array()?.clone();
+                    macro_rules! pool_step {
+                        ($step:expr, $opt:expr) => {
+                            match $opt {
+                                Some(v) => v,
+                                None => {
+                                    eprintln!("M8NET pool poll: failed at {} (raw={:?})", $step, line);
+                                    return None;
+                                }
+                            }
+                        };
+                    }
+                    let s = match std::net::TcpStream::connect(&node_rpc) {
+                        Ok(s) => s,
+                        Err(_) => return None, // node down/loading: normal, silent
+                    };
+                    pool_step!("set_read_timeout", s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok());
+                    let mut w = &s;
+                    pool_step!("send", w.write_all(b"{\"pool\":null}\n").ok());
+                    let mut r = std::io::BufReader::new(s);
+                    pool_step!("read", r.read_line(&mut line).ok());
+                    let v: serde_json::Value = pool_step!("json", serde_json::from_str(line.trim()).ok());
+                    let p = pool_step!("pool key", v.get("pool"));
+                    let arr = pool_step!("pool txs", p["txs"].as_array()).clone();
                     let mut out = Vec::new();
                     for t in arr.iter().take(32) {
                         let hex = match t.as_str() {
