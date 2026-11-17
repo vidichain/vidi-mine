@@ -535,6 +535,34 @@
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(16);
+    // C4: startup rebuild — the chain is authoritative for "which blocks are
+    // mine"; the jsonl cache unions into it. TN_SEAL_REBUILD=0 disables.
+    if std::env::var("TN_SEAL_REBUILD")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1)
+        != 0
+    {
+        match rebuild_mined_from_chain(&node_rpc, &miner_addr, &mut mined) {
+            Ok((added, corrected)) => {
+                if added + corrected > 0 {
+                    println!(
+                        "M8NET seal memory rebuild: +{added} from chain, {corrected} corrected; {} entries now",
+                        mined.len()
+                    );
+                    rewrite_mined_log(&mined_log_path, &mined);
+                } else {
+                    println!(
+                        "M8NET seal memory rebuild: cache agrees with the chain ({} entries)",
+                        mined.len()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("M8NET seal memory rebuild skipped: {e} (cache stands alone)");
+            }
+        }
+    }
     // A hit answer in flight: (height, local hash, nonce, unit_ms, toks,
     // receiver). The submission runs on a background thread because the
     // node answers hitr only after gpu_recompute — which asks THIS loop to
@@ -1291,14 +1319,9 @@ fn build_seal_hex_range(
         if *mh < first {
             continue;
         }
-        let mut hb = [0u8; 32];
-        for i in 0..32 {
-            hb[i] = u8::from_str_radix(&hash_hex[i * 2..i * 2 + 2], 16)
-                .map_err(|e| format!("mined hash hex: {e}"))?;
-        }
         if leaves.len() as u64 >= tnet_core::v03::SEAL_RUN_MAX {
             // C3: the doc always claimed a SEAL_RUN_MAX cap but the code never
-            // clamped -- >32 own blocks in range built a seal the chain rejects
+            // clamped — >32 own blocks in range built a seal the chain rejects
             // for sure (count gate). Keep the OLDEST 32 (escrow burns by age,
             // so oldest-first is also the economically right order); the
             // remainder stays in `mined` and the trigger seals it next round.
@@ -1307,6 +1330,11 @@ fn build_seal_hex_range(
             );
             actual_last = prev_mh;
             break;
+        }
+        let mut hb = [0u8; 32];
+        for i in 0..32 {
+            hb[i] = u8::from_str_radix(&hash_hex[i * 2..i * 2 + 2], 16)
+                .map_err(|e| format!("mined hash hex: {e}"))?;
         }
         leaves.push(tnet_core::v03::seal_leaf(*mh, &hb));
         prev_mh = *mh;
@@ -1329,6 +1357,65 @@ fn build_seal_hex_range(
         vec![hexs(&tnet_core::v03::encode_seal_v03(&seal)?)],
         actual_last,
     ))
+}
+
+/// C4: chain-authoritative seal-candidate rebuild. The chain decides "which
+/// blocks are mine"; the jsonl is a cache. Pages {"mine":{miner,from,to}} over
+/// [1..=tip] and reconciles `mined` with the chain's word: cache-missing
+/// heights are inserted, cache hash mismatches are corrected to the chain.
+/// Returns (added, corrected).
+fn rebuild_mined_from_chain(
+    node_rpc: &str,
+    miner_addr: &[u8; 33],
+    mined: &mut Vec<(u64, String)>,
+) -> Result<(usize, usize), String> {
+    let q = |msg: &str| -> Result<serde_json::Value, String> {
+        use std::io::{BufRead as _, Write as _};
+        let s = std::net::TcpStream::connect(node_rpc).map_err(|e| format!("connect: {e}"))?;
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .map_err(|e| format!("set_read_timeout: {e}"))?;
+        let mut w = &s;
+        w.write_all(format!("{msg}\n").as_bytes())
+            .map_err(|e| format!("send: {e}"))?;
+        let mut r = std::io::BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+        serde_json::from_str::<serde_json::Value>(line.trim())
+            .map_err(|e| format!("decode: {e} (raw={line:?})"))
+    };
+    let tip = q("{\"tip\":null}")?["tip"]["height"]
+        .as_u64()
+        .ok_or("tip: no height")?;
+    mined.sort_by_key(|(mh, _)| *mh);
+    let mut added = 0usize;
+    let mut corrected = 0usize;
+    let mut from = 1u64;
+    while from <= tip {
+        let to = (from + 255).min(tip);
+        let req = serde_json::json!({"mine": {"miner": hexs(miner_addr), "from": from, "to": to}});
+        let resp = q(&req.to_string())?;
+        let pairs = resp["mine"]["pairs"]
+            .as_array()
+            .ok_or_else(|| format!("mine: no pairs in {resp}"))?;
+        for p in pairs {
+            let h = p[0].as_u64().ok_or("pair: no height")?;
+            let hash = p[1].as_str().ok_or("pair: no hash")?.to_string();
+            match mined.binary_search_by(|(mh, _)| mh.cmp(&h)) {
+                Ok(i) => {
+                    if mined[i].1 != hash {
+                        mined[i].1 = hash;
+                        corrected += 1;
+                    }
+                }
+                Err(i) => {
+                    mined.insert(i, (h, hash));
+                    added += 1;
+                }
+            }
+        }
+        from = to + 1;
+    }
+    Ok((added, corrected))
 }
 
 fn hexb_v(s: &str) -> Vec<u8> {
