@@ -15,6 +15,9 @@
 
     /// [Domain-string substitution note] mine_8b.rs:1230 `pow_seed` wrapped in its testnet form:
     /// domain string b"norma/pow/seed/v1" -> b"vidi/test/v0/pow/seed/v1", everything else verbatim.
+    /// Kept for the generator's clone-integrity probe (the substituted domain string lives here);
+    /// v0.3 block seeds derive through tnet-core's pow_seed_v03 (envelope binding) instead.
+    #[allow(dead_code)]
     fn pow_seed_test_net(prev: &[u8], miner: &[u8], nonce: u64, height: u64) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(b"vidi/test/v0/pow/seed/v1");
@@ -58,6 +61,8 @@
         (sk, pk, m32, addr_v1)
     };
     let miner_pk_hex = hexs(&miner_pk_bytes);
+    // v0.3: the header's miner field is the 33-byte address (ver byte + pk hash)
+    let miner_addr: [u8; 33] = tnet_core::v03::addr_bytes_of_pk(&miner_pk_bytes);
     let miner_id: [u8; 32] = {
         let mut a = [0u8; 32];
         for i in 0..32 {
@@ -373,7 +378,13 @@
             let row_off = ((n - 1) * vocab * 8) as u64;
             let last_row: Vec<u8>;
             if need_full {
+                // B1b-2b② measurement: split the step-4 cost into PCIe readback
+                // vs CPU digest (the digest hashes ALL n x vocab rows — protocol
+                // face; if it dominates, the cost is CPU hashing, not GPU work).
+                let t_rb = std::time::Instant::now();
                 let fb = readback(&device, &queue, &logits_b, (n * vocab * 8) as u64);
+                let rb_ms = t_rb.elapsed().as_secs_f64() * 1e3;
+                let t_dg = std::time::Instant::now();
                 let mut hh = Sha256::new();
                 hh.update(b"vidi/test/v0/fx/v1|"); // [domain-string substitution note] norma/fx/v1| -> test
                 hh.update(b"logits");
@@ -385,6 +396,11 @@
                 hh.update(&fb);
                 hh.update(b";");
                 logits_digest = hh.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                let dg_ms = t_dg.elapsed().as_secs_f64() * 1e3;
+                eprintln!(
+                    "M8NET step4 readback={rb_ms:.0}ms digest={dg_ms:.0}ms bytes={}",
+                    fb.len()
+                );
                 last_row = fb[row_off as usize..row_off as usize + vocab * 8].to_vec();
             } else {
                 last_row = readback_range(&device, &queue, &logits_b, row_off, (vocab * 8) as u64);
@@ -404,7 +420,7 @@
 
     // ---- mining main loop
     let dom_draws: &[u8] = b"vidi/test/v0/draws/v1"; // [domain-string substitution note] norma/draws/v1 -> test
-    let mut tip: Option<(u64, String, u32)> = None; // (height, prev_hex, bits)
+    let mut tip: Option<(u64, String)> = None; // (height, tip-hash hex — the v0.3 tip face)
     let mut nonce: u64 = {
         let t = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -461,7 +477,7 @@
         }
 
         // (b) tip refresh (peer disconnect -> fall back to local wait-and-keep-mining; G5 clause)
-        let got: Option<(u64, String, u32)> = (|| {
+        let got: Option<(u64, String)> = (|| {
             let s = std::net::TcpStream::connect(&node_rpc).ok()?;
             s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
             let mut w = &s;
@@ -470,12 +486,8 @@
             let mut line = String::new();
             r.read_line(&mut line).ok()?;
             let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-            let t = v.get("tipr")?;
-            Some((
-                t["height"].as_u64()?,
-                t["prev"].as_str()?.to_string(),
-                t["bits"].as_u64()? as u32,
-            ))
+            let t = v.get("tip")?;
+            Some((t["height"].as_u64()?, t["hash"].as_str()?.to_string()))
         })();
         match got {
             Some(t) => tip = Some(t),
@@ -488,8 +500,8 @@
                 // keep the old tip and keep mining locally (G5 degradation clause); retry the refresh next round
             }
         }
-        let (tip_h, prev_hex, bits) = tip.clone().unwrap();
-        let h = tip_h + 1; // TIP returns the chain-top height; height to mine = +1 (v0.1 fix: the first version mistakenly mined h=0 and was correctly rejected by the node)
+        let (tip_h, prev_hex) = tip.clone().unwrap();
+        let h = tip_h + 1; // TIP returns the chain-top height; height to mine = +1
         // graceful-shutdown hook (§2.1-1 discipline): exit naturally once the stop file is detected (checked once per unit)
         if std::env::var("TN_STOP_FILE").ok()
             .map(|p| std::fs::metadata(p).is_ok())
@@ -498,17 +510,156 @@
             println!("M8NET stop-file detected, exiting gracefully");
             break;
         }
-
-        // (c) one mining attempt (judge loop: seed -> prompt -> draws -> 5x forward -> digests -> check_target)
-        let seed = pow_seed_test_net(&prev_hex_bytes(&prev_hex), &miner_id, nonce, h);
-        let seed_hex = hexs(&seed);
+        // v0.3: the block is built FROM THE TEMPLATE ({"template"} RPC). The
+        // pinned six fields — height/prev/bits/prev_ts/state_root/txs — are
+        // copied VERBATIM: template.state_root is computed by the node against
+        // exactly that tx set, so mixing a pool read with a template read
+        // yields blocks whose tx set and state root disagree (a failure that
+        // masquerades as "wrong state root"). pool.txs stays an observation
+        // face for scan/ops; it is NEVER a block-building source here.
+        // Fallback when the template RPC is unavailable (pre-template node):
+        // the interim path — pool.txs with state_root=None — is valid only
+        // inside the first 30-block epoch and off checkpoints; beyond that the
+        // miner pauses rather than guess a root.
+        let ts_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let tpl_req = serde_json::json!({"template": {"miner": hexs(&miner_addr)}});
+        let got_tpl: Option<(u64, String, u8, Option<[u8; 32]>, Vec<tnet_core::v03::TxV03>, usize)> = (|| {
+            let s = std::net::TcpStream::connect(&node_rpc).ok()?;
+            s.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok()?;
+            let mut w = &s;
+            w.write_all(format!("{tpl_req}\n").as_bytes()).ok()?;
+            let mut r = std::io::BufReader::new(s);
+            let mut line = String::new();
+            r.read_line(&mut line).ok()?;
+            let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+            let t = v.get("template")?;
+            let height = t["height"].as_u64()?;
+            let prev = t["prev"].as_str()?.to_string();
+            let bits = u8::try_from(t["bits"].as_u64()?).ok()?;
+            let sr = match t["state_root"].as_str() {
+                Some(x) if !x.is_empty() => {
+                    let b = tnet_core::tx::hex_to_bytes(x).ok()?;
+                    Some(<[u8; 32]>::try_from(b).ok()?)
+                }
+                _ => None,
+            };
+            let mut txs = Vec::new();
+            for x in t["txs"].as_array()? {
+                let b = tnet_core::tx::hex_to_bytes(x.as_str()?).ok()?;
+                txs.push(tnet_core::v03::decode_tx_v03(&b).ok()?);
+            }
+            let echo = t["seals_echo"].as_array()?.len();
+            // the escrow leaf is keyed by (address, height): a root computed
+            // for another miner can never match ours — assert the echo
+            if t["miner"].as_str()? != hexs(&miner_addr) {
+                return None;
+            }
+            Some((height, prev, bits, sr, txs, echo))
+        })();
+        let (params, body_txs, seals_expected) = match got_tpl {
+            Some((th, tprev, tbits, tsr, ttxs, techo)) => (
+                tnet_core::v03::AssembleParams {
+                    height: th,
+                    prev: prev32(&tprev),
+                    ts: ts_now, // > prev_ts by construction (wall clock ahead of the chain)
+                    bits: tbits,
+                    miner: miner_addr,
+                    state_root: tsr,
+                    base_fee: 0,
+                    fee_burned: 0,
+                },
+                ttxs,
+                techo,
+            ),
+            None => {
+                // interim fallback: pool.txs with state_root=None; the pause
+                // stub stays the fail-closed bottom line for heights the
+                // interim path cannot answer for
+                if h > 30 || h % 50 == 0 {
+                    static PAUSED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if PAUSED_AT.swap(h, std::sync::atomic::Ordering::Relaxed) != h {
+                        eprintln!(
+                            "M8NET paused at h={h}: template RPC unavailable and h>30 needs a bits feed / h%50==0 needs a state_root feed"
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    tip = None; // force a refresh; the chain may have moved past it
+                    continue;
+                }
+                let pool_txs: Vec<tnet_core::v03::TxV03> = (|| {
+                    let s = std::net::TcpStream::connect(&node_rpc).ok()?;
+                    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+                    let mut w = &s;
+                    w.write_all(b"{\"pool\":null}\n").ok()?;
+                    let mut r = std::io::BufReader::new(s);
+                    let mut line = String::new();
+                    r.read_line(&mut line).ok()?;
+                    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+                    let arr = v.get("pool")?["txs"].as_array()?.clone();
+                    let mut out = Vec::new();
+                    for t in arr.iter().take(32) {
+                        let hex = match t.as_str() {
+                            Some(x) => x,
+                            None => continue,
+                        };
+                        let bytes = match tnet_core::tx::hex_to_bytes(hex) {
+                            Ok(b) => b,
+                            Err(_) => continue,
+                        };
+                        match tnet_core::v03::decode_tx_v03(&bytes) {
+                            Ok(tx) => out.push(tx),
+                            Err(e) => eprintln!("M8NET pool tx decode failed, skipping: {e}"),
+                        }
+                    }
+                    Some(out)
+                })()
+                .unwrap_or_default();
+                (
+                    tnet_core::v03::AssembleParams {
+                        height: h,
+                        prev: prev32(&prev_hex),
+                        ts: ts_now,
+                        bits: tnet_core::START_BITS as u8,
+                        miner: miner_addr,
+                        state_root: None,
+                        base_fee: 0,
+                        fee_burned: 0,
+                    },
+                    pool_txs,
+                    0,
+                )
+            }
+        };
+        let mut block = tnet_core::v03::assemble_block(
+            &params,
+            &tnet_core::v03::BodyV03 { txs: body_txs, seals: vec![], vouches: vec![] },
+        )
+        .expect("assemble v0.3 block skeleton");
+        // template fidelity: the seal echo must match what we actually built
+        assert_eq!(
+            block.body.seals.len(),
+            seals_expected,
+            "seals_echo mismatch — the template and the block disagree on seals"
+        );
+        // (c) one mining attempt (judge loop: header skeleton -> seed -> prompt ->
+        // draws -> 5x forward -> digests -> check_target). envelope_hash_v03
+        // covers NO unit fields, so the seed derives from the assembled header
+        // (zeroed unit) before the forward runs — no circularity; the node
+        // recomputes the same seed from the submitted header via pow_seed_v03
+        // (envelope binding, acceptance cheap layer).
+        let seed = tnet_core::v03::pow_seed_v03(&block.header, nonce)
+            .expect("seed derives from the envelope");
+        block.header.unit.seed = seed;
         let prompt = pow2_pcg64::prompt_from_seed(&seed, 151936, 384);
-        let psha = {
+        let psha: [u8; 32] = {
             let mut hh = Sha256::new();
             for t in &prompt {
                 hh.update(t.to_le_bytes());
             }
-            hexs(&hh.finalize())
+            hh.finalize().into()
         };
         let dr = draws_bytes(&seed, 4, dom_draws);
         let u_t0 = std::time::Instant::now();
@@ -523,13 +674,19 @@
                 continue;
             }
         };
-
-        // pow_digest ([domain-string substitution note] norma/fx/v1| -> vidi/test/v0/fx/v1|; tag norma/pow/v1| -> test)
-        let tag_bytes = format!("vidi/test/v0/pow/v1|{logits_digest}");
-        let pow_digest: String = {
+        let ld_bytes: [u8; 32] = {
+            let mut a = [0u8; 32];
+            for i in 0..32 {
+                a[i] = u8::from_str_radix(&logits_digest[i * 2..i * 2 + 2], 16)
+                    .expect("logits_digest carries 64 hex chars");
+            }
+            a
+        };
+        // pow_digest (fx face; the same domains the node's cheap layer recomputes)
+        let pd_hex: String = {
             let mut hh = Sha256::new();
-            hh.update(b"vidi/test/v0/fx/v1|");
-            hh.update(tag_bytes.as_bytes());
+            hh.update(b"vidi/test/v0/fx/v1|"); // [domain-string substitution note] same fx face as forward_unit
+            hh.update(format!("vidi/test/v0/pow/v1|{logits_digest}").as_bytes());
             hh.update(b"|");
             hh.update(b"int64");
             hh.update(b"|");
@@ -541,15 +698,18 @@
             hh.update(b";");
             hh.finalize().iter().map(|b| format!("{b:02x}")).collect()
         };
-        // Hit test (post-mortem §1.1 height gating; same origin and same gate as the node's
-        // validate::cheap): h >= RETARGET2_HEIGHT -> bit-granularity v2 (leading zero bits >=
-        // bits, 2^-bits per unit); otherwise the legacy hex rule (first bits/4 hex chars zero).
-        // prims::check_target is frozen and untouched.
-        let hit = if h >= tnet_core::RETARGET2_HEIGHT {
-            tnet_core::validate::check_target_v2(&pow_digest, bits as usize)
-        } else {
-            pow_digest[..(bits as usize / 4)].chars().all(|c| c == '0') // check_target floor, verbatim
+        let pd_bytes: [u8; 32] = {
+            let mut a = [0u8; 32];
+            for i in 0..32 {
+                a[i] = u8::from_str_radix(&pd_hex[i * 2..i * 2 + 2], 16)
+                    .expect("pow_digest carries 64 hex chars");
+            }
+            a
         };
+        // Hit test: v0.3 is all-epoch bit-granularity v2 from genesis (leading
+        // zero bits >= bits, 2^-bits per unit); the v1 hex-prefix branch and
+        // the RETARGET2_HEIGHT gate are v0.2-only history.
+        let hit = tnet_core::validate::check_target_v2(&pd_hex, tnet_core::START_BITS as usize);
         if t_win.elapsed().as_secs() >= 60 {
             println!(
                 "M8NET stats: {n_win} units/{:.0}s ({:.2} u/s) nonce={nonce} hits={n_hit}",
@@ -564,86 +724,21 @@
             continue;
         }
         n_hit += 1;
-        // (d) on hit -> submit block request
-        let ts_now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let (cb_m, cb_s) = tnet_core::coinbase_split(tnet_core::REWARD_ATOMS, h);
-        let cb_m: u64 = cb_m.try_into().unwrap();
-        let cb_s: u64 = cb_s.try_into().unwrap();
-        // v0.1: pull mempool txs (<=32 entries; tx_id = sha256 of the serde_json serialization)
-        let pool_txs: Vec<serde_json::Value> = (|| {
-            let s = std::net::TcpStream::connect(&node_rpc).ok()?;
-            s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
-            let mut w = &s;
-            w.write_all(b"{\"pool\":null}
-").ok()?;
-            let mut r = std::io::BufReader::new(s);
-            let mut line = String::new();
-            r.read_line(&mut line).ok()?;
-            let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-            Some(v.get("poolr")?["txs"].as_array()?.clone())
-        })()
-        .unwrap_or_default();
-        let pool_txs = pool_txs.into_iter().take(32).collect::<Vec<_>>();
-        let tx_ids: Vec<String> = pool_txs
-            .iter()
-            .map(|t| {
-                // same origin as the node: deserialize into the Tx struct, then compute via canonical_preimage+sig
-                let tx: tnet_core::tx::Tx = serde_json::from_value(t.clone())
-                    .expect("failed to deserialize mempool tx");
-                tnet_core::tx::tx_id(&tx)
-            })
-            .collect();
-        let tx_root_hex = {
-            let mut hh = Sha256::new();
-            for id in &tx_ids {
-                let bytes = (0..id.len() / 2)
-                    .map(|i| u8::from_str_radix(&id[i * 2..i * 2 + 2], 16).unwrap());
-                for bb in bytes {
-                    hh.update([bb]);
-                }
+        block.header.unit.nonce = nonce;
+        block.header.unit.prompt_sha = psha;
+        block.header.unit.toks = toks.clone();
+        block.header.unit.logits_digest = ld_bytes;
+        block.header.unit.pow_digest = pd_bytes;
+        let face = match tnet_core::v03::encode_block_v03(&block) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("M8NET FATAL: encode_block_v03 failed: {e}");
+                std::process::exit(5);
             }
-            hexs(&hh.finalize())
         };
-        let mut block = serde_json::json!({
-            "height": h, "prev": prev_hex, "ts": ts_now, "bits": bits,
-            "unit": {"seed": seed_hex, "nonce": nonce, "prompt_sha": psha,
-                     "toks": toks, "logits_digest": logits_digest, "pow_digest": pow_digest},
-            "miner": miner_hex32,
-            "coinbase_miner": cb_m,
-            "coinbase_stake": cb_s,
-            "txs": pool_txs,
-            "tx_root": tx_root_hex,
-            "miner_pk": miner_pk_hex,
-            "sig": ""
-        });
-        // v0.1: miner signature (canonical form without the sig line)
-        {
-            let blk: tnet_core::Block = serde_json::from_value(block.clone()).expect("failed to deserialize block");
-            let canon = tnet_core::canonical_block_without_sig(&blk);
-            // A0/A+: deterministic rnd=0 signing with a mandatory self-verify;
-            // SelfVerifyFailed is fatal — the miner stops, it must never submit
-            // a block its own key cannot verify.
-            let miner_pk = tnet_core::tx::hex_to_bytes(&miner_pk_hex).expect("miner pk hex");
-            let sig = match tnet_core::keys::sign_checked(&miner_sk, &miner_pk, canon.as_bytes()) {
-                Ok(s) => s,
-                Err(tnet_core::keys::SignError::SelfVerifyFailed) => {
-                    eprintln!("M8NET FATAL: self-verify failed on block signature; stopping miner");
-                    std::process::exit(3);
-                }
-                Err(e) => {
-                    // a miner that cannot sign is done: library errors on the
-                    // block signature are fatal as well (ctx is fixed, so this
-                    // should never happen in practice)
-                    eprintln!("M8NET FATAL: block signing failed: {e}");
-                    std::process::exit(3);
-                }
-            };
-            block["sig"] = serde_json::Value::String(hexs(&sig));
-        }
-        let req = serde_json::json!({"hit": {"b": block}});
+        let my_hash = tnet_core::v03::block_hash_v03(&block).expect("local header hash");
+        // (d) on hit -> submit the full block_wire hex face
+        let req = serde_json::json!({"hit": {"face": hexs(&face)}});
         let hit_res: Option<serde_json::Value> = (|| {
             let s = std::net::TcpStream::connect(&node_rpc).ok()?;
             s.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok()?;
@@ -656,11 +751,21 @@
         })();
         let ok = hit_res
             .as_ref()
-            .and_then(|v| v.get("okr"))
+            .and_then(|v| v.get("hitr"))
             .map(|o| o["ok"].as_bool().unwrap_or(false))
             .unwrap_or(false);
         if ok {
-            let bh = hit_res.unwrap()["okr"]["hash"].as_str().unwrap_or("?").to_string();
+            let bh = hit_res.unwrap()["hitr"]["hash"].as_str().unwrap_or("?").to_string();
+            // gate: the node's hash must equal the hash of what we built — a
+            // mismatch means a wire-face bug and must never be shrugged off
+            if bh != hexs(&my_hash) {
+                eprintln!(
+                    "M8NET FATAL: node hash {}.. != local hash {}.. (wire-face mismatch); stopping",
+                    &bh[..16.min(bh.len())],
+                    &hexs(&my_hash)[..16]
+                );
+                std::process::exit(6);
+            }
             println!(
                 "M8NET HIT h={h} nonce={nonce} unit_ms={unit_ms:.0} hash={}.. toks={toks:?}",
                 &bh[..16.min(bh.len())]
@@ -683,6 +788,14 @@ fn prev_hex_bytes(s: &str) -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
         .collect()
+}
+
+/// Tip-hash hex -> the 32B prev a v0.3 header carries.
+fn prev32(s: &str) -> [u8; 32] {
+    let v = prev_hex_bytes(s);
+    let mut a = [0u8; 32];
+    a.copy_from_slice(&v);
+    a
 }
 
 fn hexb_v(s: &str) -> Vec<u8> {
