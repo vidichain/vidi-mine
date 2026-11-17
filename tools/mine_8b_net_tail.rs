@@ -92,7 +92,7 @@
         [u8; 32],
         u64,
         u64,
-        [u8; 32],
+        [u8; 33],
         std::sync::mpsc::Sender<String>,
     )>();
     {
@@ -102,28 +102,55 @@
                 let Ok(s) = st else { continue };
                 let job_tx = job_tx.clone();
                 std::thread::spawn(move || {
+                    // Every failure path answers {"vr":{"ok":false,"err":..}} — a
+                    // silent drop makes "bad request" and "server dead"
+                    // indistinguishable on the node side (v0.3 lesson: the 33B
+                    // miner address used to be length-checked against 32 and the
+                    // handler just returned, so the node read an empty line).
+                    let fail = |w: &mut std::net::TcpStream, err: &str| {
+                        let resp = serde_json::json!({"vr": {"ok": false, "err": err,
+                            "toks": null, "logits_digest": null, "pow_digest": null,
+                            "prompt_sha": null}});
+                        let _ = w.write_all(format!("{resp}\n").as_bytes());
+                    };
                     let mut w = match s.try_clone() {
                         Ok(w) => w,
-                        Err(_) => return,
+                        Err(e) => {
+                            eprintln!("M8NET verify: stream clone failed: {e}");
+                            return; // no handle to answer on — the one allowed silent exit
+                        }
                     };
                     let mut r = std::io::BufReader::new(s);
                     let mut line = String::new();
                     if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        fail(&mut w, "empty request line");
                         return;
                     }
                     let v: serde_json::Value = match serde_json::from_str(line.trim()) {
                         Ok(v) => v,
-                        Err(_) => return,
+                        Err(e) => {
+                            fail(&mut w, &format!("bad json: {e}"));
+                            return;
+                        }
                     };
-                    let Some(vin) = v.get("verify") else { return };
+                    let Some(vin) = v.get("verify") else {
+                        fail(&mut w, "missing verify key");
+                        return;
+                    };
                     let seed_b = hexb_v(vin["seed"].as_str().unwrap_or(""));
                     let miner_b = hexb_v(vin["miner"].as_str().unwrap_or(""));
-                    if seed_b.len() != 32 || miner_b.len() != 32 {
+                    // v0.3 addresses are 33 bytes (ver byte + 32); seeds stay 32
+                    if seed_b.len() != 32 || miner_b.len() != 33 {
+                        fail(&mut w, &format!(
+                            "field length: seed {}B / miner {}B (want 32/33)",
+                            seed_b.len(),
+                            miner_b.len()
+                        ));
                         return;
                     }
                     let mut seed_a = [0u8; 32];
                     seed_a.copy_from_slice(&seed_b);
-                    let mut miner_a = [0u8; 32];
+                    let mut miner_a = [0u8; 33];
                     miner_a.copy_from_slice(&miner_b);
                     let (back, rx) = std::sync::mpsc::channel::<String>();
                     let _ = job_tx.send((
@@ -133,8 +160,11 @@
                         miner_a,
                         back,
                     ));
-                    if let Ok(resp) = rx.recv_timeout(std::time::Duration::from_secs(590)) {
-                        let _ = w.write_all(resp.as_bytes());
+                    match rx.recv_timeout(std::time::Duration::from_secs(590)) {
+                        Ok(resp) => {
+                            let _ = w.write_all(resp.as_bytes());
+                        }
+                        Err(_) => fail(&mut w, "verify job timed out"),
                     }
                 });
             }
@@ -739,23 +769,34 @@
         let my_hash = tnet_core::v03::block_hash_v03(&block).expect("local header hash");
         // (d) on hit -> submit the full block_wire hex face
         let req = serde_json::json!({"hit": {"face": hexs(&face)}});
-        let hit_res: Option<serde_json::Value> = (|| {
-            let s = std::net::TcpStream::connect(&node_rpc).ok()?;
-            s.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok()?;
+        // Diagnosable submission: every failure names its step and carries the
+        // raw answer. "hit rejected: None" once logged a SUCCESSFUL acceptance
+        // as a rejection — five `.ok()?` collapsed read-timeout and decode
+        // failure into one None while the node had committed the block (the
+        // main loop was blocked waiting for the hitr that depends on the
+        // verify job the same loop must serve; the 30s read timeout broke the
+        // self-deadlock and the answer went to nobody).
+        let hit_answer = (|| -> Result<serde_json::Value, String> {
+            let s = std::net::TcpStream::connect(&node_rpc).map_err(|e| format!("connect: {e}"))?;
+            s.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+                .map_err(|e| format!("set_read_timeout: {e}"))?;
             let mut w = &s;
-            w.write_all(format!("{req}\n").as_bytes()).ok()?;
+            w.write_all(format!("{req}\n").as_bytes()).map_err(|e| format!("send: {e}"))?;
             let mut r = std::io::BufReader::new(s);
             let mut line = String::new();
-            r.read_line(&mut line).ok()?;
-            serde_json::from_str(line.trim()).ok()
+            r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+            let raw = line.clone();
+            serde_json::from_str::<serde_json::Value>(line.trim())
+                .map_err(|e| format!("decode: {e} (raw={raw:?})"))
         })();
-        let ok = hit_res
+        let ok = hit_answer
             .as_ref()
+            .ok()
             .and_then(|v| v.get("hitr"))
             .map(|o| o["ok"].as_bool().unwrap_or(false))
             .unwrap_or(false);
         if ok {
-            let bh = hit_res.unwrap()["hitr"]["hash"].as_str().unwrap_or("?").to_string();
+            let bh = hit_answer.as_ref().unwrap()["hitr"]["hash"].as_str().unwrap_or("?").to_string();
             // gate: the node's hash must equal the hash of what we built — a
             // mismatch means a wire-face bug and must never be shrugged off
             if bh != hexs(&my_hash) {
@@ -770,8 +811,12 @@
                 "M8NET HIT h={h} nonce={nonce} unit_ms={unit_ms:.0} hash={}.. toks={toks:?}",
                 &bh[..16.min(bh.len())]
             );
+        } else if let Err(e) = &hit_answer {
+            // accept-unknown: the node may still commit this block — never log
+            // it as a plain rejection; refresh the tip and let the chain speak
+            eprintln!("M8NET hit: no hitr answer ({e}); refreshing tip (accept-unknown)");
         } else {
-            println!("M8NET hit rejected h={h}: {hit_res:?}");
+            println!("M8NET hit rejected h={h}: {:?}", hit_answer);
         }
         tip = None; // force a tip refresh
         nonce = nonce.wrapping_add(1);
