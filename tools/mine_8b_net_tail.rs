@@ -255,6 +255,11 @@
     println!("M8NET backend={backend:?}");
 
     // ---- per-unit forward closure (cloned-segment layer-loop primitives; mining and full-GPU-recompute verify share the same path)
+    // B1b-2c localization instrument: TN_B2C_TRACE gates per-layer x digests at
+    // step 0 in BOTH arms (wgsl reads back x after each layer; cuda uses the
+    // P2-era tape via logits_with_tape). Default off: no digests, no extra
+    // readbacks, byte path untouched.
+    let b2c_trace = std::env::var("TN_B2C_TRACE").is_ok();
     let mut forward_unit = |seed: &[u8; 32],
          dr: &[u8],
          prompt: Vec<i64>|
@@ -275,7 +280,16 @@
                 for step in 0..(4 + 1) {
                     let n = seq.len();
                     f.set_ids(&seq).map_err(|e| format!("cuda set_ids: {e}"))?;
-                    let lg_all: Vec<i64> = f.logits();
+                    let lg_all: Vec<i64> = if step == 0 && b2c_trace {
+                        // one taped forward = same compute + per-layer x hashes
+                        let (lg, tp) = f.logits_with_tape();
+                        for (li, h) in tp.iter().enumerate() {
+                            println!("B2C C L{} x_mlp {h}", li + 1);
+                        }
+                        lg
+                    } else {
+                        f.logits()
+                    };
                     let row_off: usize = (n - 1) * vocab;
                     let last_row: Vec<i64> = lg_all[row_off..row_off + vocab].to_vec();
                     if step == 4 {
@@ -310,6 +324,15 @@
         for step in 0..(4 + 1) {
             let n = seq.len(); // shadows n_run (384..388); applies to the cloned-segment layer loop
             embed_x0(&seq, &mut x0_bytes);
+            if step == 0 && b2c_trace {
+                let mut hh = Sha256::new();
+                hh.update(&x0_bytes);
+                let d = hh.finalize();
+                println!(
+                    "B2C W L0 x_in {}",
+                    d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
+                );
+            }
             // [221 no-ReBAR compatibility v5] x0 (12.7MB) goes through bar1_write (MAP staging + retries)
             const EMB_CHUNK: usize = 4 * 1024 * 1024;
             for (i, chunk) in x0_bytes.chunks(EMB_CHUNK).enumerate() {
@@ -395,6 +418,24 @@
                     dispatch(&gpu, "addres", &[&x_b, &d_outb, &x2_b, &prm], n * h_dim, 256, 0);
                 }
                 std::mem::swap(&mut x_b, &mut x2_b);
+                if step == 0 && b2c_trace {
+                    let xb = readback(&device, &queue, &x_b, (n * h_dim * 8) as u64);
+                    let mut hh = Sha256::new();
+                    hh.update(&xb);
+                    let d = hh.finalize();
+                    println!(
+                        "B2C W L{} x_mlp {}",
+                        li + 1,
+                        d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
+                    );
+                    // B1b-2c: full post-L0 bytes for the wgsl↔cuda element diff
+                    if li == 0 {
+                        if let Ok(p) = std::env::var("TN_B2C_DUMP_L1") {
+                            std::fs::write(&p, &xb).expect("write wgsl L1 dump");
+                            println!("B2C W L1 dump: {} bytes -> {p}", xb.len());
+                        }
+                    }
+                }
             }
             device.poll(wgpu::Maintain::Wait);
             {
