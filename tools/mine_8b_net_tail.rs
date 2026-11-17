@@ -468,14 +468,16 @@
     // only when a seals>=1 block is accepted, and it is persisted BEFORE the
     // next seal is built (re-sealing a covered range is a DoubleSeal slash).
     //
-    // AUTHORITY ORDER: the CHAIN is authoritative, this file is only a cache
-    // to speed the seal up. The path lives next to the key file (follows
-    // TN_KEY, never the binary's cwd). Startup reconciliation is partial by
-    // design: entries beyond the chain tip are trimmed once the first tip is
-    // known, and any hash-level lie surfaces as a template seal refusal
-    // (the node validates block_root against ITS chain), which clears this
-    // memory via the drift-clear path. Do NOT invert this: file first, chain
-    // second would seal against reorged blocks and burn the 64-block window.
+    // AUTHORITY ORDER: the CHAIN is authoritative, this file is only a
+    // HEIGHT-PRUNED cache with fail-closed refit — it speeds the seal up and
+    // is pruned by height against the tip, but hash-level truth lives on the
+    // node (there is no block-by-height RPC to check against). A hash-level
+    // lie therefore surfaces LATER, as a template seal refusal (the node
+    // validates block_root against ITS chain) — and the refusal bisects the
+    // candidate set instead of nuking it, so one stale entry costs a few
+    // extra rounds rather than the whole batch's escrow. Do NOT invert this:
+    // file first, chain second would seal against reorged blocks and burn
+    // the 64-block window.
     let mined_log_path = key_path.with_file_name("mined_blocks.jsonl");
     let mut mined: Vec<(u64, String)> = load_mined_log(&mined_log_path);
     if !mined.is_empty() {
@@ -485,8 +487,13 @@
             mined_log_path.display()
         );
     }
-    let mut seal_cache: Option<(Vec<String>, u64)> = None; // (seal hexes, last covered height)
-    const SEAL_TRIGGER: usize = 16;
+    // Candidate seals awaiting acceptance: (wire hexes, first, last). On a
+    // seal refusal the front candidate is bisected (see the drift arm).
+    let mut seal_queue: Vec<(Vec<String>, u64, u64)> = Vec::new();
+    let seal_trigger: usize = std::env::var("TN_SEAL_TRIGGER")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
     // A hit answer in flight: (height, local hash, nonce, unit_ms, toks,
     // receiver). The submission runs on a background thread because the
     // node answers hitr only after gpu_recompute — which asks THIS loop to
@@ -537,14 +544,14 @@
                         // range is a DoubleSeal slash).
                         mined.push((*ph, bh.clone()));
                         append_mined_log(&mined_log_path, *ph, &bh);
-                        if let Some((_, seal_last)) = &seal_cache {
-                            mined.retain(|(mh, _)| *mh > *seal_last);
+                        if let Some((_, qf, ql)) = seal_queue.first().cloned() {
+                            mined.retain(|(mh, _)| *mh > ql);
                             rewrite_mined_log(&mined_log_path, &mined);
+                            seal_queue.remove(0);
                             println!(
-                                "M8NET seal frontier advanced to h={seal_last}: {} unsealed candidate(s) remain",
+                                "M8NET seal frontier advanced to h={ql} (seal covered [{qf}..={ql}]): {} candidate(s) remain",
                                 mined.len()
                             );
-                            seal_cache = None;
                         }
                     } else if let Err(e) = &answer {
                         eprintln!("M8NET hit: no hitr answer ({e}); refreshing tip (accept-unknown)");
@@ -670,13 +677,41 @@
         // Fallback when the template RPC is unavailable (pre-template node):
         // the interim path — pool.txs with state_root=None — is valid only
         // inside the first 30-block epoch and off checkpoints; beyond that the
+        // C3: build a seal when enough own-mined blocks sit unsealed —
+        // trigger default 16 of the 32 cap (TN_SEAL_TRIGGER overrides), far
+        // inside the 64-block burn line.
+        if mined.len() >= seal_trigger && seal_queue.is_empty() {
+            match build_seal_hex_range(
+                &mined,
+                &miner_addr,
+                &miner_sk,
+                &miner_pk_bytes,
+                mined[0].0,
+                mined.last().unwrap().0,
+            ) {
+                Ok(hexes) => {
+                    let qf = mined[0].0;
+                    let ql = mined.last().unwrap().0;
+                    println!(
+                        "M8NET seal built over [{qf}..={ql}] ({} block(s)); submitting with the next template",
+                        hexes.len()
+                    );
+                    seal_queue.push((hexes, qf, ql));
+                }
+                Err(e) => {
+                    eprintln!("M8NET FATAL: seal build failed: {e}");
+                    std::process::exit(7);
+                }
+            }
+        }
         // miner pauses rather than guess a root.
         let ts_now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        let tpl_seals = seal_queue.first().map(|c| c.0.clone()).unwrap_or_default();
         let tpl_req = serde_json::json!({"template": {"miner": hexs(&miner_addr),
-            "seals": seal_cache.as_ref().map(|c| c.0.clone()).unwrap_or_default()}});
+            "seals": tpl_seals}});
         let got_tpl: Result<
             (u64, String, u8, Option<[u8; 32]>, Vec<tnet_core::v03::TxV03>, Vec<tnet_core::v03::SealV03>, Vec<String>),
             String,
@@ -731,17 +766,76 @@
         })();
         let got_tpl = match got_tpl {
             Ok(t) => Some(t),
-            // a seal refusal means the node disagrees with our mined-block
-            // memory (its validation is authoritative): clear the drift and
-            // rebuild honestly. Escrow for those blocks will burn after the
-            // window — a loud, honest loss, never a silent one.
+            // a seal refusal means the node's block_root validation disagrees
+            // with our mined-block memory. Bisect the front candidate instead
+            // of nuking every candidate: one stale entry then costs a few
+            // extra rounds, not the whole batch's escrow. Floor rule first:
+            // entries beyond the burn window are ash already — dropped
+            // outright, loudly.
             Err(e) if e.contains("seal") => {
-                eprintln!(
-                    "M8NET seal refused by the node ({e}); clearing mined-block memory — escrow for those blocks will burn (loud honest loss)"
-                );
-                mined.clear();
-                rewrite_mined_log(&mined_log_path, &mined);
-                seal_cache = None;
+                let before = mined.len();
+                mined.retain(|(mh, _)| *mh + tnet_core::v03::ESCROW_WINDOW > tip_h);
+                if mined.len() != before {
+                    println!(
+                        "M8NET seal memory: {} burned-window entr(y/ies) dropped (h+64 <= tip)",
+                        before - mined.len()
+                    );
+                }
+                if let Some((_, qf, ql)) = seal_queue.first().cloned() {
+                    seal_queue.remove(0);
+                    if qf == ql {
+                        eprintln!(
+                            "M8NET seal refused for h={qf}; dropping that entry (its escrow is unrecoverable via this seal)"
+                        );
+                        mined.retain(|(mh, _)| *mh != qf);
+                    } else {
+                        let mid = qf + (ql - qf + 1) / 2;
+                        let lo = build_seal_hex_range(
+                            &mined,
+                            &miner_addr,
+                            &miner_sk,
+                            &miner_pk_bytes,
+                            qf,
+                            mid,
+                        );
+                        let hi = build_seal_hex_range(
+                            &mined,
+                            &miner_addr,
+                            &miner_sk,
+                            &miner_pk_bytes,
+                            mid + 1,
+                            ql,
+                        );
+                        match (lo, hi) {
+                            (Ok(l), Ok(h)) => {
+                                // retry the low half first, then the high half
+                                seal_queue.insert(0, (h, mid + 1, ql));
+                                seal_queue.insert(0, (l, qf, mid));
+                                eprintln!(
+                                    "M8NET seal refused ({e}); bisecting [{qf}..={ql}] -> [{qf}..={mid}] + [{}..={ql}]",
+                                    mid + 1
+                                );
+                            }
+                            (Ok(l), Err(_)) => {
+                                seal_queue.insert(0, (l, qf, mid));
+                                eprintln!(
+                                    "M8NET seal refused ({e}); high half has no own blocks, retrying low half"
+                                );
+                            }
+                            (Err(_), Ok(h)) => {
+                                seal_queue.insert(0, (h, mid + 1, ql));
+                                eprintln!(
+                                    "M8NET seal refused ({e}); low half has no own blocks, retrying high half"
+                                );
+                            }
+                            (Err(le), Err(he)) => {
+                                eprintln!(
+                                    "M8NET seal bisect built nothing ({le}; {he}); candidates dropped"
+                                );
+                            }
+                        }
+                    }
+                }
                 None
             }
             Err(_) => None,
@@ -1060,21 +1154,25 @@ fn rewrite_mined_log(path: &std::path::Path, mined: &[(u64, String)]) {
 /// seal). count = the leaves actually covering OWN blocks — never the
 /// interval length. The seal bytes are stable (it covers past blocks), so
 /// the caller caches them until a seals>=1 acceptance lands.
-fn build_seal_hex(
+fn build_seal_hex_range(
     mined: &[(u64, String)],
     miner_addr: &[u8; 33],
     miner_sk: &[u8],
     miner_pk: &[u8],
+    first: u64,
+    last: u64,
 ) -> Result<Vec<String>, String> {
     if mined.is_empty() {
         return Err("no mined blocks".into());
     }
-    let first = mined[0].0;
-    let last = mined.last().unwrap().0.min(first + tnet_core::v03::SEAL_RUN_MAX - 1);
+    let last = mined.last().unwrap().0.min(last);
     let mut leaves = Vec::new();
     for (mh, hash_hex) in mined {
         if *mh > last {
             break;
+        }
+        if *mh < first {
+            continue;
         }
         let mut hb = [0u8; 32];
         for i in 0..32 {
@@ -1082,6 +1180,9 @@ fn build_seal_hex(
                 .map_err(|e| format!("mined hash hex: {e}"))?;
         }
         leaves.push(tnet_core::v03::seal_leaf(*mh, &hb));
+    }
+    if leaves.is_empty() {
+        return Err(format!("no own-mined blocks in [{first}..={last}]"));
     }
     let mut seal = tnet_core::v03::SealV03 {
         carries_pk: true,
