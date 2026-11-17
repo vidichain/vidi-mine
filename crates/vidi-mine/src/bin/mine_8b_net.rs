@@ -2774,9 +2774,8 @@ fn main() {
                 mined[0].0,
                 mined.last().unwrap().0,
             ) {
-                Ok(hexes) => {
+                Ok((hexes, ql)) => {
                     let qf = mined[0].0;
-                    let ql = mined.last().unwrap().0;
                     println!(
                         "M8NET seal built over [{qf}..={ql}] ({} block(s)); submitting with the next template",
                         hexes.len()
@@ -2904,23 +2903,23 @@ fn main() {
                             ql,
                         );
                         match (lo, hi) {
-                            (Ok(l), Ok(h)) => {
+                            (Ok((l, llast)), Ok((h, hlast))) => {
                                 // retry the low half first, then the high half
-                                seal_queue.insert(0, (h, mid + 1, ql));
-                                seal_queue.insert(0, (l, qf, mid));
+                                seal_queue.insert(0, (h, mid + 1, hlast));
+                                seal_queue.insert(0, (l, qf, llast));
                                 eprintln!(
-                                    "M8NET seal refused ({e}); bisecting [{qf}..={ql}] -> [{qf}..={mid}] + [{}..={ql}]",
+                                    "M8NET seal refused ({e}); bisecting [{qf}..={ql}] -> [{qf}..={llast}] + [{}..={hlast}]",
                                     mid + 1
                                 );
                             }
-                            (Ok(l), Err(_)) => {
-                                seal_queue.insert(0, (l, qf, mid));
+                            (Ok((l, llast)), Err(_)) => {
+                                seal_queue.insert(0, (l, qf, llast));
                                 eprintln!(
                                     "M8NET seal refused ({e}); high half has no own blocks, retrying low half"
                                 );
                             }
-                            (Err(_), Ok(h)) => {
-                                seal_queue.insert(0, (h, mid + 1, ql));
+                            (Err(_), Ok((h, hlast))) => {
+                                seal_queue.insert(0, (h, mid + 1, hlast));
                                 eprintln!(
                                     "M8NET seal refused ({e}); low half has no own blocks, retrying high half"
                                 );
@@ -3297,14 +3296,16 @@ fn build_seal_hex_range(
     miner_pk: &[u8],
     first: u64,
     last: u64,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, u64), String> {
     if mined.is_empty() {
         return Err("no mined blocks".into());
     }
     let last = mined.last().unwrap().0.min(last);
     let mut leaves = Vec::new();
+    let mut actual_last = last;
+    let mut prev_mh = 0u64;
     for (mh, hash_hex) in mined {
-        if *mh > last {
+        if *mh > actual_last {
             break;
         }
         if *mh < first {
@@ -3315,7 +3316,20 @@ fn build_seal_hex_range(
             hb[i] = u8::from_str_radix(&hash_hex[i * 2..i * 2 + 2], 16)
                 .map_err(|e| format!("mined hash hex: {e}"))?;
         }
+        if leaves.len() as u64 >= tnet_core::v03::SEAL_RUN_MAX {
+            // C3: the doc always claimed a SEAL_RUN_MAX cap but the code never
+            // clamped -- >32 own blocks in range built a seal the chain rejects
+            // for sure (count gate). Keep the OLDEST 32 (escrow burns by age,
+            // so oldest-first is also the economically right order); the
+            // remainder stays in `mined` and the trigger seals it next round.
+            eprintln!(
+                "M8NET seal: range [{first}..={last}] exceeds SEAL_RUN_MAX; clamping to 32 leaves (oldest-first), remainder waits for the next trigger"
+            );
+            actual_last = prev_mh;
+            break;
+        }
         leaves.push(tnet_core::v03::seal_leaf(*mh, &hb));
+        prev_mh = *mh;
     }
     if leaves.is_empty() {
         return Err(format!("no own-mined blocks in [{first}..={last}]"));
@@ -3324,14 +3338,17 @@ fn build_seal_hex_range(
         carries_pk: true,
         miner: *miner_addr,
         first_height: first,
-        last_height: last,
+        last_height: actual_last,
         count: leaves.len() as u32,
         block_root: tnet_core::v03::merkle_root(&leaves),
         pk: Some(miner_pk.to_vec()),
         sig: Vec::new(),
     };
     tnet_core::v03::sign_seal(miner_sk, miner_pk, &mut seal)?;
-    Ok(vec![hexs(&tnet_core::v03::encode_seal_v03(&seal)?)])
+    Ok((
+        vec![hexs(&tnet_core::v03::encode_seal_v03(&seal)?)],
+        actual_last,
+    ))
 }
 
 fn hexb_v(s: &str) -> Vec<u8> {
