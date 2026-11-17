@@ -2483,7 +2483,104 @@ fn main() {
     let mut t_win = std::time::Instant::now();
     let mut n_win: u64 = 0;
 
+    // C3/C4 state: persisted seal-candidate memory (helpers below). A restart
+    // restores "which blocks I mined" from disk; the sealed frontier moves
+    // only when a seals>=1 block is accepted, and it is persisted BEFORE the
+    // next seal is built (re-sealing a covered range is a DoubleSeal slash).
+    //
+    // AUTHORITY ORDER: the CHAIN is authoritative, this file is only a cache
+    // to speed the seal up. The path lives next to the key file (follows
+    // TN_KEY, never the binary's cwd). Startup reconciliation is partial by
+    // design: entries beyond the chain tip are trimmed once the first tip is
+    // known, and any hash-level lie surfaces as a template seal refusal
+    // (the node validates block_root against ITS chain), which clears this
+    // memory via the drift-clear path. Do NOT invert this: file first, chain
+    // second would seal against reorged blocks and burn the 64-block window.
+    let mined_log_path = key_path.with_file_name("mined_blocks.jsonl");
+    let mut mined: Vec<(u64, String)> = load_mined_log(&mined_log_path);
+    if !mined.is_empty() {
+        println!(
+            "M8NET seal memory: {} unsealed mined block(s) restored from {}",
+            mined.len(),
+            mined_log_path.display()
+        );
+    }
+    let mut seal_cache: Option<(Vec<String>, u64)> = None; // (seal hexes, last covered height)
+    const SEAL_TRIGGER: usize = 16;
+    // A hit answer in flight: (height, local hash, nonce, unit_ms, toks,
+    // receiver). The submission runs on a background thread because the
+    // node answers hitr only after gpu_recompute — which asks THIS loop to
+    // serve a verify job; an inline blocking read would self-deadlock on
+    // the 30s read timeout (observed live: every hit logged accept-unknown
+    // and the mined-block bookkeeping never ran).
+    let mut pending_hit: Option<
+        (
+            u64,
+            String,
+            u64,
+            f64,
+            Vec<i64>,
+            std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
+        ),
+    > = None;
+
     loop {
+        // consume a hit answer if the background submitter finished one
+        if let Some((ph, pbh, pnonce, punit_ms, ptoks, rx)) = &mut pending_hit {
+            match rx.try_recv() {
+                Ok(answer) => {
+                    let ok = answer
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| v.get("hitr"))
+                        .map(|o| o["ok"].as_bool().unwrap_or(false))
+                        .unwrap_or(false);
+                    if ok {
+                        let bh = answer.as_ref().unwrap()["hitr"]["hash"].as_str().unwrap_or("?").to_string();
+                        // gate: the node's hash must equal the hash of what we built
+                        if bh != *pbh {
+                            eprintln!(
+                                "M8NET FATAL: node hash {}.. != local hash {}.. (wire-face mismatch); stopping",
+                                &bh[..16.min(bh.len())],
+                                &pbh[..16]
+                            );
+                            std::process::exit(6);
+                        }
+                        println!(
+                            "M8NET HIT h={ph} nonce={pnonce} unit_ms={punit_ms:.0} hash={}.. toks={ptoks:?}",
+                            &bh[..16.min(bh.len())]
+                        );
+                        // C3/C4 bookkeeping: persist the mined block as a seal
+                        // candidate, and move the sealed frontier when this
+                        // block carried seals (covered entries leave the set
+                        // BEFORE the next seal is built — re-sealing a covered
+                        // range is a DoubleSeal slash).
+                        mined.push((*ph, bh.clone()));
+                        append_mined_log(&mined_log_path, *ph, &bh);
+                        if let Some((_, seal_last)) = &seal_cache {
+                            mined.retain(|(mh, _)| *mh > *seal_last);
+                            rewrite_mined_log(&mined_log_path, &mined);
+                            println!(
+                                "M8NET seal frontier advanced to h={seal_last}: {} unsealed candidate(s) remain",
+                                mined.len()
+                            );
+                            seal_cache = None;
+                        }
+                    } else if let Err(e) = &answer {
+                        eprintln!("M8NET hit: no hitr answer ({e}); refreshing tip (accept-unknown)");
+                    } else {
+                        println!("M8NET hit rejected h={ph}: {answer:?}");
+                    }
+                    pending_hit = None;
+                    tip = None; // force a tip refresh
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    pending_hit = None;
+                    tip = None;
+                }
+            }
+        }
         // (a) verify jobs first (served in GPU idle windows; peer-side full recomputation on block acceptance = core of v0 proof of work)
         while let Ok((vseed, _vnonce, vheight, _vminer, back)) = job_rx.try_recv() {
             let t0v = std::time::Instant::now();
@@ -2552,6 +2649,23 @@ fn main() {
         }
         let (tip_h, prev_hex) = tip.clone().unwrap();
         let h = tip_h + 1; // TIP returns the chain-top height; height to mine = +1
+        // C4 partial reconciliation (chain-authoritative): entries beyond the
+        // chain tip cannot be real — trim once, on the first tip we see
+        {
+            static TRIMMED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !TRIMMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let before = mined.len();
+                mined.retain(|(mh, _)| *mh <= tip_h);
+                if mined.len() != before {
+                    println!(
+                        "M8NET seal memory reconciled to the chain: {} stale entr(y/ies) dropped (beyond tip {tip_h})",
+                        before - mined.len()
+                    );
+                    rewrite_mined_log(&mined_log_path, &mined);
+                }
+            }
+        }
         // graceful-shutdown hook (§2.1-1 discipline): exit naturally once the stop file is detected (checked once per unit)
         if std::env::var("TN_STOP_FILE").ok()
             .map(|p| std::fs::metadata(p).is_ok())
@@ -2559,6 +2673,12 @@ fn main() {
         {
             println!("M8NET stop-file detected, exiting gracefully");
             break;
+        }
+        if pending_hit.is_some() {
+            // a hit is in flight: the loop top serves verify jobs and consumes
+            // the answer — mining another unit for this height would be wasted
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            continue;
         }
         // v0.3: the block is built FROM THE TEMPLATE ({"template"} RPC). The
         // pinned six fields — height/prev/bits/prev_ts/state_root/txs — are
@@ -2575,42 +2695,79 @@ fn main() {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let tpl_req = serde_json::json!({"template": {"miner": hexs(&miner_addr)}});
-        let got_tpl: Option<(u64, String, u8, Option<[u8; 32]>, Vec<tnet_core::v03::TxV03>, usize)> = (|| {
-            let s = std::net::TcpStream::connect(&node_rpc).ok()?;
-            s.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok()?;
+        let tpl_req = serde_json::json!({"template": {"miner": hexs(&miner_addr),
+            "seals": seal_cache.as_ref().map(|c| c.0.clone()).unwrap_or_default()}});
+        let got_tpl: Result<
+            (u64, String, u8, Option<[u8; 32]>, Vec<tnet_core::v03::TxV03>, Vec<tnet_core::v03::SealV03>, Vec<String>),
+            String,
+        > = (|| {
+            let s = std::net::TcpStream::connect(&node_rpc).map_err(|e| format!("connect: {e}"))?;
+            s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .map_err(|e| format!("set_read_timeout: {e}"))?;
             let mut w = &s;
-            w.write_all(format!("{tpl_req}\n").as_bytes()).ok()?;
+            w.write_all(format!("{tpl_req}\n").as_bytes()).map_err(|e| format!("send: {e}"))?;
             let mut r = std::io::BufReader::new(s);
             let mut line = String::new();
-            r.read_line(&mut line).ok()?;
-            let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-            let t = v.get("template")?;
-            let height = t["height"].as_u64()?;
-            let prev = t["prev"].as_str()?.to_string();
-            let bits = u8::try_from(t["bits"].as_u64()?).ok()?;
+            r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+            let v: serde_json::Value =
+                serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e} (raw={line:?})"))?;
+            if let Some(err) = v.get("err").and_then(|e| e.as_str()) {
+                return Err(err.to_string());
+            }
+            let t = v.get("template").ok_or("missing template key")?;
+            let height = t["height"].as_u64().ok_or("template height")?;
+            let prev = t["prev"].as_str().ok_or("template prev")?.to_string();
+            let bits = u8::try_from(t["bits"].as_u64().ok_or("template bits")?)
+                .map_err(|e| format!("bits: {e}"))?;
             let sr = match t["state_root"].as_str() {
                 Some(x) if !x.is_empty() => {
-                    let b = tnet_core::tx::hex_to_bytes(x).ok()?;
-                    Some(<[u8; 32]>::try_from(b).ok()?)
+                    let b = tnet_core::tx::hex_to_bytes(x).map_err(|e| format!("state_root hex: {e}"))?;
+                    Some(<[u8; 32]>::try_from(b).map_err(|_| "state_root not 32B")?)
                 }
                 _ => None,
             };
             let mut txs = Vec::new();
-            for x in t["txs"].as_array()? {
-                let b = tnet_core::tx::hex_to_bytes(x.as_str()?).ok()?;
-                txs.push(tnet_core::v03::decode_tx_v03(&b).ok()?);
+            for x in t["txs"].as_array().ok_or("missing template txs")? {
+                let b = tnet_core::tx::hex_to_bytes(x.as_str().ok_or("tx hex")?)
+                    .map_err(|e| format!("tx hex: {e}"))?;
+                txs.push(tnet_core::v03::decode_tx_v03(&b)?);
             }
-            let echo = t["seals_echo"].as_array()?.len();
+            // seals_echo: the wire hex of the seals that entered the state
+            // root — the block must carry exactly these, byte for byte
+            let mut seals = Vec::new();
+            let mut seals_hex = Vec::new();
+            for x in t["seals_echo"].as_array().ok_or("missing seals_echo")? {
+                let hex = x.as_str().ok_or("seals_echo entry")?.to_string();
+                let b = tnet_core::tx::hex_to_bytes(&hex).map_err(|e| format!("seal hex: {e}"))?;
+                seals.push(tnet_core::v03::decode_seal_v03(&b)?);
+                seals_hex.push(hex);
+            }
             // the escrow leaf is keyed by (address, height): a root computed
             // for another miner can never match ours — assert the echo
-            if t["miner"].as_str()? != hexs(&miner_addr) {
-                return None;
+            if t["miner"].as_str().ok_or("template miner")? != hexs(&miner_addr) {
+                return Err("template miner is not us".into());
             }
-            Some((height, prev, bits, sr, txs, echo))
+            Ok((height, prev, bits, sr, txs, seals, seals_hex))
         })();
-        let (params, body_txs, seals_expected) = match got_tpl {
-            Some((th, tprev, tbits, tsr, ttxs, techo)) => (
+        let got_tpl = match got_tpl {
+            Ok(t) => Some(t),
+            // a seal refusal means the node disagrees with our mined-block
+            // memory (its validation is authoritative): clear the drift and
+            // rebuild honestly. Escrow for those blocks will burn after the
+            // window — a loud, honest loss, never a silent one.
+            Err(e) if e.contains("seal") => {
+                eprintln!(
+                    "M8NET seal refused by the node ({e}); clearing mined-block memory — escrow for those blocks will burn (loud honest loss)"
+                );
+                mined.clear();
+                rewrite_mined_log(&mined_log_path, &mined);
+                seal_cache = None;
+                None
+            }
+            Err(_) => None,
+        };
+        let (params, body_txs, body_seals, seals_expected_hex) = match got_tpl {
+            Some((th, tprev, tbits, tsr, ttxs, tseals, tseals_hex)) => (
                 tnet_core::v03::AssembleParams {
                     height: th,
                     prev: prev32(&tprev),
@@ -2622,7 +2779,8 @@ fn main() {
                     fee_burned: 0,
                 },
                 ttxs,
-                techo,
+                tseals,
+                tseals_hex,
             ),
             None => {
                 // interim fallback: pool.txs with state_root=None; the pause
@@ -2679,21 +2837,31 @@ fn main() {
                         fee_burned: 0,
                     },
                     pool_txs,
-                    0,
+                    Vec::new(),
+                    Vec::new(),
                 )
             }
         };
         let mut block = tnet_core::v03::assemble_block(
             &params,
-            &tnet_core::v03::BodyV03 { txs: body_txs, seals: vec![], vouches: vec![] },
+            &tnet_core::v03::BodyV03 { txs: body_txs, seals: body_seals, vouches: vec![] },
         )
         .expect("assemble v0.3 block skeleton");
-        // template fidelity: the seal echo must match what we actually built
+        // template fidelity: the body's seals must be the echo's seals, and
+        // their wire faces must re-encode byte-for-byte to what the node
+        // used for the state root
         assert_eq!(
             block.body.seals.len(),
-            seals_expected,
+            seals_expected_hex.len(),
             "seals_echo mismatch — the template and the block disagree on seals"
         );
+        for (b, hex) in block.body.seals.iter().zip(&seals_expected_hex) {
+            assert_eq!(
+                hexs(&tnet_core::v03::encode_seal_v03(b).expect("re-encode echo seal")),
+                *hex,
+                "seal wire mismatch vs template echo"
+            );
+        }
         // (c) one mining attempt (judge loop: header skeleton -> seed -> prompt ->
         // draws -> 5x forward -> digests -> check_target). envelope_hash_v03
         // covers NO unit fields, so the seed derives from the assembled header
@@ -2787,59 +2955,43 @@ fn main() {
             }
         };
         let my_hash = tnet_core::v03::block_hash_v03(&block).expect("local header hash");
-        // (d) on hit -> submit the full block_wire hex face
+        let bh = hexs(&my_hash);
+        // (d) on hit -> submit the face from a BACKGROUND thread: the node
+        // answers hitr only after gpu_recompute, which asks THIS loop to serve
+        // a verify job — an inline blocking read self-deadlocks (30s stall per
+        // hit, then the answer goes to nobody and the acceptance is logged as
+        // accept-unknown). The main loop keeps serving verify jobs and
+        // consumes the answer at the loop top.
         let req = serde_json::json!({"hit": {"face": hexs(&face)}});
-        // Diagnosable submission: every failure names its step and carries the
-        // raw answer. "hit rejected: None" once logged a SUCCESSFUL acceptance
-        // as a rejection — five `.ok()?` collapsed read-timeout and decode
-        // failure into one None while the node had committed the block (the
-        // main loop was blocked waiting for the hitr that depends on the
-        // verify job the same loop must serve; the 30s read timeout broke the
-        // self-deadlock and the answer went to nobody).
-        let hit_answer = (|| -> Result<serde_json::Value, String> {
-            let s = std::net::TcpStream::connect(&node_rpc).map_err(|e| format!("connect: {e}"))?;
-            s.set_read_timeout(Some(std::time::Duration::from_secs(30)))
-                .map_err(|e| format!("set_read_timeout: {e}"))?;
-            let mut w = &s;
-            w.write_all(format!("{req}\n").as_bytes()).map_err(|e| format!("send: {e}"))?;
-            let mut r = std::io::BufReader::new(s);
-            let mut line = String::new();
-            r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
-            let raw = line.clone();
-            serde_json::from_str::<serde_json::Value>(line.trim())
-                .map_err(|e| format!("decode: {e} (raw={raw:?})"))
-        })();
-        let ok = hit_answer
-            .as_ref()
-            .ok()
-            .and_then(|v| v.get("hitr"))
-            .map(|o| o["ok"].as_bool().unwrap_or(false))
-            .unwrap_or(false);
-        if ok {
-            let bh = hit_answer.as_ref().unwrap()["hitr"]["hash"].as_str().unwrap_or("?").to_string();
-            // gate: the node's hash must equal the hash of what we built — a
-            // mismatch means a wire-face bug and must never be shrugged off
-            if bh != hexs(&my_hash) {
-                eprintln!(
-                    "M8NET FATAL: node hash {}.. != local hash {}.. (wire-face mismatch); stopping",
-                    &bh[..16.min(bh.len())],
-                    &hexs(&my_hash)[..16]
-                );
-                std::process::exit(6);
-            }
-            println!(
-                "M8NET HIT h={h} nonce={nonce} unit_ms={unit_ms:.0} hash={}.. toks={toks:?}",
-                &bh[..16.min(bh.len())]
-            );
-        } else if let Err(e) = &hit_answer {
-            // accept-unknown: the node may still commit this block — never log
-            // it as a plain rejection; refresh the tip and let the chain speak
-            eprintln!("M8NET hit: no hitr answer ({e}); refreshing tip (accept-unknown)");
-        } else {
-            println!("M8NET hit rejected h={h}: {:?}", hit_answer);
+        let (hit_tx, hit_rx) = std::sync::mpsc::channel::<Result<serde_json::Value, String>>();
+        {
+            let node_rpc = node_rpc.clone();
+            std::thread::spawn(move || {
+                let answer = (|| -> Result<serde_json::Value, String> {
+                    let s = std::net::TcpStream::connect(&node_rpc)
+                        .map_err(|e| format!("connect: {e}"))?;
+                    s.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+                        .map_err(|e| format!("set_read_timeout: {e}"))?;
+                    let mut w = &s;
+                    w.write_all(format!("{req}\n").as_bytes())
+                        .map_err(|e| format!("send: {e}"))?;
+                    let mut r = std::io::BufReader::new(s);
+                    let mut line = String::new();
+                    r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+                    let raw = line.clone();
+                    serde_json::from_str::<serde_json::Value>(line.trim())
+                        .map_err(|e| format!("decode: {e} (raw={raw:?})"))
+                })();
+                let _ = hit_tx.send(answer);
+            });
         }
+        // the answer is consumed at the loop top while verify jobs keep being
+        // served; the block is already submitted, so nothing may be mined for
+        // this height again
         tip = None; // force a tip refresh
         nonce = nonce.wrapping_add(1);
+        pending_hit = Some((h, bh, nonce - 1, unit_ms, toks.clone(), hit_rx));
+        continue;
     }
 }
 
@@ -2861,6 +3013,108 @@ fn prev32(s: &str) -> [u8; 32] {
     let mut a = [0u8; 32];
     a.copy_from_slice(&v);
     a
+}
+
+// ---- C3/C4: mined-block memory (seal candidates) -------------------------
+// Persisted so a restart does not lose "which blocks I mined": the seal
+// needs (height, header hash) pairs, and re-sealing a covered range is a
+// DoubleSeal SLASH (the miner's whole stake), so the sealed frontier is
+// written BEFORE a seal is ever submitted — an honest under-count costs
+// escrow that burns after the window (recoverable nothing, slash nothing);
+// an over-count costs everything. The node's seal validation is the
+// authority: a refusal means our memory disagrees with the chain, and the
+// memory is cleared and rebuilt honestly.
+
+fn load_mined_log(path: &std::path::Path) -> Vec<(u64, String)> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for (i, line) in content.lines().enumerate() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(l)
+            .unwrap_or_else(|e| panic!("mined log {} line {} corrupt: {e} — refusing to mine on damaged seal memory", path.display(), i + 1));
+        let h = v["h"].as_u64().unwrap_or_else(|| panic!("mined log {} line {} missing h", path.display(), i + 1));
+        let hash = v["hash"].as_str().unwrap_or_else(|| panic!("mined log {} line {} missing hash", path.display(), i + 1)).to_string();
+        if v["sealed"].as_bool().unwrap_or(false) {
+            continue; // covered by a landed seal: not a candidate any more
+        }
+        out.push((h, hash));
+    }
+    out
+}
+
+fn append_mined_log(path: &std::path::Path, h: u64, hash_hex: &str) {
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("mined log open for append");
+    writeln!(f, "{{\"h\":{h},\"hash\":\"{hash_hex}\",\"sealed\":false}}")
+        .expect("mined log append");
+    f.sync_all().expect("mined log fsync");
+}
+
+fn rewrite_mined_log(path: &std::path::Path, mined: &[(u64, String)]) {
+    use std::io::Write as _;
+    let mut out = String::new();
+    for (h, hash_hex) in mined {
+        out.push_str(&format!("{{\"h\":{h},\"hash\":\"{hash_hex}\",\"sealed\":false}}\n"));
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .create(true)
+        .open(path)
+        .expect("mined log open for rewrite");
+    f.write_all(out.as_bytes()).expect("mined log rewrite");
+    f.sync_all().expect("mined log rewrite fsync");
+}
+
+/// Build the seal hex for the oldest unsealed run (cap SEAL_RUN_MAX per
+/// seal). count = the leaves actually covering OWN blocks — never the
+/// interval length. The seal bytes are stable (it covers past blocks), so
+/// the caller caches them until a seals>=1 acceptance lands.
+fn build_seal_hex(
+    mined: &[(u64, String)],
+    miner_addr: &[u8; 33],
+    miner_sk: &[u8],
+    miner_pk: &[u8],
+) -> Result<Vec<String>, String> {
+    if mined.is_empty() {
+        return Err("no mined blocks".into());
+    }
+    let first = mined[0].0;
+    let last = mined.last().unwrap().0.min(first + tnet_core::v03::SEAL_RUN_MAX - 1);
+    let mut leaves = Vec::new();
+    for (mh, hash_hex) in mined {
+        if *mh > last {
+            break;
+        }
+        let mut hb = [0u8; 32];
+        for i in 0..32 {
+            hb[i] = u8::from_str_radix(&hash_hex[i * 2..i * 2 + 2], 16)
+                .map_err(|e| format!("mined hash hex: {e}"))?;
+        }
+        leaves.push(tnet_core::v03::seal_leaf(*mh, &hb));
+    }
+    let mut seal = tnet_core::v03::SealV03 {
+        carries_pk: true,
+        miner: *miner_addr,
+        first_height: first,
+        last_height: last,
+        count: leaves.len() as u32,
+        block_root: tnet_core::v03::merkle_root(&leaves),
+        pk: Some(miner_pk.to_vec()),
+        sig: Vec::new(),
+    };
+    tnet_core::v03::sign_seal(miner_sk, miner_pk, &mut seal)?;
+    Ok(vec![hexs(&tnet_core::v03::encode_seal_v03(&seal)?)])
 }
 
 fn hexb_v(s: &str) -> Vec<u8> {
