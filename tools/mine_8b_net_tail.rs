@@ -1134,7 +1134,11 @@
         // hit, then the answer goes to nobody and the acceptance is logged as
         // accept-unknown). The main loop keeps serving verify jobs and
         // consumes the answer at the loop top.
-        let req = serde_json::json!({"hit": {"face": hexs(&face)}});
+        // L2 verify delegation: advertise this miner's verify RPC so the
+        // ordering recomputes THIS block on the hitting miner (same backend
+        // that produced the hit) instead of its configured fallback verifier.
+        // Old orderings ignore the extra field — wire compatible both ways.
+        let req = serde_json::json!({"hit": {"face": hexs(&face), "verify_rpc": miner_rpc_listen.clone()}});
         let (hit_tx, hit_rx) = std::sync::mpsc::channel::<Result<serde_json::Value, String>>();
         {
             let node_rpc = node_rpc.clone();
