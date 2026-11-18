@@ -67,7 +67,8 @@ Apache-2.0 — see [`LICENSE`](LICENSE).
 — including in closed-source and commercial products — without publishing your
 own changes. In return, keep the attribution visible: ship the
 [`LICENSE`](LICENSE) alongside the code, keep the copyright/SPDX notices in the
-source files, and mark files you changed. You do
+hand-written source files (the two generator-frozen inputs are covered by the
+bundled [`LICENSE`](LICENSE)), and mark files you changed. You do
 not have to credit VIDI in your product UI or marketing; the obligation
 attaches to the distributed code. You may not use the VIDI name or logo as if
 your product were official.
