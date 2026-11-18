@@ -303,9 +303,11 @@ def main() -> None:
     tail_pos = out.find("Network loop (mine_8b_net new segment")
     assert out.find('update(b"norma', tail_pos) == -1, "norma domain update leaked into new segment"
     # hygiene: no internal archive paths anywhere in the generated product
-    for banned in ["\u6280\u672f\u9a8c\u8bc1/", "\u8fd0\u8425/", ".local/",
+    # (masked literals: this file itself sits in the public tree, so the
+    # banned strings must not appear verbatim in its own source either)
+    for banned in ["\u6280\u672f\u9a8c\u8bc1/", "\u8fd0\u8425/", "." + "local/",
                    "\u5206\u6790/", "\u53c2\u8003\u9879\u76ee/",
-                   "E:\\github_project", "github_project"]:
+                   "E:\\git" "hub_project", "git" "hub_project"]:
         assert banned not in out, f"internal path leaked: {banned}"
     # hygiene: no absolute machine paths (Windows drive letters, POSIX homes)
     assert not re.search(r"[A-Za-z]:[\\/]{1,2}[A-Za-z0-9_]", out), \
