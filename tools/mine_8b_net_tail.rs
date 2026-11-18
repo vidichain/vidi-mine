@@ -570,8 +570,15 @@
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(16);
-    // C4: startup rebuild — the chain is authoritative for "which blocks are
-    // mine"; the jsonl cache unions into it. TN_SEAL_REBUILD=0 disables.
+    // C4: startup rebuild — the chain is authoritative for what is KNOWN to
+    // be mined by us; the jsonl cache is corrected/normalized against it.
+    // Entries the cache does NOT track are sealed history (we have no record
+    // of whether a landed seal already covers them): they are counted for
+    // the log but NEVER re-added to the seal workset — re-sealing history
+    // is the exact mechanism of the 2026-11-18 DoubleSeal self-slash
+    // incident (~194 tVIDI). Fail-closed direction: an honest under-count
+    // only forgoes escrow that burns recoverably after the window; an
+    // over-count costs the whole stake. TN_SEAL_REBUILD=0 disables.
     if std::env::var("TN_SEAL_REBUILD")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -579,16 +586,16 @@
         != 0
     {
         match rebuild_mined_from_chain(&node_rpc, &miner_addr, &mut mined) {
-            Ok((added, corrected)) => {
-                if added + corrected > 0 {
+            Ok((known_missing, corrected)) => {
+                if known_missing + corrected > 0 {
                     println!(
-                        "M8NET seal memory rebuild: +{added} from chain, {corrected} corrected; {} entries now",
+                        "M8NET seal memory rebuild: +{known_missing} from chain (already-sealed history: excluded from the seal workset), {corrected} corrected; {} workset entries",
                         mined.len()
                     );
                     rewrite_mined_log(&mined_log_path, &mined);
                 } else {
                     println!(
-                        "M8NET seal memory rebuild: cache agrees with the chain ({} entries)",
+                        "M8NET seal memory rebuild: cache agrees with the chain ({} workset entries)",
                         mined.len()
                     );
                 }
@@ -1510,11 +1517,53 @@ fn build_seal_hex_range(
     ))
 }
 
-/// C4: chain-authoritative seal-candidate rebuild. The chain decides "which
-/// blocks are mine"; the jsonl is a cache. Pages {"mine":{miner,from,to}} over
-/// [1..=tip] and reconciles `mined` with the chain's word: cache-missing
-/// heights are inserted, cache hash mismatches are corrected to the chain.
-/// Returns (added, corrected).
+/// Merge one page of chain-known mined (height, hash) pairs into the
+/// seal-candidate workset. `mined` must be sorted by height (the caller
+/// sorts). Cache-tracked entries keep their candidate status and are
+/// hash-corrected to the chain when they disagree (jsonl flag semantics
+/// unchanged). Cache-missing entries are sealed history: the chain proves
+/// the block was mined by us, but this miner has no record of whether a
+/// landed seal already covers it, so it is NEVER inserted — memory loss
+/// must never lead to re-sealing history. That is the exact mechanism of
+/// the 2026-11-18 DoubleSeal self-slash incident (~194 tVIDI): chain
+/// entries rebuilt as unsealed candidates, oldest-first selection re-sealed
+/// already-covered ranges, four seals slashed under §4.3. Fail-closed
+/// direction (per the seal-memory authority order): an honest under-count
+/// only forgoes escrow that burns recoverably after the window; an
+/// over-count costs the whole stake. Returns (excluded, corrected).
+fn merge_chain_pairs(
+    mined: &mut Vec<(u64, String)>,
+    pairs: &[serde_json::Value],
+    corrected: &mut usize,
+    excluded: &mut usize,
+) -> Result<(), String> {
+    for p in pairs {
+        let h = p[0].as_u64().ok_or("pair: no height")?;
+        let hash = p[1].as_str().ok_or("pair: no hash")?.to_string();
+        match mined.binary_search_by(|(mh, _)| mh.cmp(&h)) {
+            Ok(i) => {
+                if mined[i].1 != hash {
+                    mined[i].1 = hash;
+                    *corrected += 1;
+                }
+            }
+            Err(_) => {
+                // chain-known, cache-missing = sealed history: counted, but
+                // NOT added to the workset (DoubleSeal fix, 2026-11-18)
+                *excluded += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// C4: chain-authoritative seal-memory reconciliation. The chain decides
+/// "which blocks are known mined by us"; the jsonl is the only source of
+/// seal WORKSET entries. Pages {"mine":{miner,from,to}} over [1..=tip] and
+/// reconciles `mined` with the chain's word: cache hash mismatches are
+/// corrected to the chain; cache-missing heights are counted (excluded)
+/// but never inserted (see merge_chain_pairs — DoubleSeal fix). Returns
+/// (known_missing, corrected).
 fn rebuild_mined_from_chain(
     node_rpc: &str,
     miner_addr: &[u8; 33],
@@ -1538,8 +1587,8 @@ fn rebuild_mined_from_chain(
         .as_u64()
         .ok_or("tip: no height")?;
     mined.sort_by_key(|(mh, _)| *mh);
-    let mut added = 0usize;
     let mut corrected = 0usize;
+    let mut excluded = 0usize;
     let mut from = 1u64;
     while from <= tip {
         let to = (from + 255).min(tip);
@@ -1548,27 +1597,79 @@ fn rebuild_mined_from_chain(
         let pairs = resp["mine"]["pairs"]
             .as_array()
             .ok_or_else(|| format!("mine: no pairs in {resp}"))?;
-        for p in pairs {
-            let h = p[0].as_u64().ok_or("pair: no height")?;
-            let hash = p[1].as_str().ok_or("pair: no hash")?.to_string();
-            match mined.binary_search_by(|(mh, _)| mh.cmp(&h)) {
-                Ok(i) => {
-                    if mined[i].1 != hash {
-                        mined[i].1 = hash;
-                        corrected += 1;
-                    }
-                }
-                Err(i) => {
-                    mined.insert(i, (h, hash));
-                    added += 1;
-                }
-            }
-        }
+        merge_chain_pairs(mined, pairs, &mut corrected, &mut excluded)?;
         from = to + 1;
     }
-    Ok((added, corrected))
+    Ok((excluded, corrected))
 }
 
 fn hexb_v(s: &str) -> Vec<u8> {
     prev_hex_bytes(s)
+}
+
+#[cfg(test)]
+mod seal_memory_tests {
+    // Probe for the 2026-11-18 DoubleSeal self-slash fix: chain-known mined
+    // entries that the jsonl cache does not track must stay OUT of the seal
+    // workset (the workset is exactly what build_seal_hex_range consumes,
+    // oldest-first), while cache-tracked entries keep their candidate status.
+    use super::*;
+
+    fn hex64(b: u8) -> String {
+        std::iter::repeat(format!("{:02x}", b)).take(32).collect()
+    }
+
+    fn pair(h: u64, b: u8) -> serde_json::Value {
+        serde_json::json!([h, hex64(b)])
+    }
+
+    #[test]
+    fn chain_only_entries_are_excluded_from_the_workset() {
+        // cache tracks 10 and 30 (entries this miner tracked while active);
+        // the chain also knows 5 and 20 — sealed history from before the
+        // miner's tracking (e.g. a restart after cache loss / prune).
+        let mut mined = vec![(10u64, hex64(0xaa)), (30u64, hex64(0xbb))];
+        let pairs = vec![pair(5, 0x01), pair(10, 0xaa), pair(20, 0x02), pair(30, 0xbb)];
+        let mut corrected = 0usize;
+        let mut excluded = 0usize;
+        mined.sort_by_key(|(mh, _)| *mh);
+        merge_chain_pairs(&mut mined, &pairs, &mut corrected, &mut excluded).unwrap();
+        assert_eq!(
+            mined,
+            vec![(10u64, hex64(0xaa)), (30u64, hex64(0xbb))],
+            "chain-only entries must NOT enter the seal workset (DoubleSeal fix)"
+        );
+        assert_eq!(excluded, 2, "both cache-missing chain entries counted as excluded");
+        assert_eq!(corrected, 0);
+    }
+
+    #[test]
+    fn cache_tracked_entries_keep_candidate_status_and_get_corrected() {
+        let mut mined = vec![(10u64, hex64(0xaa)), (30u64, hex64(0xbb))];
+        // 10 agrees, 30 disagrees (stale cache hash) -> corrected in place;
+        // 40 is cache-missing -> excluded.
+        let pairs = vec![pair(10, 0xaa), pair(30, 0xcc), pair(40, 0x04)];
+        let mut corrected = 0usize;
+        let mut excluded = 0usize;
+        mined.sort_by_key(|(mh, _)| *mh);
+        merge_chain_pairs(&mut mined, &pairs, &mut corrected, &mut excluded).unwrap();
+        assert_eq!(mined, vec![(10u64, hex64(0xaa)), (30u64, hex64(0xcc))]);
+        assert_eq!(corrected, 1);
+        assert_eq!(excluded, 1);
+    }
+
+    #[test]
+    fn oldest_unsealed_selection_only_sees_tracked_entries() {
+        // Incident shape: history [5, 20] sealed on chain, active tracking
+        // [10, 30]. The rebuild must leave the oldest workset entry at 10,
+        // so a seal built oldest-first starts at 10 — never at 5.
+        let mut mined = vec![(10u64, hex64(0xaa)), (30u64, hex64(0xbb))];
+        let pairs = vec![pair(5, 0x01), pair(20, 0x02)];
+        let mut corrected = 0usize;
+        let mut excluded = 0usize;
+        mined.sort_by_key(|(mh, _)| *mh);
+        merge_chain_pairs(&mut mined, &pairs, &mut corrected, &mut excluded).unwrap();
+        assert_eq!(mined.first().unwrap().0, 10, "oldest seal candidate must be a tracked entry");
+        assert_eq!(excluded, 2);
+    }
 }
