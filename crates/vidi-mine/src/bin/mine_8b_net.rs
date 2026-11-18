@@ -2180,11 +2180,46 @@ fn main() {
                         miner_a,
                         back,
                     ));
-                    match rx.recv_timeout(std::time::Duration::from_secs(590)) {
+                    // V2-2: stream {"vrb":...} progress lines while the job
+                    // runs (env TN_VERIFY_HEARTBEAT at the deploy window; OFF
+                    // by default — an old ordering reads ONE line and would
+                    // take the heartbeat as the answer). Heartbeats let the
+                    // ordering's line loop keep the session alive well past a
+                    // short quiet window instead of the blind 590s wait.
+                    let hb = std::env::var("TN_VERIFY_HEARTBEAT").is_ok();
+                    let answer = if hb {
+                        let mut waited: u64 = 0;
+                        loop {
+                            match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                                Ok(resp) => break Ok(resp),
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                    waited += 5;
+                                    if waited >= 590 {
+                                        break Err("verify job timed out".to_string());
+                                    }
+                                    let _ = w.write_all(
+                                        format!(
+                                            "{{\"vrb\":{{\"phase\":\"recompute\",\"waited\":{waited}}}}}\n"
+                                        )
+                                        .as_bytes(),
+                                    );
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    break Err("verify job channel closed".to_string());
+                                }
+                            }
+                        }
+                    } else {
+                        match rx.recv_timeout(std::time::Duration::from_secs(590)) {
+                            Ok(resp) => Ok(resp),
+                            Err(_) => Err("verify job timed out".to_string()),
+                        }
+                    };
+                    match answer {
                         Ok(resp) => {
                             let _ = w.write_all(resp.as_bytes());
                         }
-                        Err(_) => fail(&mut w, "verify job timed out"),
+                        Err(e) => fail(&mut w, &e),
                     }
                 });
             }
@@ -2645,7 +2680,40 @@ fn main() {
                     } else if let Err(e) = &answer {
                         eprintln!("M8NET hit: no hitr answer ({e}); refreshing tip (accept-unknown)");
                     } else {
-                        println!("M8NET hit rejected h={ph}: {answer:?}");
+                        // hitr ok:false. V2-1: a stale-class rejection after a
+                        // resubmit may still mean OUR block landed (lost reply
+                        // + resubmit race). Check the chain: tip == our hash
+                        // -> bookkeep as mined; otherwise a plain reject.
+                        let err_text = answer
+                            .as_ref()
+                            .ok()
+                            .and_then(|v| v.get("hitr"))
+                            .and_then(|o| o["err"].as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let stale_class = ["height mismatch", "chain advanced", "stale"]
+                            .iter()
+                            .any(|s| err_text.contains(s));
+                        let landed = stale_class && tip_hash_is(&node_rpc, pbh);
+                        if landed {
+                            println!(
+                                "M8NET HIT h={ph} (recovered: hitr said {err_text:?} but tip == our hash) nonce={pnonce} unit_ms={punit_ms:.0} hash={}.. toks={ptoks:?}",
+                                &pbh[..16.min(pbh.len())]
+                            );
+                            mined.push((*ph, pbh.clone()));
+                            append_mined_log(&mined_log_path, *ph, pbh);
+                            if let Some((_, qf, ql)) = seal_queue.first().cloned() {
+                                mined.retain(|(mh, _)| *mh > ql);
+                                rewrite_mined_log(&mined_log_path, &mined);
+                                seal_queue.remove(0);
+                                println!(
+                                    "M8NET seal frontier advanced to h={ql} (seal covered [{qf}..={ql}]): {} candidate(s) remain",
+                                    mined.len()
+                                );
+                            }
+                        } else {
+                            println!("M8NET hit rejected h={ph}: {answer:?}");
+                        }
                     }
                     pending_hit = None;
                     tip = None; // force a tip refresh
@@ -3201,34 +3269,42 @@ fn main() {
         {
             let node_rpc = node_rpc.clone();
             std::thread::spawn(move || {
+                // V2-1/V2-2 (2026-11-18): the ordering may stream {"hitp":...}
+                // progress lines while its GPU verify delegation runs. Read a
+                // LINE LOOP with a quiet deadline (TN_HIT_REPLY_QUIET_S,
+                // default 12): progress re-arms the deadline, the hitr answer
+                // returns. TRUE silence (ordering dead / wedged pre-heartbeat)
+                // triggers SAFE RESUBMIT of the SAME face: same height+bytes
+                // means the ordering's acceptance is single per height — a
+                // duplicate can never double-enter; a stale-class reject is
+                // reconciled at the loop top against the chain tip. Attempts
+                // capped (TN_HIT_SUBMIT_ATTEMPTS, 1..=5, default 3; backoff
+                // 2/4/8s).
                 let answer = (|| -> Result<serde_json::Value, String> {
-                    let s = std::net::TcpStream::connect(&node_rpc)
-                        .map_err(|e| format!("connect: {e}"))?;
-                    // L1: the ordering answers hitr only after its GPU recompute
-                    // of this block. The old fixed 30s died against every real
-                    // verify (cuda 56.6s -> 100% accept-unknown, miner
-                    // bookkeeping blind, seal candidates never built); align to
-                    // the ordering-side verify wait budget (genesis.rs
-                    // Duration::from_secs(600)) — two distinct timers, only
-                    // this one moves. Env-overridable for drills; rollback
-                    // value = 30.
-                    let hit_answer_timeout_s: u64 = std::env::var("TN_HIT_ANSWER_TIMEOUT_S")
+                    let attempts: u32 = std::env::var("TN_HIT_SUBMIT_ATTEMPTS")
                         .ok()
                         .and_then(|v| v.parse().ok())
-                        .unwrap_or(600);
-                    s.set_read_timeout(Some(std::time::Duration::from_secs(
-                        hit_answer_timeout_s,
-                    )))
-                    .map_err(|e| format!("set_read_timeout: {e}"))?;
-                    let mut w = &s;
-                    w.write_all(format!("{req}\n").as_bytes())
-                        .map_err(|e| format!("send: {e}"))?;
-                    let mut r = std::io::BufReader::new(s);
-                    let mut line = String::new();
-                    r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
-                    let raw = line.clone();
-                    serde_json::from_str::<serde_json::Value>(line.trim())
-                        .map_err(|e| format!("decode: {e} (raw={raw:?})"))
+                        .unwrap_or(3)
+                        .clamp(1, 5);
+                    let quiet: u64 = std::env::var("TN_HIT_REPLY_QUIET_S")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(12);
+                    let mut last_err = String::new();
+                    for attempt in 1..=attempts {
+                        if attempt > 1 {
+                            let backoff = 2u64.saturating_pow(attempt - 1).min(8);
+                            eprintln!(
+                                "M8NET hit: quiet reply — resubmit attempt {attempt}/{attempts} (same face, nonce unchanged) after {backoff}s"
+                            );
+                            std::thread::sleep(std::time::Duration::from_secs(backoff));
+                        }
+                        match hit_submit_once(&node_rpc, &req, quiet) {
+                            Ok(v) => return Ok(v),
+                            Err(e) => last_err = e,
+                        }
+                    }
+                    Err(last_err)
                 })();
                 let _ = hit_tx.send(answer);
             });
@@ -3246,6 +3322,70 @@ fn main() {
 // ---- network-loop helpers (new; not part of the cloned segment)
 fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// One hit submission with the V2-2 heartbeat-aware read loop. Returns the
+/// hitr answer, or Err on transport failure (connect / send / quiet deadline /
+/// EOF). Progress lines ({"hitp":...}) re-arm the quiet deadline.
+fn hit_submit_once(
+    node_rpc: &str,
+    req: &serde_json::Value,
+    quiet_secs: u64,
+) -> Result<serde_json::Value, String> {
+    use std::io::{BufRead, Write as _};
+    let s = std::net::TcpStream::connect(node_rpc).map_err(|e| format!("connect: {e}"))?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(quiet_secs)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    let mut w = &s;
+    w.write_all(format!("{req}\n").as_bytes())
+        .map_err(|e| format!("send: {e}"))?;
+    let mut r = std::io::BufReader::new(s);
+    loop {
+        let mut line = String::new();
+        let n = r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+        if n == 0 {
+            return Err(format!(
+                "connection closed without hitr (quiet window {quiet_secs}s class)"
+            ));
+        }
+        let v: serde_json::Value = match serde_json::from_str(line.trim()) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if v.get("hitr").is_some() {
+            return Ok(v);
+        }
+        if v.get("hitp").is_some() {
+            // ordering progress (V2-2): verifying — re-arm the wait
+            eprintln!("M8NET hit: ordering progress {}", line.trim());
+            r.get_ref()
+                .set_read_timeout(Some(std::time::Duration::from_secs(quiet_secs)))
+                .map_err(|e| format!("re-arm read timeout: {e}"))?;
+            continue;
+        }
+    }
+}
+
+/// True when the node's current tip hash equals `hash_hex` (V2-1 recovered-hit
+/// detection after a resubmit race; any probe error reads as false).
+fn tip_hash_is(node_rpc: &str, hash_hex: &str) -> bool {
+    (|| -> Result<bool, String> {
+        use std::io::{BufRead, Write as _};
+        let s = std::net::TcpStream::connect(node_rpc).map_err(|e| format!("connect: {e}"))?;
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        let mut w = &s;
+        w.write_all(b"{\"tip\":null}\n").map_err(|e| e.to_string())?;
+        let mut r = std::io::BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).map_err(|e| e.to_string())?;
+        let v: serde_json::Value = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
+        Ok(v["tip"]["hash"]
+            .as_str()
+            .map(|h| h == hash_hex)
+            .unwrap_or(false))
+    })()
+    .unwrap_or(false)
 }
 
 fn prev_hex_bytes(s: &str) -> Vec<u8> {
