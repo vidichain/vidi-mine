@@ -2740,6 +2740,17 @@ fn main() {
             Some(t) => tip = Some(t),
             None => {
                 if tip.is_none() {
+                    // graceful-shutdown hook must stay reachable in the startup
+                    // livelock (miner launched while the node is down): this
+                    // continue would otherwise spin past the stop-file check
+                    // at the loop bottom forever
+                    if std::env::var("TN_STOP_FILE").ok()
+                        .map(|p| std::fs::metadata(p).is_ok())
+                        .unwrap_or(false)
+                    {
+                        println!("M8NET stop-file detected, exiting gracefully");
+                        break;
+                    }
                     println!("M8NET node unreachable, retrying in 3s");
                     std::thread::sleep(std::time::Duration::from_secs(3));
                     continue;
