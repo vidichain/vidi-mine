@@ -43,6 +43,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 | `TN_MINER_ID` | miner label (defaults to hostname) |
 | `TN_KEY` | miner key file (4896-byte ML-DSA-87 secret; auto-generated; never commit — `*.key` is git-ignored) |
 | `TN_STOP_FILE` | graceful-stop sentinel file (checked once per unit) |
+| `TN_VERIFY_HEARTBEAT` | stream `{"vrb"}` progress frames during verify recompute (off by default; the node re-arms its quiet window on each frame) |
 
 ## Layout
 
