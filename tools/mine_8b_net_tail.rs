@@ -36,6 +36,24 @@
             .unwrap_or_else(|_| "unknown".into())
     }
 
+    /// Batch 34i M2b: Σ base_fee × tx_weight over the included txs (checked) —
+    /// the header's fee_burned claim, which acceptance's
+    /// check_header_fee_burned verifies against the same sum.
+    fn body_fee_burned(base_fee: u64, txs: &[tnet_core::v03::TxV03]) -> u64 {
+        let mut total: u64 = 0;
+        for t in txs {
+            let w = tnet_core::v03::tx_weight(t).unwrap_or(u64::MAX / 2);
+            match base_fee.checked_mul(w).and_then(|c| total.checked_add(c)) {
+                Some(x) => total = x,
+                None => {
+                    eprintln!("M8NET fee_burned overflow — clamping to u64::MAX (fail-closed)");
+                    return u64::MAX;
+                }
+            }
+        }
+        total
+    }
+
     // v0.2: miner key (TN_KEY -> 4896B private-key file; generated automatically if missing)
     let key_path = std::path::PathBuf::from(
         std::env::var("TN_KEY").unwrap_or_else(|_| "miner.key".into()),
@@ -887,6 +905,36 @@
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        // Batch 34i M2b: the header's base_fee follows the node's schedule
+        // demand for the height being mined — the node computes it with full
+        // knowledge ({"status"}.base_fee_next = expected_base_fee(next_h,
+        // tip_base, tip_weight)); the miner ECHOES it. Pre-flip (FEES_ACTIVE
+        // false) this is 0 on every established chain, so the wire face is
+        // byte-identical to the zero-fee era; the flip activates the schedule
+        // through this same wire. fee_burned below sums the per-tx base
+        // charges, matching what acceptance's check_header_fee_burned
+        // verifies; the interim pool selection rejects txs that cannot pay
+        // the base charge (fee < base_fee × weight).
+        let schedule_base: u64 = (|| {
+            let s = std::net::TcpStream::connect(&node_rpc).map_err(|e| format!("connect: {e}"))?;
+            s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .map_err(|e| format!("set_read_timeout: {e}"))?;
+            let mut w = &s;
+            w.write_all(format!("{{\"status\": null}}\n").as_bytes())
+                .map_err(|e| format!("send: {e}"))?;
+            let mut r = std::io::BufReader::new(s);
+            let mut line = String::new();
+            r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+            let v: serde_json::Value =
+                serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e}"))?;
+            v.pointer("/status/base_fee_next")
+                .and_then(|x| x.as_u64())
+                .ok_or_else(|| "status base_fee_next missing".to_string())
+        })()
+        .unwrap_or_else(|e| {
+            eprintln!("M8NET status poll failed ({e}); mining with base_fee 0");
+            0
+        });
         let tpl_seals = seal_queue.first().map(|c| c.0.clone()).unwrap_or_default();
         let tpl_req = serde_json::json!({"template": {"miner": hexs(&miner_addr),
             "seals": tpl_seals}});
@@ -1039,8 +1087,11 @@
                     bits: tbits,
                     miner: miner_addr,
                     state_root: tsr,
-                    base_fee: 0,
-                    fee_burned: 0,
+                    // batch 34i M2b: echo the schedule demand for this height
+                    base_fee: schedule_base,
+                    // Σ base charges of the included txs — acceptance's
+                    // check_header_fee_burned verifies this claim
+                    fee_burned: body_fee_burned(schedule_base, &ttxs),
                 },
                 ttxs,
                 tseals,
@@ -1103,7 +1154,22 @@
                             Err(_) => continue,
                         };
                         match tnet_core::v03::decode_tx_v03(&bytes) {
-                            Ok(tx) => out.push(tx),
+                            Ok(tx) => {
+                                // batch 34i M2b: the base charge rides the
+                                // header's base_fee — a tx whose fee cannot
+                                // cover it would reject at acceptance and
+                                // waste the slot; skip it here
+                                let charge = schedule_base
+                                    .saturating_mul(tnet_core::v03::tx_weight(&tx).unwrap_or(0));
+                                if tx.fee < charge {
+                                    eprintln!(
+                                        "M8NET pool tx skipped: fee {} below base charge {}",
+                                        tx.fee, charge
+                                    );
+                                    continue;
+                                }
+                                out.push(tx);
+                            }
                             Err(e) => eprintln!("M8NET pool tx decode failed, skipping: {e}"),
                         }
                     }
@@ -1118,8 +1184,9 @@
                         bits: tnet_core::START_BITS as u8,
                         miner: miner_addr,
                         state_root: None,
-                        base_fee: 0,
-                        fee_burned: 0,
+                        // batch 34i M2b: schedule echo (same as the template path)
+                        base_fee: schedule_base,
+                        fee_burned: body_fee_burned(schedule_base, &pool_txs),
                     },
                     pool_txs,
                     Vec::new(),
