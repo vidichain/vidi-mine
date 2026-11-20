@@ -3461,14 +3461,23 @@ fn rewrite_mined_log(path: &std::path::Path, mined: &[(u64, String)]) {
     for (h, hash_hex) in mined {
         out.push_str(&format!("{{\"h\":{h},\"hash\":\"{hash_hex}\",\"sealed\":false}}\n"));
     }
+    // Atomic replace (batch 33f, 32f F3): the old truncate-in-place rewrite
+    // had a crash window that left a torn log — and a torn log makes the next
+    // boot panic ("refusing to mine on damaged seal memory"), i.e. the miner
+    // sits down until a human repairs the file. tmp + fsync + rename (the
+    // house atomic-replace idiom) closes that window; the line format is
+    // byte-identical, so old readers see exactly what they always saw.
+    let tmp = path.with_extension("jsonl.tmp");
     let mut f = std::fs::OpenOptions::new()
         .write(true)
-        .truncate(true)
         .create(true)
-        .open(path)
-        .expect("mined log open for rewrite");
-    f.write_all(out.as_bytes()).expect("mined log rewrite");
-    f.sync_all().expect("mined log rewrite fsync");
+        .truncate(true)
+        .open(&tmp)
+        .expect("mined log tmp open for rewrite");
+    f.write_all(out.as_bytes()).expect("mined log tmp rewrite");
+    f.sync_all().expect("mined log tmp rewrite fsync");
+    drop(f);
+    std::fs::rename(&tmp, path).expect("mined log tmp rename");
 }
 
 /// Build the seal hex for the oldest unsealed run (cap SEAL_RUN_MAX per
@@ -3691,5 +3700,53 @@ mod seal_memory_tests {
         merge_chain_pairs(&mut mined, &pairs, &mut corrected, &mut excluded).unwrap();
         assert_eq!(mined.first().unwrap().0, 10, "oldest seal candidate must be a tracked entry");
         assert_eq!(excluded, 2);
+    }
+}
+
+/// Batch 33f (32f F3): the atomic rewrite must keep the line format
+/// byte-identical (old readers / manual inspection) and leave no tmp residue.
+#[cfg(test)]
+mod mined_log_tests {
+    use super::*;
+
+    #[test]
+    fn rewrite_mined_log_is_atomic_and_format_stable() {
+        let dir = std::env::temp_dir().join(format!(
+            "vidi_mined_rewrite_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("mined_blocks.jsonl");
+        let _ = std::fs::remove_file(&path);
+
+        let mined = [
+            (1u64, "aa".to_string()),
+            (2u64, "bb".to_string()),
+            (7u64, "cc".to_string()),
+        ];
+        rewrite_mined_log(&path, &mined);
+
+        // byte-identical line format (pre-33f truncate-rewrite wrote the same)
+        let got = std::fs::read_to_string(&path).expect("read back");
+        let expected = "{\"h\":1,\"hash\":\"aa\",\"sealed\":false}\n\
+                        {\"h\":2,\"hash\":\"bb\",\"sealed\":false}\n\
+                        {\"h\":7,\"hash\":\"cc\",\"sealed\":false}\n";
+        assert_eq!(got, expected, "rewrite line format must stay byte-identical");
+
+        // atomic replace: no tmp residue after a completed rewrite
+        assert!(
+            !path.with_extension("jsonl.tmp").exists(),
+            "no tmp residue allowed after rewrite"
+        );
+
+        // compaction-to-empty semantics kept (seal-refused drop path relies on it)
+        rewrite_mined_log(&path, &[]);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "",
+            "empty rewrite must produce an empty file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
