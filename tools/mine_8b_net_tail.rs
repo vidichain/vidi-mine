@@ -1719,6 +1719,26 @@ mod mined_log_tests {
             "no tmp residue allowed after rewrite"
         );
 
+        // the ONLINE path always renames OVER an existing file (Windows
+        // MoveFileExW REPLACE_EXISTING, which fails if another handle holds
+        // the target): rewrite again with different content and pin that the
+        // replace fully succeeds and stays clean
+        rewrite_mined_log(
+            &path,
+            &[(9u64, "dd".to_string()), (11u64, "ee".to_string())],
+        );
+        let got2 = std::fs::read_to_string(&path).expect("read back after overwrite");
+        let expected2 = "{\"h\":9,\"hash\":\"dd\",\"sealed\":false}\n\
+                         {\"h\":11,\"hash\":\"ee\",\"sealed\":false}\n";
+        assert_eq!(
+            got2, expected2,
+            "second rewrite must fully replace the existing file's content"
+        );
+        assert!(
+            !path.with_extension("jsonl.tmp").exists(),
+            "no tmp residue after an overwrite rewrite"
+        );
+
         // compaction-to-empty semantics kept (seal-refused drop path relies on it)
         rewrite_mined_log(&path, &[]);
         assert_eq!(
