@@ -54,6 +54,27 @@
         total
     }
 
+    /// Batch 34i M2b: the node's schedule demand for the next height
+    /// ({"status"}.base_fee_next). Returns None on ANY failure — the caller
+    /// must skip the round rather than mine a base_fee 0 block into a
+    /// paying chain (a wasted round is cheaper than a guaranteed
+    /// rejection). Only reached on nodes whose template face predates the
+    /// fee fields; the template face is the primary source (same-lock, no
+    /// tip race).
+    fn status_base_fee_next(node_rpc: &str) -> Option<u64> {
+        let s = std::net::TcpStream::connect(node_rpc).ok()?;
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .ok()?;
+        let mut w = &s;
+        w.write_all(b"{\"status\": null}\n").ok()?;
+        let mut r = std::io::BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).ok()?;
+        let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+        v.pointer("/status/base_fee_next")
+            .and_then(|x| x.as_u64())
+    }
+
     // v0.2: miner key (TN_KEY -> 4896B private-key file; generated automatically if missing)
     let key_path = std::path::PathBuf::from(
         std::env::var("TN_KEY").unwrap_or_else(|_| "miner.key".into()),
@@ -905,41 +926,24 @@
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        // Batch 34i M2b: the header's base_fee follows the node's schedule
-        // demand for the height being mined — the node computes it with full
-        // knowledge ({"status"}.base_fee_next = expected_base_fee(next_h,
-        // tip_base, tip_weight)); the miner ECHOES it. Pre-flip (FEES_ACTIVE
-        // false) this is 0 on every established chain, so the wire face is
-        // byte-identical to the zero-fee era; the flip activates the schedule
-        // through this same wire. fee_burned below sums the per-tx base
-        // charges, matching what acceptance's check_header_fee_burned
-        // verifies; the interim pool selection rejects txs that cannot pay
-        // the base charge (fee < base_fee × weight).
-        let schedule_base: u64 = (|| {
-            let s = std::net::TcpStream::connect(&node_rpc).map_err(|e| format!("connect: {e}"))?;
-            s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                .map_err(|e| format!("set_read_timeout: {e}"))?;
-            let mut w = &s;
-            w.write_all(format!("{{\"status\": null}}\n").as_bytes())
-                .map_err(|e| format!("send: {e}"))?;
-            let mut r = std::io::BufReader::new(s);
-            let mut line = String::new();
-            r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
-            let v: serde_json::Value =
-                serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e}"))?;
-            v.pointer("/status/base_fee_next")
-                .and_then(|x| x.as_u64())
-                .ok_or_else(|| "status base_fee_next missing".to_string())
-        })()
-        .unwrap_or_else(|e| {
-            eprintln!("M8NET status poll failed ({e}); mining with base_fee 0");
-            0
-        });
+        // Batch 34i M2b: the header's fee face comes FROM THE TEMPLATE (the
+        // node prices the exact tx set under the same lock — no second RPC,
+        // no tip race between a status poll and the template). The status
+        // poll survives only as the fallback for pre-fee-face nodes
+        // (status_base_fee_next), and a failed poll SKIPS the round: a
+        // wasted GPU round is cheaper than a guaranteed acceptance
+        // rejection of a base_fee 0 block on a paying chain. Pre-flip
+        // (FEES_ACTIVE false) every face is 0, so the wire face stays
+        // byte-identical to the zero-fee era. fee_burned claims the Σ base
+        // charges of the included txs, matching what acceptance's
+        // check_header_fee_burned verifies; the interim pool selection
+        // rejects txs that cannot pay the base charge (fee < base_fee ×
+        // weight).
         let tpl_seals = seal_queue.first().map(|c| c.0.clone()).unwrap_or_default();
         let tpl_req = serde_json::json!({"template": {"miner": hexs(&miner_addr),
             "seals": tpl_seals}});
         let got_tpl: Result<
-            (u64, String, u8, Option<[u8; 32]>, Vec<tnet_core::v03::TxV03>, Vec<tnet_core::v03::SealV03>, Vec<String>),
+            (u64, String, u8, Option<[u8; 32]>, Vec<tnet_core::v03::TxV03>, Vec<tnet_core::v03::SealV03>, Vec<String>, Option<u64>, Option<u64>),
             String,
         > = (|| {
             let s = std::net::TcpStream::connect(&node_rpc).map_err(|e| format!("connect: {e}"))?;
@@ -988,7 +992,13 @@
             if t["miner"].as_str().ok_or("template miner")? != hexs(&miner_addr) {
                 return Err("template miner is not us".into());
             }
-            Ok((height, prev, bits, sr, txs, seals, seals_hex))
+            // the fee face (batch 34i M2b): the schedule demand and the
+            // fee_burned claim for THIS tx set, priced under the same lock.
+            // Options: absent on pre-fee-face nodes (the poll fallback
+            // covers those).
+            let tf_base = t["base_fee"].as_u64();
+            let tf_burned = t["fee_burned"].as_u64();
+            Ok((height, prev, bits, sr, txs, seals, seals_hex, tf_base, tf_burned))
         })();
         let got_tpl = match got_tpl {
             Ok(t) => Some(t),
@@ -1079,24 +1089,48 @@
             Err(_) => None,
         };
         let (params, body_txs, body_seals, seals_expected_hex) = match got_tpl {
-            Some((th, tprev, tbits, tsr, ttxs, tseals, tseals_hex)) => (
-                tnet_core::v03::AssembleParams {
-                    height: th,
-                    prev: prev32(&tprev),
-                    ts: ts_now, // > prev_ts by construction (wall clock ahead of the chain)
-                    bits: tbits,
-                    miner: miner_addr,
-                    state_root: tsr,
-                    // batch 34i M2b: echo the schedule demand for this height
-                    base_fee: schedule_base,
-                    // Σ base charges of the included txs — acceptance's
-                    // check_header_fee_burned verifies this claim
-                    fee_burned: body_fee_burned(schedule_base, &ttxs),
-                },
-                ttxs,
-                tseals,
-                tseals_hex,
-            ),
+            Some((th, tprev, tbits, tsr, ttxs, tseals, tseals_hex, tf_base, tf_burned)) => {
+                // batch 34i M2b: echo the template's fee face verbatim — the
+                // node priced THIS tx set under the same lock, so there is
+                // no tip race and no second computation. Only a pre-fee-face
+                // node (fields absent) falls back to the status poll, and a
+                // failed poll skips the round: never mine base_fee 0 into a
+                // paying chain.
+                let (fee_base, fee_burned) = match (tf_base, tf_burned) {
+                    (Some(b), Some(bn)) => (b, bn),
+                    _ => match status_base_fee_next(&node_rpc) {
+                        Some(b) => {
+                            eprintln!(
+                                "M8NET template carries no fee face (pre-fee node); status poll base_fee_next={b}"
+                            );
+                            (b, body_fee_burned(b, &ttxs))
+                        }
+                        None => {
+                            eprintln!(
+                                "M8NET status poll failed and the template has no fee face; skipping this round (never mining base_fee 0)"
+                            );
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            tip = None; // force a refresh; the chain may have moved
+                            continue;
+                        }
+                    },
+                };
+                (
+                    tnet_core::v03::AssembleParams {
+                        height: th,
+                        prev: prev32(&tprev),
+                        ts: ts_now, // > prev_ts by construction (wall clock ahead of the chain)
+                        bits: tbits,
+                        miner: miner_addr,
+                        state_root: tsr,
+                        base_fee: fee_base,
+                        fee_burned: fee_burned,
+                    },
+                    ttxs,
+                    tseals,
+                    tseals_hex,
+                )
+            }
             None => {
                 // interim fallback: pool.txs with state_root=None; the pause
                 // stub stays the fail-closed bottom line for heights the
@@ -1112,6 +1146,20 @@
                     tip = None; // force a refresh; the chain may have moved past it
                     continue;
                 }
+                // batch 34i M2b: the interim path has no template face, so
+                // the status poll is the only source — and a failed poll
+                // skips the round (never mine base_fee 0 on a paying chain)
+                let interim_base = match status_base_fee_next(&node_rpc) {
+                    Some(b) => b,
+                    None => {
+                        eprintln!(
+                            "M8NET interim path: status poll failed; skipping this round (never mining base_fee 0)"
+                        );
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        tip = None; // force a refresh; the chain may have moved
+                        continue;
+                    }
+                };
                 // Same diagnosis rule as the tip poll (S8a): connect is the
                 // normal node-down case (silent); every other failure names
                 // itself and echoes the raw line — an empty pool silently
@@ -1159,7 +1207,7 @@
                                 // header's base_fee — a tx whose fee cannot
                                 // cover it would reject at acceptance and
                                 // waste the slot; skip it here
-                                let charge = schedule_base
+                                let charge = interim_base
                                     .saturating_mul(tnet_core::v03::tx_weight(&tx).unwrap_or(0));
                                 if tx.fee < charge {
                                     eprintln!(
@@ -1184,9 +1232,9 @@
                         bits: tnet_core::START_BITS as u8,
                         miner: miner_addr,
                         state_root: None,
-                        // batch 34i M2b: schedule echo (same as the template path)
-                        base_fee: schedule_base,
-                        fee_burned: body_fee_burned(schedule_base, &pool_txs),
+                        // batch 34i M2b: schedule echo (interim_base above)
+                        base_fee: interim_base,
+                        fee_burned: body_fee_burned(interim_base, &pool_txs),
                     },
                     pool_txs,
                     Vec::new(),
