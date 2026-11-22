@@ -2963,7 +2963,7 @@ fn main() {
         let tpl_req = serde_json::json!({"template": {"miner": hexs(&miner_addr),
             "seals": tpl_seals}});
         let got_tpl: Result<
-            (u64, String, u8, Option<[u8; 32]>, Vec<tnet_core::v03::TxV03>, Vec<tnet_core::v03::SealV03>, Vec<String>, Option<u64>, Option<u64>),
+            (u64, String, u8, Option<[u8; 32]>, Vec<tnet_core::v03::TxV03>, Vec<tnet_core::v03::SealV03>, Vec<String>, Vec<tnet_core::v03::VouchV03>, Vec<String>, Option<u64>, Option<u64>),
             String,
         > = (|| {
             let s = std::net::TcpStream::connect(&node_rpc).map_err(|e| format!("connect: {e}"))?;
@@ -3007,6 +3007,10 @@ fn main() {
                 seals.push(tnet_core::v03::decode_seal_v03(&b)?);
                 seals_hex.push(hex);
             }
+            // vouches_echo (34u-2b-ii): the verified vouches riding this
+            // draft — see vouches_of_template (DEFAULT EMPTY: a pre-vouch
+            // template carries no field, byte-compatible both ways)
+            let (vouches, vouches_hex) = vouches_of_template(t)?;
             // the escrow leaf is keyed by (address, height): a root computed
             // for another miner can never match ours — assert the echo
             if t["miner"].as_str().ok_or("template miner")? != hexs(&miner_addr) {
@@ -3018,7 +3022,10 @@ fn main() {
             // covers those).
             let tf_base = t["base_fee"].as_u64();
             let tf_burned = t["fee_burned"].as_u64();
-            Ok((height, prev, bits, sr, txs, seals, seals_hex, tf_base, tf_burned))
+            Ok((
+                height, prev, bits, sr, txs, seals, seals_hex, vouches, vouches_hex, tf_base,
+                tf_burned,
+            ))
         })();
         let got_tpl = match got_tpl {
             Ok(t) => Some(t),
@@ -3108,8 +3115,12 @@ fn main() {
             }
             Err(_) => None,
         };
-        let (params, body_txs, body_seals, seals_expected_hex) = match got_tpl {
-            Some((th, tprev, tbits, tsr, ttxs, tseals, tseals_hex, tf_base, tf_burned)) => {
+        let (params, body_txs, body_seals, body_vouches, seals_expected_hex, vouches_expected_hex) =
+            match got_tpl {
+            Some((
+                th, tprev, tbits, tsr, ttxs, tseals, tseals_hex, tvouches, tvouches_hex, tf_base,
+                tf_burned,
+            )) => {
                 // batch 34i M2b: echo the template's fee face verbatim — the
                 // node priced THIS tx set under the same lock, so there is
                 // no tip race and no second computation. Only a pre-fee-face
@@ -3148,7 +3159,9 @@ fn main() {
                     },
                     ttxs,
                     tseals,
+                    tvouches,
                     tseals_hex,
+                    tvouches_hex,
                 )
             }
             None => {
@@ -3259,12 +3272,18 @@ fn main() {
                     pool_txs,
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
                 )
             }
         };
         let mut block = tnet_core::v03::assemble_block(
             &params,
-            &tnet_core::v03::BodyV03 { txs: body_txs, seals: body_seals, vouches: vec![] },
+            &tnet_core::v03::BodyV03 {
+                txs: body_txs,
+                seals: body_seals,
+                vouches: body_vouches,
+            },
         )
         .expect("assemble v0.3 block skeleton");
         // template fidelity: the body's seals must be the echo's seals, and
@@ -3280,6 +3299,20 @@ fn main() {
                 hexs(&tnet_core::v03::encode_seal_v03(b).expect("re-encode echo seal")),
                 *hex,
                 "seal wire mismatch vs template echo"
+            );
+        }
+        // vouches_echo fidelity (34u-2b-ii): the body's vouches must be the
+        // echo's vouches, face for face (same contract as the seals above)
+        assert_eq!(
+            block.body.vouches.len(),
+            vouches_expected_hex.len(),
+            "vouches_echo mismatch — the template and the block disagree on vouches"
+        );
+        for (b, hex) in block.body.vouches.iter().zip(&vouches_expected_hex) {
+            assert_eq!(
+                hexs(&tnet_core::v03::encode_vouch_v03(b).expect("re-encode echo vouch")),
+                *hex,
+                "vouch wire mismatch vs template echo"
             );
         }
         // (c) one mining attempt (judge loop: header skeleton -> seed -> prompt ->
@@ -3444,6 +3477,31 @@ fn main() {
 // ---- network-loop helpers (new; not part of the cloned segment)
 fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// 34u-2b-ii: parse the template's vouch echo — wire hex faces to decoded
+/// vouches, paired with their hex (the miner asserts face-for-face on
+/// re-encode). DEFAULT EMPTY: a pre-vouch template carries no field and the
+/// miner mines an empty vouch body, byte-compatible with old nodes in both
+/// directions. Fail-closed: any malformed entry fails the whole round —
+/// never a silently half-populated body.
+fn vouches_of_template(
+    t: &serde_json::Value,
+) -> Result<(Vec<tnet_core::v03::VouchV03>, Vec<String>), String> {
+    let mut vouches = Vec::new();
+    let mut hex = Vec::new();
+    if let Some(arr) = t["vouches_echo"].as_array() {
+        for x in arr {
+            let h = x
+                .as_str()
+                .ok_or("vouches_echo entry")?
+                .to_string();
+            let b = tnet_core::tx::hex_to_bytes(&h).map_err(|e| format!("vouch hex: {e}"))?;
+            vouches.push(tnet_core::v03::decode_vouch_v03(&b)?);
+            hex.push(h);
+        }
+    }
+    Ok((vouches, hex))
 }
 
 /// One hit submission with the V2-2 heartbeat-aware read loop. Returns the
@@ -3883,5 +3941,54 @@ mod mined_log_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod vouch_echo_tests {
+    use super::*;
+
+    /// 34u-2b-ii: the miner's vouches_echo parse — a real signed face round
+    /// trips (decode + hex passthrough), a MISSING field is an empty body
+    /// (byte-compatible with pre-vouch templates), and any malformed entry
+    /// fails the round fail-closed.
+    #[test]
+    fn vouches_of_template_parses_defaults_and_refuses() {
+        // a real signed vouch face (ML-DSA-87 keypair, DOMAIN_VOUCH message)
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x5Au8; 32]);
+        let mut v = tnet_core::v03::VouchV03 {
+            signer: tnet_core::v03::addr_bytes_of_pk(&pk),
+            block_hash: [7; 32],
+            sig: vec![],
+        };
+        tnet_core::v03::sign_vouch(&sk, &pk, &mut v).expect("vouch sign");
+        let face_hex = hexs(&tnet_core::v03::encode_vouch_v03(&v).expect("encode"));
+
+        // one valid entry: decodes, hex passthrough intact
+        let t = serde_json::json!({"vouches_echo": [face_hex.as_str()]});
+        let (vouches, hex) = vouches_of_template(&t).expect("parse");
+        assert_eq!(vouches.len(), 1);
+        assert_eq!(vouches[0], v, "decoded vouch matches the signed original");
+        assert_eq!(hex, vec![face_hex.clone()]);
+
+        // missing field (pre-vouch template): empty, no error
+        let (vouches, hex) = vouches_of_template(&serde_json::json!({})).expect("parse");
+        assert!(vouches.is_empty() && hex.is_empty(), "missing field == empty body");
+
+        // explicit empty array: same
+        let (vouches, hex) =
+            vouches_of_template(&serde_json::json!({"vouches_echo": []})).expect("parse");
+        assert!(vouches.is_empty() && hex.is_empty());
+
+        // malformed entry (bad hex): fail-closed for the round
+        assert!(vouches_of_template(&serde_json::json!({"vouches_echo": ["zz"]})).is_err());
+        // right length, wrong shape (truncated face): fail-closed
+        let short = &face_hex[..face_hex.len() - 2];
+        assert!(
+            vouches_of_template(&serde_json::json!({"vouches_echo": [short]})).is_err(),
+            "a truncated face must fail the round"
+        );
+        // a non-string entry: fail-closed
+        assert!(vouches_of_template(&serde_json::json!({"vouches_echo": [1]})).is_err());
     }
 }
