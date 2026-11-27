@@ -2772,7 +2772,11 @@ fn main() {
             }
         }
         // (a) verify jobs first (served in GPU idle windows; peer-side full recomputation on block acceptance = core of v0 proof of work)
-        while let Ok((vseed, _vnonce, vheight, _vminer, back)) = job_rx.try_recv() {
+        // 34z-35 修法③: every verdict is SIGNED over the shared vr preimage
+        // (tnet_core::keys::vr_sig_* — the ONE implementation, same builder the
+        // ordering verifies through). ok=false rejections sign through the
+        // zeroed-slot branch: a lying rejection is attributable to this key.
+        while let Ok((vseed, vnonce, vheight, vminer, back)) = job_rx.try_recv() {
             let t0v = std::time::Instant::now();
             let resp = match (|| -> Result<(Vec<i64>, String, String, String), String> {
                 let prompt = pow2_pcg64::prompt_from_seed(&vseed, 151936, 384);
@@ -2799,10 +2803,38 @@ fn main() {
                 };
                 Ok((toks, ld, pd, ps))
             })() {
-                Ok((toks, ld, pd, ps)) => serde_json::json!({"vr": {"ok": true, "err": null,
-                    "toks": toks, "logits_digest": ld, "pow_digest": pd, "prompt_sha": ps}}),
-                Err(e) => serde_json::json!({"vr": {"ok": false, "err": e, "toks": null,
-                    "logits_digest": null, "pow_digest": null, "prompt_sha": null}}),
+                Ok((toks, ld, pd, ps)) => {
+                    let mut r = serde_json::json!({"vr": {"ok": true, "err": null,
+                        "toks": toks, "logits_digest": ld, "pow_digest": pd, "prompt_sha": ps}});
+                    match tnet_core::keys::vr_sig_sign(&miner_sk, &tnet_core::keys::VrSignFields {
+                        seed: &vseed, nonce: vnonce, height: vheight, miner: &vminer,
+                        ok: true, toks: &r["vr"]["toks"].as_array().cloned().unwrap_or_default()
+                            .iter().filter_map(|x| x.as_i64()).collect::<Vec<i64>>(),
+                        logits_digest_hex: ld.as_str(), pow_digest_hex: pd.as_str(), prompt_sha_hex: ps.as_str(),
+                    }) {
+                        Ok(sig) => {
+                            r["vr"]["pk"] = serde_json::Value::String(hexs(&miner_pk_bytes));
+                            r["vr"]["sig"] = serde_json::Value::String(hexs(&sig));
+                        }
+                        Err(e) => eprintln!("M8NET vr sign failed (unsigned response): {e}"),
+                    }
+                    r
+                }
+                Err(e) => {
+                    let mut r = serde_json::json!({"vr": {"ok": false, "err": e, "toks": null,
+                        "logits_digest": null, "pow_digest": null, "prompt_sha": null}});
+                    match tnet_core::keys::vr_sig_sign(&miner_sk, &tnet_core::keys::VrSignFields {
+                        seed: &vseed, nonce: vnonce, height: vheight, miner: &vminer,
+                        ok: false, toks: &[], logits_digest_hex: "", pow_digest_hex: "", prompt_sha_hex: "",
+                    }) {
+                        Ok(sig) => {
+                            r["vr"]["pk"] = serde_json::Value::String(hexs(&miner_pk_bytes));
+                            r["vr"]["sig"] = serde_json::Value::String(hexs(&sig));
+                        }
+                        Err(e2) => eprintln!("M8NET vr sign failed (unsigned response): {e2}"),
+                    }
+                    r
+                }
             };
             println!(
                 "M8NET verify seed={}.. h={vheight} → {} ({:.1}s)",
