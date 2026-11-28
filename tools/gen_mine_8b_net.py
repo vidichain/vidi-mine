@@ -111,6 +111,44 @@ def main() -> None:
         tail,
     ]
     out = "".join(parts)
+    # Source-of-truth back-port (dispatcher ruling 2026-11-28, batch 34z-37):
+    # the --print-pk ops face was hand-added to the PRODUCT in batch 34z-40
+    # (commit 0300390) and the generator was never updated, so re-running the
+    # generator silently dropped it. It lives in the cloned main() opening
+    # region (between the judge loop and the main body), which the tail cannot
+    # express - so it is injected here, the same post-assembly mechanism as the
+    # 221 rewrite below. The anchor must occur exactly once: a kernels change
+    # that moves "fn main() {" trips this assert (it is the sentinel).
+    PRINT_PK_BLOCK = """    // 34z-40: --print-pk ops face — load TN_KEY, print the ML-DSA-87 public
+    // key hex + address, exit 0. Runs BEFORE any pack/model initialization
+    // (key derivation needs none of it). The 34z-40 verify-map upgrade
+    // (addr=pk=host:port) needs the pk hex; the key file itself never
+    // travels — only its public half prints.
+    if std::env::args().nth(1).as_deref() == Some("--print-pk") {
+        let key_path = std::path::PathBuf::from(
+            std::env::var("TN_KEY").unwrap_or_else(|_| "miner.key".into()),
+        );
+        if let Err(e) = tnet_core::keys::sk_permissions_ok(&key_path) {
+            eprintln!("M8NET FATAL: {e}");
+            std::process::exit(4);
+        }
+        let sk = tnet_core::keys::sk_load(&key_path).expect("failed to load miner key");
+        let (_addr_v1, pk) = tnet_core::keys::addr_of_sk(&sk).expect("failed to parse private key");
+        let addr33 = tnet_core::v03::addr_bytes_of_pk(&pk);
+        println!(
+            "pk={}",
+            pk.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        println!(
+            "addr={}",
+            addr33.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        println!("addr_v1={_addr_v1}");
+        std::process::exit(0);
+    }
+"""
+    assert out.count("fn main() {\n") == 1, "print-pk injection anchor must be unique"
+    out = out.replace("fn main() {\n", "fn main() {\n" + PRINT_PK_BLOCK, 1)
     # 221 no-ReBAR compatibility rewrite (net clone only; frozen base untouched):
     # mapped_at_creation on huge buffers needs resizable-BAR headroom (221 = BAR
     # 256MB), so staging is driven with explicit MAP_WRITE staging + queue writes;

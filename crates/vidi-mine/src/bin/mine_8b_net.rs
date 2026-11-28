@@ -2806,7 +2806,7 @@ fn main() {
             }
         }
         // (a) verify jobs first (served in GPU idle windows; peer-side full recomputation on block acceptance = core of v0 proof of work)
-        // 34z-35 修法③: every verdict is SIGNED over the shared vr preimage
+        // 34z-35 fix 3: every verdict is SIGNED over the shared vr preimage
         // (tnet_core::keys::vr_sig_* — the ONE implementation, same builder the
         // ordering verifies through). ok=false rejections sign through the
         // zeroed-slot branch: a lying rejection is attributable to this key.
