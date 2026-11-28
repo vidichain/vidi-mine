@@ -1428,6 +1428,33 @@ fn consume(p: &[i64], idx: &[usize], draw: u64, q: i32) -> usize {
 }
 
 fn main() {
+    // 34z-40: --print-pk ops face — load TN_KEY, print the ML-DSA-87 public
+    // key hex + address, exit 0. Runs BEFORE any pack/model initialization
+    // (key derivation needs none of it). The 34z-40 verify-map upgrade
+    // (addr=pk=host:port) needs the pk hex; the key file itself never
+    // travels — only its public half prints.
+    if std::env::args().nth(1).as_deref() == Some("--print-pk") {
+        let key_path = std::path::PathBuf::from(
+            std::env::var("TN_KEY").unwrap_or_else(|_| "miner.key".into()),
+        );
+        if let Err(e) = tnet_core::keys::sk_permissions_ok(&key_path) {
+            eprintln!("M8NET FATAL: {e}");
+            std::process::exit(4);
+        }
+        let sk = tnet_core::keys::sk_load(&key_path).expect("failed to load miner key");
+        let (_addr_v1, pk) = tnet_core::keys::addr_of_sk(&sk).expect("failed to parse private key");
+        let addr33 = tnet_core::v03::addr_bytes_of_pk(&pk);
+        println!(
+            "pk={}",
+            pk.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        println!(
+            "addr={}",
+            addr33.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        println!("addr_v1={_addr_v1}");
+        std::process::exit(0);
+    }
     let dir = PathBuf::from(std::env::var("TN_PACK_DIR")
         .unwrap_or_else(|_| format!("{}/../../../vidi-kernels/vectors/p0-8b", env!("CARGO_MANIFEST_DIR"))));
     let man: serde_json::Value =
@@ -2114,6 +2141,13 @@ fn main() {
         let seed32: [u8; 32] = seed.try_into().expect("seed length");
         let (sk, pk) = tnet_core::keys::keypair_from_seed(&seed32);
         tnet_core::keys::bytes_save(&key_path, &sk).expect("failed to write miner key");
+        // 34z-40 rider: self-check the fresh key immediately — a generation
+        // path that skips the permission gate only fails on the FIRST
+        // RESTART (the 34z-35 lab FATAL). Fail at birth instead.
+        if let Err(e) = tnet_core::keys::sk_permissions_ok(&key_path) {
+            eprintln!("M8NET FATAL: {e}");
+            std::process::exit(4);
+        }
         let (addr_v1, pk) = tnet_core::keys::addr_of_sk(&sk).expect("failed to parse private key");
         let h = Sha256::digest(&pk);
         let m32: String = h.iter().take(32).map(|b| format!("{b:02x}")).collect();
