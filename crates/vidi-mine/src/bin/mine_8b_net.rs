@@ -2154,6 +2154,49 @@ fn main() {
         (sk, pk, m32, addr_v1)
     };
     let miner_pk_hex = hexs(&miner_pk_bytes);
+    // 34z-37 (pack report): the running-pack fingerprint — the SAME recipe as
+    // kernels-ref's Pack::wq_digest_full (ONE implementation: the byte-face
+    // updaters below), streamed straight over the pack files in name order.
+    // Nothing is retained, so the 12G single-context discipline is untouched.
+    // The value is only ever a CLAIM about what this miner runs; the node
+    // signature-binds it to this key and height.
+    let pack_digest_full: String = {
+        let mut h = Sha256::new();
+        let mut tensors: Vec<(String, usize, usize)> = Vec::new();
+        let mut gains: Vec<(String, usize)> = Vec::new();
+        for name in index.keys() {
+            let sani = name.replace('/', "__");
+            if name.ends_with("q_norm.weight")
+                || name.ends_with("k_norm.weight")
+                || name.ends_with("input_layernorm.weight")
+                || name.ends_with("post_attention_layernorm.weight")
+                || name == "model.norm.weight"
+            {
+                let gb = read(&dir.join(format!("expected/gains/{sani}.bin")));
+                gains.push((name.clone(), gb.len() / 8));
+            } else {
+                let shp = index.get(name).unwrap()["shape"].as_array().unwrap().clone();
+                let rows = shp[0].as_u64().unwrap() as usize;
+                let kk = shp[1].as_u64().unwrap() as usize;
+                tensors.push((name.clone(), rows, kk));
+            }
+        }
+        tensors.sort_by(|a, b| a.0.cmp(&b.0));
+        gains.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, rows, cols) in &tensors {
+            let sani = name.replace('/', "__");
+            let wb = read(&dir.join(format!("expected/pack/{sani}.w8.bin")));
+            let sb = read(&dir.join(format!("expected/pack/{sani}.s.bin")));
+            vidi_kernels_ref::pack::wq_update_tensor_bytes(&mut h, name, *rows, *cols, &wb, &sb);
+        }
+        for (name, count) in &gains {
+            let sani = name.replace('/', "__");
+            let gb = read(&dir.join(format!("expected/gains/{sani}.bin")));
+            vidi_kernels_ref::pack::wq_update_gains(&mut h, name, *count, &gb);
+        }
+        vidi_kernels_ref::pack::wq_finish_hex(h)
+    };
+    println!("M8NET running pack digest: {pack_digest_full}");
     // v0.3: the header's miner field is the 33-byte address (ver byte + pk hash)
     let miner_addr: [u8; 33] = tnet_core::v03::addr_bytes_of_pk(&miner_pk_bytes);
     let miner_id: [u8; 32] = {
@@ -2852,6 +2895,25 @@ fn main() {
                         }
                         Err(e) => eprintln!("M8NET vr sign failed (unsigned response): {e}"),
                     }
+                    // 34z-37 (pack report): the signed running-pack claim rides
+                    // the verify response (channel A). Independent preimage from
+                    // the frozen verdict preimage; bound to (addr, digest, height).
+                    let pack_addr = tnet_core::v03::addr_bytes_of_pk(&miner_pk_bytes);
+                    let pack_fields = tnet_core::keys::PackReportFields {
+                        addr: &pack_addr,
+                        digest_hex: &pack_digest_full,
+                        height: vheight,
+                    };
+                    match tnet_core::keys::pack_report_sign(&miner_sk, &pack_fields) {
+                        Ok(sig) => {
+                            r["vr"]["pack"] = serde_json::json!({
+                                "digest": pack_digest_full,
+                                "height": vheight,
+                                "sig": hexs(&sig),
+                            });
+                        }
+                        Err(e) => eprintln!("M8NET pack report sign failed: {e}"),
+                    }
                     r
                 }
                 Err(e) => {
@@ -2866,6 +2928,25 @@ fn main() {
                             r["vr"]["sig"] = serde_json::Value::String(hexs(&sig));
                         }
                         Err(e2) => eprintln!("M8NET vr sign failed (unsigned response): {e2}"),
+                    }
+                    // 34z-37: same signed pack report on a rejection verdict —
+                    // the pack claim is about what this miner runs, not about
+                    // the verdict.
+                    let pack_addr = tnet_core::v03::addr_bytes_of_pk(&miner_pk_bytes);
+                    let pack_fields = tnet_core::keys::PackReportFields {
+                        addr: &pack_addr,
+                        digest_hex: &pack_digest_full,
+                        height: vheight,
+                    };
+                    match tnet_core::keys::pack_report_sign(&miner_sk, &pack_fields) {
+                        Ok(sig) => {
+                            r["vr"]["pack"] = serde_json::json!({
+                                "digest": pack_digest_full,
+                                "height": vheight,
+                                "sig": hexs(&sig),
+                            });
+                        }
+                        Err(e3) => eprintln!("M8NET pack report sign failed: {e3}"),
                     }
                     r
                 }
