@@ -1003,7 +1003,16 @@ dependencies = [
  "sha2",
  "tnet-core",
  "vidi-kernels-ref",
+ "vidi-sdk",
  "wgpu",
+]
+
+[[package]]
+name = "vidi-sdk"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tnet-core",
 ]
 
 [[package]]

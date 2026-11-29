@@ -2342,6 +2342,28 @@ fn main() {
         });
     }
 
+    // ---- S2-b pool client (TN_POOL_ADDR set = pool mode; unset = solo:
+    // every pool face below is dormant and the loop is byte-identical with
+    // the pre-pool behavior). The miner remains the block builder — the
+    // pool hauls shares and keeps the settlement window only (DATUM no-go):
+    // the template → assemble → hit path is untouched by this mode.
+    let pool_addr_env = std::env::var("TN_POOL_ADDR").ok().filter(|s| !s.is_empty());
+    let pool_wallet_env = std::env::var("TN_POOL_WALLET").ok().filter(|s| !s.is_empty());
+    if pool_wallet_env.is_some() && pool_addr_env.is_none() {
+        eprintln!("M8NET TN_POOL_WALLET set without TN_POOL_ADDR — a forwarding commitment needs a pool; ignoring");
+    }
+    let miner_addr_hex66 = hexs(&miner_addr);
+    let (spot_tx, spot_rx) = std::sync::mpsc::channel::<(String, String, u64, u64, u32)>();
+    let (pool_msg_tx, pool_msg_rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    let gpu_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut pool: Option<PoolLink> = None;
+    let mut pool_fail_streak: u32 = 0;
+    let mut pool_last_try = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+    let mut pending_fwd: Vec<u64> = Vec::new();
+    let mut awaiting_fwd_ack: Vec<u64> = Vec::new();
+    let mut fwd_fail_streak: u32 = 0;
+    let mut fwd_stopped = false;
+
     // ---- backend selection (B1b-2): wgsl is the default and the live-network
     // behavior; cuda is an explicit requirement (startup KAT gate, NO silent
     // fallback); auto is the only spelling allowed to fall back to wgsl (with
@@ -2775,6 +2797,16 @@ fn main() {
                         // range is a DoubleSeal slash).
                         mined.push((*ph, bh.clone()));
                         append_mined_log(&mined_log_path, *ph, &bh);
+                        // S2-b §4: the accepted block opens the forwarding
+                        // obligation (settle pools, committed hello only —
+                        // the liquidity-aware forwarder below moves the
+                        // coinbase once it matures into spendable balance)
+                        let fwd_h = *ph;
+                        if pool.as_ref().map(|pl| pl.committed).unwrap_or(false)
+                            && !pending_fwd.contains(&fwd_h)
+                        {
+                            pending_fwd.push(fwd_h);
+                        }
                         if let Some((_, qf, ql)) = seal_queue.first().cloned() {
                             mined.retain(|(mh, _)| *mh > ql);
                             rewrite_mined_log(&mined_log_path, &mined);
@@ -2809,6 +2841,15 @@ fn main() {
                             );
                             mined.push((*ph, pbh.clone()));
                             append_mined_log(&mined_log_path, *ph, pbh);
+                            // S2-b §4: same obligation hook on the recovered
+                            // landing (hitr said stale but the chain has our
+                            // hash — the block is real, the forward is owed)
+                            let fwd_h = *ph;
+                            if pool.as_ref().map(|pl| pl.committed).unwrap_or(false)
+                                && !pending_fwd.contains(&fwd_h)
+                            {
+                                pending_fwd.push(fwd_h);
+                            }
                             if let Some((_, qf, ql)) = seal_queue.first().cloned() {
                                 mined.retain(|(mh, _)| *mh > ql);
                                 rewrite_mined_log(&mined_log_path, &mined);
@@ -2965,6 +3006,113 @@ fn main() {
             let _ = back.send(serde_json::to_string(&resp).unwrap() + "\n");
         }
 
+        // (a2) pool share/fwd acks (S2-b): the reader thread forwards every
+        // non-spotcheck line here; the loop top is the single consumer — no
+        // cross-thread mutable pool state. Share acks carry the vardiff
+        // successor (the pool proxies the share difficulty); fwd acks
+        // resolve FIFO against what this loop reported (one report per
+        // loop, one connection, never reordered).
+        while let Ok(mv) = pool_msg_rx.try_recv() {
+            if let Some(sh) = mv.get("share") {
+                if sh["ok"].as_bool() == Some(true) {
+                    if let Some(next) = sh["next_target_bits"].as_u64() {
+                        if let Some(pl) = pool.as_mut() {
+                            pl.share_bits = next.min(u32::MAX as u64) as u32;
+                        }
+                    }
+                } else {
+                    eprintln!(
+                        "M8NET pool share rejected: {}",
+                        sh["err"].as_str().unwrap_or("?")
+                    );
+                }
+            }
+            if let Some(fw) = mv.get("fwd") {
+                if let Some(ack_h) = awaiting_fwd_ack.first().copied() {
+                    awaiting_fwd_ack.remove(0);
+                    if fw["ok"].as_bool().unwrap_or(false) {
+                        println!(
+                            "M8NET pool fwd accepted h={ack_h} ({} ladder)",
+                            fw["verified"].as_str().unwrap_or("?")
+                        );
+                        fwd_fail_streak = 0;
+                    } else {
+                        fwd_fail_streak += 1;
+                        eprintln!(
+                            "M8NET pool fwd refused h={ack_h}: {} (retry next block; streak {fwd_fail_streak})",
+                            fw["err"].as_str().unwrap_or("?")
+                        );
+                        if !pending_fwd.contains(&ack_h) {
+                            pending_fwd.push(ack_h);
+                        }
+                        if fwd_fail_streak >= 5 {
+                            eprintln!("M8NET pool fwd: 5 consecutive failures — stopping auto-fwd (manual intervention face)");
+                            fwd_stopped = true;
+                            pending_fwd.clear();
+                        }
+                    }
+                }
+            }
+        }
+        // (a3) pool spotchecks (S2-b §3): the same GPU idle window, the same
+        // forward path as mining and verify — serial AFTER verify jobs
+        // (mining priority, spotcheck next; a unit-owning window answers
+        // busy from the reader thread, which the pool counts, never
+        // punishes). Recompute → sign → answer on the pool connection.
+        while let Ok((sc_id, seed_hex, sc_nonce, sc_height, expect_bits)) = spot_rx.try_recv() {
+            let _ = expect_bits; // the pool compares digests, not bits — informational
+            let seed_b = hexb_v(&seed_hex);
+            if seed_b.len() != 32 {
+                eprintln!(
+                    "M8NET pool spotcheck: malformed seed (len {}), skipped — the pool will age the id out",
+                    seed_b.len()
+                );
+                continue;
+            }
+            let mut seed_a = [0u8; 32];
+            seed_a.copy_from_slice(&seed_b);
+            let t0s = std::time::Instant::now();
+            let answer = (|| -> Result<String, String> {
+                let prompt = pow2_pcg64::prompt_from_seed(&seed_a, 151936, 384);
+                let dr = draws_bytes(&seed_a, 4, dom_draws);
+                let (toks, ld) = forward_unit(&seed_a, &dr, prompt)?;
+                let tag = format!("vidi/test/v0/pow/v1|{ld}"); // [domain-string substitution note]
+                let pd = {
+                    let mut hh = Sha256::new();
+                    hh.update(b"vidi/test/v0/fx/v1|"); // [domain-string substitution note]
+                    hh.update(tag.as_bytes());
+                    hh.update(b"|int64|(4,)|");
+                    for t in &toks {
+                        hh.update(&t.to_le_bytes());
+                    }
+                    hh.update(b";");
+                    hexs(&hh.finalize())
+                };
+                let toks_json = serde_json::to_string(&toks).unwrap_or_else(|_| "[]".into());
+                let pre = spotcheck_preimage(&sc_id, &seed_hex, sc_nonce, sc_height, &toks_json, &ld);
+                let sig = tnet_core::keys::sign(&miner_sk, &pre).map_err(|e| format!("sig: {e}"))?;
+                Ok(serde_json::json!({"spotcheck": {"id": sc_id, "pk": miner_pk_hex,
+                    "sig": hexs(&sig), "seed": seed_hex, "nonce": sc_nonce,
+                    "height": sc_height, "toks": toks_json, "logits_digest": ld,
+                    "pow_digest": pd}})
+                    .to_string())
+            })();
+            match answer {
+                Ok(line) => {
+                    let sent = pool
+                        .as_ref()
+                        .map(|pl| pool_write_line(pl, &line))
+                        .unwrap_or(false);
+                    println!(
+                        "M8NET spotcheck id={sc_id} h={sc_height} → {} ({:.1}s)",
+                        if sent { "answered" } else { "computed, pool down" },
+                        t0s.elapsed().as_secs_f64()
+                    );
+                }
+                Err(e) => eprintln!("M8NET pool spotcheck recompute failed: {e}"),
+            }
+        }
+
         // (b) tip refresh (peer disconnect -> fall back to local wait-and-keep-mining; G5 clause)
         // Diagnosis rule (S8a): a connect failure is the NORMAL node-down
         // case (peer loading/restarting) and stays silent. Every OTHER
@@ -3056,6 +3204,118 @@ fn main() {
             // the answer — mining another unit for this height would be wasted
             std::thread::sleep(std::time::Duration::from_millis(500));
             continue;
+        }
+        // S2-b: keep the pool session alive — connect with backoff, degrade
+        // to loud solo after 3 strikes, re-ring on the long clock (hello
+        // re-entry is designed-in: the pool keys everything off the miner's
+        // pk, not the socket).
+        if pool_addr_env.is_some() {
+            let down = pool
+                .as_ref()
+                .map(|pl| !pl.up.load(std::sync::atomic::Ordering::Relaxed))
+                .unwrap_or(true);
+            if down {
+                if pool.is_some() {
+                    eprintln!("M8NET pool: connection lost; will re-ring");
+                    pool_fail_streak += 1;
+                    pool = None;
+                }
+                if pool_last_try.elapsed().as_secs() >= pool_backoff_secs(pool_fail_streak) {
+                    pool_last_try = std::time::Instant::now();
+                    match pool_connect(
+                        pool_addr_env.as_deref().unwrap_or(""),
+                        &miner_sk,
+                        &miner_pk_hex,
+                        &miner_pk_bytes,
+                        pool_wallet_env.as_deref(),
+                        &spot_tx,
+                        &pool_msg_tx,
+                        &gpu_busy,
+                    ) {
+                        Ok(l) => {
+                            if pool_degrades(pool_fail_streak) {
+                                println!("M8NET pool: back online (hello re-entry)");
+                            } else {
+                                println!(
+                                    "M8NET pool: hello ok (share_bits={} committed={})",
+                                    l.share_bits, l.committed
+                                );
+                            }
+                            pool_fail_streak = 0;
+                            fwd_stopped = false; // a fresh session re-arms the forwarder
+                            pool = Some(l);
+                            tip = None; // the hello named a pool-side tip; refresh ours
+                        }
+                        Err(e) => {
+                            pool_fail_streak += 1;
+                            if pool_degrades(pool_fail_streak) {
+                                eprintln!(
+                                    "M8NET pool unreachable x{} ({e}) — DEGRADED to solo (loud); re-ring every {}s",
+                                    pool_fail_streak, POOL_LOCKOUT_RETRY_S
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // S2-b §4: the liquidity-aware forwarder. An accepted (or chain-
+        // recovered) block of ours opened an obligation above; once the
+        // coinbase has matured into spendable balance — the pool's own
+        // clock definition, mirrored exactly: balance ≥ coinbase − margin —
+        // move it to the pool wallet and report. The amount is exactly
+        // coinbase − priced fee (pin 5), the fee must stay under
+        // FWD_FEE_MARGIN, and one height per loop keeps the nonce/balance
+        // arithmetic serial with FIFO ack resolution.
+        if !fwd_stopped {
+            if let Some(pl) = &pool {
+                if pl.committed && !pending_fwd.is_empty() {
+                    let fwd_h = pending_fwd[0];
+                    let coin_m = tnet_core::v03::coinbase_for(fwd_h).0;
+                    match node_acct_face(&node_rpc, &miner_addr_hex66) {
+                        Some((balance, acct_nonce)) => {
+                            if balance >= coin_m.saturating_sub(FWD_FEE_MARGIN) {
+                                match fwd_build_and_submit(
+                                    &node_rpc,
+                                    &miner_sk,
+                                    &miner_pk_bytes,
+                                    coin_m,
+                                    acct_nonce,
+                                ) {
+                                    Ok((tx_id, amount)) => {
+                                        println!(
+                                            "M8NET fwd h={fwd_h}: {amount} atoms → pool wallet (tx {}..)",
+                                            &tx_id[..16.min(tx_id.len())]
+                                        );
+                                        let line = serde_json::json!({"fwd": {"tx_id": tx_id,
+                                            "height": fwd_h, "from": miner_addr_hex66}})
+                                            .to_string();
+                                        if pool_write_line(pl, &line) {
+                                            awaiting_fwd_ack.push(fwd_h);
+                                            pending_fwd.remove(0);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        fwd_fail_streak += 1;
+                                        eprintln!(
+                                            "M8NET fwd h={fwd_h} failed: {e} (streak {fwd_fail_streak})"
+                                        );
+                                        if fwd_fail_streak >= 5 {
+                                            eprintln!("M8NET pool fwd: 5 consecutive failures — stopping auto-fwd (manual intervention face)");
+                                            fwd_stopped = true;
+                                            pending_fwd.clear();
+                                        }
+                                    }
+                                }
+                            }
+                            // else: not liquid yet — the pool's clock has not
+                            // started either; the 64-block escrow burn line is
+                            // the miner's own documented risk (Stage 2 docs)
+                        }
+                        None => eprintln!("M8NET fwd: acct unreachable; retrying next block"),
+                    }
+                }
+            }
         }
         // v0.3: the block is built FROM THE TEMPLATE ({"template"} RPC). The
         // pinned six fields — height/prev/bits/prev_ts/state_root/txs — are
@@ -3512,7 +3772,11 @@ fn main() {
         };
         let dr = draws_bytes(&seed, 4, dom_draws);
         let u_t0 = std::time::Instant::now();
+        // the busy flag tells the pool reader to answer spotchecks inline
+        // (busy — counted, never punished) while this unit owns the GPU
+        gpu_busy.store(true, std::sync::atomic::Ordering::Relaxed);
         let fwd = forward_unit(&seed, &dr, prompt);
+        gpu_busy.store(false, std::sync::atomic::Ordering::Relaxed);
         let unit_ms = u_t0.elapsed().as_secs_f64() * 1e3;
         n_win += 1;
         let (toks, logits_digest) = match fwd {
@@ -3563,10 +3827,27 @@ fn main() {
         // attempt would submit). It used to test the genesis START_BITS
         // constant, so past the first retarget every attempt cleared a test
         // 2^(bits-4)× easier than the node's — submissions the node would
-        // reject, wasted GPU work and a lying hit face. Solo mode passes no
-        // share target: behavior is identical with the pre-pool loop (S2-b
-        // wires the pool share bits in).
-        let (hit, _share_met) = classify_attempt(&pd_hex, params.bits, None);
+        // reject, wasted GPU work and a lying hit face.
+        // S2-b: pool mode feeds the share target in — clamped into
+        // [1, tbits] inside classify_attempt (a hostile pool cannot hide
+        // hit-level work in shares, nor flood zero-bit junk); solo passes
+        // None and the loop is byte-identical with the pre-pool behavior.
+        let share_target = pool.as_ref().map(|pl| pl.share_bits);
+        let (hit, share_met) = classify_attempt(&pd_hex, params.bits, share_target);
+        // the share goes first: a mined block's attempt is window work too
+        // (a hit-level digest always clears the share band — share target
+        // ≤ tbits structurally — so hits credit and submit, draft §2-3)
+        if share_met {
+            if let Some(pl) = &pool {
+                let toks_json = serde_json::to_string(&toks).unwrap_or_else(|_| "[]".into());
+                let share_line = serde_json::json!({"share": {
+                    "seed": hexs(&seed), "nonce": nonce, "height": params.height,
+                    "miner": miner_pk_hex, "pow_digest": pd_hex,
+                    "toks": toks_json, "logits_digest": logits_digest}})
+                    .to_string();
+                pool_write_line(pl, &share_line);
+            }
+        }
         if t_win.elapsed().as_secs() >= 60 {
             println!(
                 "M8NET stats: {n_win} units/{:.0}s ({:.2} u/s) nonce={nonce} hits={n_hit}",
@@ -3705,6 +3986,343 @@ fn classify_attempt(pd_hex: &str, tbits: u8, share_target: Option<u32>) -> (bool
         None => false,
     };
     (hit_met, share_met)
+}
+
+// ---- S2-b pool-client faces -------------------------------------------------
+// The wire strings below are the pool bin's OWN consts
+// (vidi-pool/src/bin/vidi_pool.rs) re-declared here: vidi-mine takes no
+// vidi-pool dependency (the one path dep added is vidi-sdk — pricing only),
+// so the same-source-doc rule pins both sides, and the preimage pin below
+// fails loudly on any divergence.
+
+/// Pin 5 (dispatcher pin): the forwarding reserve. Frozen at the pool's
+/// POOL_FWD_FEE_ALLOWANCE default (2,000,000 atoms — the pool bin pins the
+/// same literal), so a forward that clears the miner's own margin can never
+/// die on the pool's floor: amount = expected − fee ≥ expected − margin
+/// ≥ expected − allowance, structurally, on both sides.
+const FWD_FEE_MARGIN: u64 = 2_000_000;
+const DOM_POOL_HELLO: &[u8] = b"vidi/pool/v0.3/hello";
+const DOM_POOL_FWD_COMMIT: &[u8] = b"vidi/pool/v0.4/fwdcommit";
+const DOM_POOL_SPOTCHECK: &[u8] = b"vidi/pool/v0.4/spotcheck";
+
+/// Pin 5: the forwarded amount is exactly the round's 70% miner coinbase
+/// minus the priced fee — and only while the fee stays under the margin.
+fn fwd_amount_for(coinbase_miner_share: u64, fee: u64) -> Option<u64> {
+    if fee >= FWD_FEE_MARGIN {
+        return None; // the fee ate the margin — a forward would breach the pool floor
+    }
+    Some(coinbase_miner_share.saturating_sub(fee))
+}
+
+/// Pin 3: the spotcheck signature preimage, ONE builder for the live path
+/// and the pin. Byte order is the pool bin's route_spotcheck, verbatim:
+/// DOM ‖ id ‖ seed ‖ nonce(u64le) ‖ height(u64le) ‖ toks ‖ logits_digest.
+fn spotcheck_preimage(
+    id: &str,
+    seed_hex: &str,
+    nonce: u64,
+    height: u64,
+    toks_json: &str,
+    logits_digest: &str,
+) -> Vec<u8> {
+    let mut p = DOM_POOL_SPOTCHECK.to_vec();
+    p.extend_from_slice(id.as_bytes());
+    p.extend_from_slice(seed_hex.as_bytes());
+    p.extend_from_slice(&nonce.to_le_bytes());
+    p.extend_from_slice(&height.to_le_bytes());
+    p.extend_from_slice(toks_json.as_bytes());
+    p.extend_from_slice(logits_digest.as_bytes());
+    p
+}
+
+/// Pin 4: the busy answer. The pool reads `sc["err"] == "busy"` and counts
+/// it, never punishes: a unit owning the single GPU context is a structural
+/// constraint, not an evasion (design §4.2).
+fn spotcheck_busy_answer(id: &str) -> String {
+    serde_json::json!({"spotcheck": {"id": id, "err": "busy"}}).to_string()
+}
+
+/// Pin 7: degradation arithmetic — M=3 consecutive failures lock pool mode
+/// out (loud solo fallback); the lockout re-rings the pool on a long clock
+/// (hello re-entry is designed-in, the pool keys everything off the pk).
+const POOL_DEGRADE_AFTER: u32 = 3;
+const POOL_LOCKOUT_RETRY_S: u64 = 600;
+fn pool_degrades(streak: u32) -> bool {
+    streak >= POOL_DEGRADE_AFTER
+}
+fn pool_backoff_secs(streak: u32) -> u64 {
+    if pool_degrades(streak) {
+        POOL_LOCKOUT_RETRY_S
+    } else {
+        0
+    }
+}
+
+/// One live pool session: the shared write half (main loop sends shares /
+/// fwd reports / spotcheck answers), the pool's share bits (vardiff proxy,
+/// updated from share acks at the loop top), whether hello carried a
+/// forwarding commitment, and the reader thread's liveness flag.
+struct PoolLink {
+    w: std::sync::Arc<std::sync::Mutex<std::net::TcpStream>>,
+    share_bits: u32,
+    committed: bool,
+    up: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// One write onto the pool connection; a failure flips the liveness flag
+/// (the loop top reconnects — no inline retry on a dead socket).
+fn pool_write_raw(
+    w: &std::sync::Mutex<std::net::TcpStream>,
+    up: &std::sync::atomic::AtomicBool,
+    line: &str,
+) -> bool {
+    use std::io::Write as _;
+    let Ok(mut guard) = w.lock() else {
+        return false;
+    };
+    let ok = guard
+        .write_all(format!("{line}\n").as_bytes())
+        .and_then(|_| guard.flush())
+        .is_ok();
+    if !ok {
+        up.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    ok
+}
+
+fn pool_write_line(link: &PoolLink, line: &str) -> bool {
+    pool_write_raw(&link.w, &link.up, line)
+}
+
+/// Open a pool session: TCP + hello (pk, sig over the hello domain; with
+/// TN_POOL_WALLET set the signed forwarding commitment rides along — the
+/// pool only accepts it with settlement on, and refuses the COMMITMENT, not
+/// the miner, otherwise: retry once without it, solo accounting mode,
+/// loud). Returns the live link; the reader thread is already running.
+#[allow(clippy::too_many_arguments)]
+fn pool_connect(
+    addr: &str,
+    miner_sk: &[u8],
+    miner_pk_hex: &str,
+    miner_pk: &[u8],
+    pool_wallet_hex: Option<&str>,
+    spot_tx: &std::sync::mpsc::Sender<(String, String, u64, u64, u32)>,
+    pool_rx_tx: &std::sync::mpsc::Sender<serde_json::Value>,
+    gpu_busy: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<PoolLink, String> {
+    use std::io::{BufRead as _, Write as _};
+    let s = std::net::TcpStream::connect(addr).map_err(|e| format!("connect: {e}"))?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    s.set_write_timeout(Some(std::time::Duration::from_secs(10)))
+        .map_err(|e| format!("set_write_timeout: {e}"))?;
+    let mut committed_wanted = pool_wallet_hex.is_some();
+    let share_bits;
+    let committed;
+    loop {
+        let sig = tnet_core::keys::sign(miner_sk, DOM_POOL_HELLO)
+            .map_err(|e| format!("hello sig: {e}"))?;
+        let mut hello = serde_json::json!({"pk": miner_pk_hex, "sig": hexs(&sig)});
+        if committed_wanted {
+            let fa = pool_wallet_hex.unwrap_or("");
+            let fa_b = tnet_core::tx::hex_to_bytes(fa)
+                .map_err(|e| format!("TN_POOL_WALLET hex: {e}"))?;
+            let mut pre = DOM_POOL_FWD_COMMIT.to_vec();
+            pre.extend_from_slice(miner_pk);
+            pre.extend_from_slice(&fa_b);
+            let fsig = tnet_core::keys::sign(miner_sk, &pre)
+                .map_err(|e| format!("fwd commitment sig: {e}"))?;
+            hello["fwd_addr"] = serde_json::Value::String(fa.to_string());
+            hello["fwd_sig"] = serde_json::Value::String(hexs(&fsig));
+        }
+        {
+            let mut w = &s;
+            w.write_all(format!("{hello}\n").as_bytes())
+                .map_err(|e| format!("hello send: {e}"))?;
+        }
+        let mut r = std::io::BufReader::new(&s);
+        let mut line = String::new();
+        r.read_line(&mut line).map_err(|e| format!("hello read: {e}"))?;
+        let v: serde_json::Value = serde_json::from_str(line.trim())
+            .map_err(|e| format!("hello decode: {e} (raw={line:?})"))?;
+        let h = v.get("hello").ok_or("missing hello key")?;
+        if h["ok"].as_bool() == Some(true) {
+            share_bits = h["share_bits"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
+            committed = h["committed"].as_bool().unwrap_or(false);
+            break;
+        }
+        let err = h["err"].as_str().unwrap_or("?").to_string();
+        if committed_wanted {
+            eprintln!(
+                "M8NET pool: hello with commitment refused ({err}); retrying without it (solo accounting mode)"
+            );
+            committed_wanted = false;
+            continue;
+        }
+        return Err(format!("hello refused: {err}"));
+    }
+    let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let rt = s.try_clone().map_err(|e| format!("stream clone: {e}"))?;
+    let w = std::sync::Arc::new(std::sync::Mutex::new(s));
+    let up2 = up.clone();
+    let w2 = w.clone();
+    let spot_tx2 = spot_tx.clone();
+    let rx_tx2 = pool_rx_tx.clone();
+    let gpu_busy2 = gpu_busy.clone();
+    std::thread::spawn(move || {
+        let mut r = std::io::BufReader::new(rt);
+        loop {
+            let mut line = String::new();
+            match r.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    up2.store(false, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                Ok(_) => {}
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                continue;
+            };
+            if let Some(sc) = v.get("spotcheck") {
+                let id = sc["id"].as_str().unwrap_or("").to_string();
+                if id.is_empty() {
+                    continue;
+                }
+                // busy: a unit owns the GPU — answer busy NOW (the pool
+                // counts, never punishes); idle: queue for the loop-top
+                // drain, where the answer recomputes the unit bit-exactly
+                if gpu_busy2.load(std::sync::atomic::Ordering::Relaxed) {
+                    pool_write_raw(&w2, &up2, &spotcheck_busy_answer(&id));
+                } else if spot_tx2
+                    .send((
+                        id,
+                        sc["seed"].as_str().unwrap_or("").to_string(),
+                        sc["nonce"].as_u64().unwrap_or(0),
+                        sc["height"].as_u64().unwrap_or(0),
+                        sc["expect_bits"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,
+                    ))
+                    .is_err()
+                {
+                    up2.store(false, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            } else {
+                // share acks / fwd acks / anything new: the loop top owns
+                // them (single consumer, no cross-thread mutable pool state)
+                if rx_tx2.send(v).is_err() {
+                    up2.store(false, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    });
+    Ok(PoolLink {
+        w,
+        share_bits,
+        committed,
+        up,
+    })
+}
+
+/// The node's acct face for one address: (balance, nonce) — the fwd
+/// liquidity mirror and the tx nonce read from the same face the pool uses.
+fn node_acct_face(node_rpc: &str, addr_hex66: &str) -> Option<(u64, u64)> {
+    use std::io::{BufRead as _, Write as _};
+    let s = std::net::TcpStream::connect(node_rpc).ok()?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+    let mut w = &s;
+    w.write_all(format!("{{\"acct\":{{\"a\":\"{addr_hex66}\"}}}}\n").as_bytes())
+        .ok()?;
+    let mut r = std::io::BufReader::new(s);
+    let mut line = String::new();
+    r.read_line(&mut line).ok()?;
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let a = v.get("acct")?;
+    Some((
+        a["balance"].as_u64().unwrap_or(0),
+        a["nonce"].as_u64().unwrap_or(0),
+    ))
+}
+
+/// The node's status face (fee schedule) — ONE source for fwd pricing, the
+/// same request the pool's payout batch and the sdk examples use.
+fn node_status_face(node_rpc: &str) -> Option<serde_json::Value> {
+    use std::io::{BufRead as _, Write as _};
+    let s = std::net::TcpStream::connect(node_rpc).ok()?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+    let mut w = &s;
+    w.write_all(b"{\"status\":null}\n").ok()?;
+    let mut r = std::io::BufReader::new(s);
+    let mut line = String::new();
+    r.read_line(&mut line).ok()?;
+    serde_json::from_str(line.trim()).ok()
+}
+
+/// Build + submit the forwarding transfer (the pool's own payout recipe:
+/// the sdk's ONE builder face — batch_v03 probe → fee_from_status pricing
+/// → batch_v03_with_fee re-sign; the fee is preimage input). The amount is
+/// exactly the round's 70% miner coinbase minus the priced fee (pin 5),
+/// and a fee that reaches the margin refuses: below-the-floor money helps
+/// nobody — it would die on the pool's floor check anyway.
+fn fwd_build_and_submit(
+    node_rpc: &str,
+    miner_sk: &[u8],
+    miner_pk: &[u8],
+    coinbase_miner_share: u64,
+    acct_nonce: u64,
+) -> Result<(String, u64), String> {
+    use std::io::{BufRead as _, Write as _};
+    let pool_wallet_hex = std::env::var("TN_POOL_WALLET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "TN_POOL_WALLET unset".to_string())?;
+    let fa_b = tnet_core::tx::hex_to_bytes(&pool_wallet_hex)
+        .map_err(|e| format!("TN_POOL_WALLET hex: {e}"))?;
+    let to33: [u8; 33] = fa_b
+        .try_into()
+        .map_err(|_| "TN_POOL_WALLET not 33 bytes".to_string())?;
+    let status = node_status_face(node_rpc).ok_or_else(|| "status unreachable".to_string())?;
+    let ops0 = [vidi_sdk::BatchOp::Send {
+        to: to33,
+        amount: coinbase_miner_share,
+    }];
+    let mut probe = vidi_sdk::TxBuilder::batch_v03(miner_sk, miner_pk, &ops0, acct_nonce, None)
+        .map_err(|e| e.to_string())?;
+    let fee = vidi_sdk::TxBuilder::fee_from_status(&status, &mut probe, 2)
+        .map_err(|e| e.to_string())?;
+    let amount = fwd_amount_for(coinbase_miner_share, fee).ok_or_else(|| {
+        format!("fee {fee} >= margin {FWD_FEE_MARGIN} — refusing to forward below the pool floor")
+    })?;
+    if amount == 0 {
+        return Err("forward amount rounds to zero — refusing".into());
+    }
+    let ops = [vidi_sdk::BatchOp::Send { to: to33, amount }];
+    let tx = vidi_sdk::TxBuilder::batch_v03_with_fee(miner_sk, miner_pk, &ops, fee, acct_nonce, None)
+        .map_err(|e| e.to_string())?;
+    let face = tnet_core::v03::encode_tx_v03(&tx).map_err(|e| e.to_string())?;
+    // submit (the pool's submit_payout face: a duplicate ack is success —
+    // the tx is already on chain, which is all the forward needs)
+    let s = std::net::TcpStream::connect(node_rpc).map_err(|e| format!("connect: {e}"))?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(15)))
+        .map_err(|e| format!("timeout: {e}"))?;
+    let mut w = &s;
+    w.write_all(format!("{{\"submit\":{{\"tx\":\"{}\"}}}}\n", hexs(&face)).as_bytes())
+        .map_err(|e| format!("send: {e}"))?;
+    let mut r = std::io::BufReader::new(s);
+    let mut line = String::new();
+    r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e}"))?;
+    let err = v["err"].as_str().unwrap_or("");
+    if !v["ok"].as_bool().unwrap_or(false) && !err.starts_with("duplicate") {
+        return Err(if err.is_empty() {
+            "submit failed".into()
+        } else {
+            err.to_string()
+        });
+    }
+    let id = tnet_core::v03::tx_id_v03(&tx).map_err(|e| e.to_string())?;
+    Ok((tnet_core::v03::hash_str(&id), amount))
 }
 
 fn hexs(b: &[u8]) -> String {
@@ -4316,5 +4934,117 @@ mod bits_fix_tests {
         assert_eq!(classify_attempt(eight, 12, None).0, false);
         assert_eq!(classify_attempt(eight, 8, None).0, true);
         assert_eq!(classify_attempt(eight, 4, None).0, true);
+    }
+}
+
+// ---- S2-b pins (loop-side core faces; pin 10 = the live GPU smoke, its
+// evidence archived in the tech-verification logs) ---------------------------
+mod pool_client_pins {
+    use super::*;
+
+    /// Pin 5 (miner side, dispatcher pin): the margin is frozen at the
+    /// pool's POOL_FWD_FEE_ALLOWANCE default (the pool bin pins the same
+    /// literal — one value on both sides), the amount identity is exact
+    /// (the round's 70% coinbase minus the priced fee), and a fee reaching
+    /// the margin refuses: forwarding below the pool floor is dead money.
+    #[test]
+    fn fwd_margin_matches_the_pool_allowance_and_the_amount_identity_holds() {
+        assert_eq!(FWD_FEE_MARGIN, 2_000_000);
+        assert_eq!(fwd_amount_for(1_000_000_000, 25_000), Some(999_975_000));
+        assert_eq!(fwd_amount_for(1_000_000_000, FWD_FEE_MARGIN), None);
+        assert_eq!(fwd_amount_for(1_000_000_000, FWD_FEE_MARGIN + 1), None);
+        let expected = 50_000_000u64;
+        let fee = 25_000u64;
+        let amount = fwd_amount_for(expected, fee).unwrap();
+        assert_eq!(amount + fee, expected);
+        assert!(amount >= expected - FWD_FEE_MARGIN);
+    }
+
+    /// Pin 3: the spotcheck preimage byte order is the pool bin's
+    /// route_spotcheck, verbatim (DOM ‖ id ‖ seed ‖ nonce_le ‖ height_le ‖
+    /// toks ‖ logits) — a real signature binds exactly this byte string,
+    /// and any single flipped byte breaks verification.
+    #[test]
+    fn spotcheck_preimage_is_the_pool_order_and_a_signature_binds_it() {
+        let p = spotcheck_preimage("ab12cd34", "aa01", 7, 42, "[1,2,3]", "d4c0");
+        let dom = b"vidi/pool/v0.4/spotcheck";
+        assert_eq!(&p[..dom.len()], &dom[..]);
+        let rest = &p[dom.len()..];
+        let mut off = 0usize;
+        assert_eq!(&rest[off..off + 8], &b"ab12cd34"[..]);
+        off += 8;
+        assert_eq!(&rest[off..off + 4], &b"aa01"[..]);
+        off += 4;
+        assert_eq!(&rest[off..off + 8], &7u64.to_le_bytes()[..]);
+        off += 8;
+        assert_eq!(&rest[off..off + 8], &42u64.to_le_bytes()[..]);
+        off += 8;
+        assert_eq!(&rest[off..], &b"[1,2,3]d4c0"[..]);
+        let seed32 = [0x5au8; 32];
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&seed32);
+        let sig = tnet_core::keys::sign(&sk, &p).unwrap();
+        assert!(tnet_core::keys::verify(&pk, &p, &sig));
+        let mut bad = p.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0x01;
+        assert!(!tnet_core::keys::verify(&pk, &bad, &sig));
+    }
+
+    /// Pin 4: the busy answer is the exact shape the pool's route_spotcheck
+    /// reads (`sc["err"] == "busy"` — counted, never punished).
+    #[test]
+    fn busy_answer_is_what_the_pool_route_reads() {
+        let v: serde_json::Value = serde_json::from_str(&spotcheck_busy_answer("zz9")).unwrap();
+        assert_eq!(v["spotcheck"]["err"].as_str(), Some("busy"));
+        assert_eq!(v["spotcheck"]["id"].as_str(), Some("zz9"));
+    }
+
+    /// Pin 7: degradation arithmetic — three strikes degrade, the lockout
+    /// re-rings on the long clock, sub-strike retries are immediate.
+    #[test]
+    fn pool_degrades_after_three_strikes_and_backs_off() {
+        assert!(!pool_degrades(0));
+        assert!(!pool_degrades(2));
+        assert!(pool_degrades(3));
+        assert!(pool_degrades(4));
+        assert_eq!(pool_backoff_secs(0), 0);
+        assert_eq!(pool_backoff_secs(2), 0);
+        assert_eq!(pool_backoff_secs(3), POOL_LOCKOUT_RETRY_S);
+    }
+
+    /// Pins 2+6 on the pool feed itself: a share target above the hit band
+    /// clamps DOWN to the hit difficulty (shares can never be easier to
+    /// fake than the hit the block is judged by), zero clamps to 1 (no
+    /// flood valve), and share-level work credits without a hit submit.
+    #[test]
+    fn pool_share_target_stays_inside_the_hit_band() {
+        let three = "1fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let four = "0fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        // hostile pool says 9 > tbits 4: clamped INTO the hit band — the
+        // share test follows the hit difficulty, so 3-zero work no longer
+        // credits (it was never going to be judged a share there)
+        assert_eq!(classify_attempt(three, 4, Some(9)), (false, false));
+        // the pool's normal band (2): share-level work credits, no hit submit
+        assert_eq!(classify_attempt(three, 4, Some(2)), (false, true));
+        // hostile pool says 0: clamped to 1 — junk is not a share
+        assert_eq!(
+            classify_attempt(
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                4,
+                Some(0)
+            ),
+            (false, false)
+        );
+    }
+
+    /// wire freeze: the three pool domains + the margin are literals here
+    /// and in the pool bin (vidi-mine does not dep vidi-pool) — any
+    /// divergence trips here before a handshake can lie.
+    #[test]
+    fn pool_wire_domains_are_frozen_literals() {
+        assert_eq!(DOM_POOL_HELLO, &b"vidi/pool/v0.3/hello"[..]);
+        assert_eq!(DOM_POOL_FWD_COMMIT, &b"vidi/pool/v0.4/fwdcommit"[..]);
+        assert_eq!(DOM_POOL_SPOTCHECK, &b"vidi/pool/v0.4/spotcheck"[..]);
+        assert_eq!(FWD_FEE_MARGIN, 2_000_000u64);
     }
 }
