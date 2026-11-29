@@ -376,16 +376,22 @@
             Ok(digest) => {
                 println!("M8NET CUDA startup KAT ok (digest {digest})");
                 let n_tok = man["n_tokens"].as_u64().unwrap_or(0) as usize;
-                // Growth headroom, miner-owned (smoke-run finding, dispatcher
-                // ruling): Forward::load sizes every buffer by this n, and
-                // set_ids is fail-closed above it — but the mining forward
-                // autoregresses the 384-token prompt four steps deep
-                // (384..=388). Packs without growth in their manifest
-                // n_tokens (the repo default carries 384; the profiling
-                // pack carries 388) would trip the guard at step 1, so the
-                // tail always loads prompt + 4 and stays robust for ANY
-                // pack. Pure host capacity: kernels math untouched.
-                match kernels_cuda::Forward::load(&dir, n_tok + 4) {
+                // The context size IS the manifest n_tokens (load validates it
+                // exactly; smoke-run 3 proved a +4 request is refused). The
+                // mining forward autoregresses the 384-token prompt four
+                // steps deep, so a mining pack must carry that headroom in
+                // its manifest — the shipping dist pack does (n_tokens=388),
+                // the repo reference pack does not (384) and fails closed at
+                // step 1. Warn HERE, loudly, instead of failing obscurely
+                // two layers down (threshold per ruling: 388 itself is a
+                // qualified headroom pack; only < 388 warns).
+                const MINING_N_TOKENS_MIN: usize = 384 + 4;
+                if n_tok < MINING_N_TOKENS_MIN {
+                    eprintln!(
+                        "M8NET WARN: this pack carries no autoregressive headroom (n_tokens={n_tok} < {MINING_N_TOKENS_MIN}); cuda mining will fail-closed at step 1 — use the n388 dist pack"
+                    );
+                }
+                match kernels_cuda::Forward::load(&dir, n_tok) {
                     Ok(f) => (want, Some(f)),
                     Err(e) if want == Backend::Auto => {
                         eprintln!("M8NET WARN: CUDA Forward load failed ({e}); --backend auto falls back to WGSL");
