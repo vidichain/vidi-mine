@@ -417,19 +417,10 @@
                     let row_off: usize = (n - 1) * vocab;
                     let last_row: Vec<i64> = lg_all[row_off..row_off + vocab].to_vec();
                     if step == 4 {
-                        let mut hh = Sha256::new();
-                        hh.update(b"vidi/test/v0/fx/v1|"); // [domain-string substitution note] same fx face as the wgsl arm
-                        hh.update(b"logits");
-                        hh.update(b"|");
-                        hh.update(b"int64");
-                        hh.update(b"|");
-                        hh.update(format!("(1, {n}, {vocab})").as_bytes());
-                        hh.update(b"|");
-                        for v in &lg_all {
-                            hh.update(&v.to_le_bytes());
-                        }
-                        hh.update(b";");
-                        logits_digest = hh.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                        // 34z-70 (Q1b): ONE logits-digest implementation lives in
+                        // kernels-ref (FX domain frozen); no inline derivation here.
+                        logits_digest =
+                            vidi_kernels_ref::digest::logits_digest(&lg_all, n, vocab);
                     }
                     if step < 4 {
                         let draw_u = u64::from_le_bytes(dr[step * 8..step * 8 + 8].try_into().unwrap());
@@ -580,17 +571,10 @@
                 let fb = readback(&device, &queue, &logits_b, (n * vocab * 8) as u64);
                 let rb_ms = t_rb.elapsed().as_secs_f64() * 1e3;
                 let t_dg = std::time::Instant::now();
-                let mut hh = Sha256::new();
-                hh.update(b"vidi/test/v0/fx/v1|"); // [domain-string substitution note] norma/fx/v1| -> test
-                hh.update(b"logits");
-                hh.update(b"|");
-                hh.update(b"int64");
-                hh.update(b"|");
-                hh.update(format!("(1, {n}, {vocab})").as_bytes());
-                hh.update(b"|");
-                hh.update(&fb);
-                hh.update(b";");
-                logits_digest = hh.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                // 34z-70 (Q1b): ONE logits-digest; hash the raw readback bytes
+                // verbatim (byte-identical to the i64 wrapper, one formula).
+                logits_digest =
+                    vidi_kernels_ref::digest::logits_digest_from_bytes(&fb, n, vocab);
                 let dg_ms = t_dg.elapsed().as_secs_f64() * 1e3;
                 eprintln!(
                     "M8NET step4 readback={rb_ms:.0}ms digest={dg_ms:.0}ms bytes={}",
