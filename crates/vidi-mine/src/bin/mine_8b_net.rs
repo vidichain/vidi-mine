@@ -2423,7 +2423,16 @@ fn main() {
             Ok(digest) => {
                 println!("M8NET CUDA startup KAT ok (digest {digest})");
                 let n_tok = man["n_tokens"].as_u64().unwrap_or(0) as usize;
-                match kernels_cuda::Forward::load(&dir, n_tok) {
+                // Growth headroom, miner-owned (smoke-run finding, dispatcher
+                // ruling): Forward::load sizes every buffer by this n, and
+                // set_ids is fail-closed above it — but the mining forward
+                // autoregresses the 384-token prompt four steps deep
+                // (384..=388). Packs without growth in their manifest
+                // n_tokens (the repo default carries 384; the profiling
+                // pack carries 388) would trip the guard at step 1, so the
+                // tail always loads prompt + 4 and stays robust for ANY
+                // pack. Pure host capacity: kernels math untouched.
+                match kernels_cuda::Forward::load(&dir, n_tok + 4) {
                     Ok(f) => (want, Some(f)),
                     Err(e) if want == Backend::Auto => {
                         eprintln!("M8NET WARN: CUDA Forward load failed ({e}); --backend auto falls back to WGSL");
@@ -4122,7 +4131,11 @@ fn pool_connect(
     loop {
         let sig = tnet_core::keys::sign(miner_sk, DOM_POOL_HELLO)
             .map_err(|e| format!("hello sig: {e}"))?;
-        let mut hello = serde_json::json!({"pk": miner_pk_hex, "sig": hexs(&sig)});
+        // the wire envelope is {"hello": {pk, sig, ...}} — the pool's
+        // dispatcher reads req["hello"] and answers {"hello": …}; an
+        // unwrapped body falls through every route (smoke-run finding)
+        let mut hello = serde_json::json!({"hello": {
+            "pk": miner_pk_hex, "sig": hexs(&sig)}});
         if committed_wanted {
             let fa = pool_wallet_hex.unwrap_or("");
             let fa_b = tnet_core::tx::hex_to_bytes(fa)
@@ -4132,8 +4145,8 @@ fn pool_connect(
             pre.extend_from_slice(&fa_b);
             let fsig = tnet_core::keys::sign(miner_sk, &pre)
                 .map_err(|e| format!("fwd commitment sig: {e}"))?;
-            hello["fwd_addr"] = serde_json::Value::String(fa.to_string());
-            hello["fwd_sig"] = serde_json::Value::String(hexs(&fsig));
+            hello["hello"]["fwd_addr"] = serde_json::Value::String(fa.to_string());
+            hello["hello"]["fwd_sig"] = serde_json::Value::String(hexs(&fsig));
         }
         {
             let mut w = &s;
