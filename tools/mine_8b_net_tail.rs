@@ -1089,6 +1089,19 @@
             let prev = t["prev"].as_str().ok_or("template prev")?.to_string();
             let bits = u8::try_from(t["bits"].as_u64().ok_or("template bits")?)
                 .map_err(|e| format!("bits: {e}"))?;
+            // S2-a pin 1 (bits three-site fix): impossible difficulty is node
+            // confusion, not a slow day — refuse the template for the round
+            // (the fail-closed fallback below owns the loud pause). The
+            // domain is [1, BITS_MAX], deliberately NOT ">= START_BITS": the
+            // retarget legitimately walks below the genesis 4 (v1 clamps at
+            // BITS_MIN=2, v2 at 1 — bits_for_height), and mining at
+            // retargeted-low bits is the chain working as designed.
+            if bits == 0 || bits as u32 > tnet_core::BITS_MAX {
+                return Err(format!(
+                    "template bits {bits} outside the protocol domain [1, {}]",
+                    tnet_core::BITS_MAX
+                ));
+            }
             let sr = match t["state_root"].as_str() {
                 Some(x) if !x.is_empty() => {
                     let b = tnet_core::tx::hex_to_bytes(x).map_err(|e| format!("state_root hex: {e}"))?;
@@ -1226,6 +1239,12 @@
                 th, tprev, tbits, tsr, ttxs, tseals, tseals_hex, tvouches, tvouches_hex, tf_base,
                 tf_burned,
             )) => {
+                // S2-a pin 1: trusted-face sentinel at the assemble site
+                // (defense in depth beside the fetch-closure domain check —
+                // the assert re-fires if a refactor ever bypasses the fetch
+                // path). Protocol domain, not a monotonicity claim: bits 1-3
+                // are legitimate retargeted difficulty and must mine.
+                let tbits = require_template_bits(tbits);
                 // batch 34i M2b: echo the template's fee face verbatim — the
                 // node priced THIS tx set under the same lock, so there is
                 // no tip race and no second computation. Only a pre-fee-face
@@ -1270,14 +1289,21 @@
                 )
             }
             None => {
-                // interim fallback: pool.txs with state_root=None; the pause
-                // stub stays the fail-closed bottom line for heights the
-                // interim path cannot answer for
-                if h > 30 || h % 50 == 0 {
+                // interim fallback, retired to its epoch-1 validity window
+                // (bits three-site fix ②, S2-a): with no template the
+                // difficulty is only knowable while the tip still sits on
+                // the genesis START_BITS floor — past that horizon a guessed
+                // constant mines the wrong difficulty, so the round is
+                // refused loudly: no assemble, no submit. h % 50 == 0
+                // additionally needs a state_root feed the interim path
+                // cannot provide (the ruling window is tip < EPOCH2_BLOCKS,
+                // strict — h=30 itself needs a template).
+                if !interim_path_allowed(h) {
                     static PAUSED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     if PAUSED_AT.swap(h, std::sync::atomic::Ordering::Relaxed) != h {
                         eprintln!(
-                            "M8NET paused at h={h}: template RPC unavailable and h>30 needs a bits feed / h%50==0 needs a state_root feed"
+                            "M8NET template unavailable, not mining on unknown bits: h={h} outside the interim window (h < {} and h % 50 != 0); waiting for the node",
+                            tnet_core::EPOCH2_BLOCKS
                         );
                     }
                     std::thread::sleep(std::time::Duration::from_secs(30));
@@ -1485,7 +1511,15 @@
         // Hit test: v0.3 is all-epoch bit-granularity v2 from genesis (leading
         // zero bits >= bits, 2^-bits per unit); the v1 hex-prefix branch and
         // the RETARGET2_HEIGHT gate are v0.2-only history.
-        let hit = tnet_core::validate::check_target_v2(&pd_hex, tnet_core::START_BITS as usize);
+        // Bits three-site fix ① (S2-a): the filter follows the assembled
+        // template bits (params.bits — the same source as the block this
+        // attempt would submit). It used to test the genesis START_BITS
+        // constant, so past the first retarget every attempt cleared a test
+        // 2^(bits-4)× easier than the node's — submissions the node would
+        // reject, wasted GPU work and a lying hit face. Solo mode passes no
+        // share target: behavior is identical with the pre-pool loop (S2-b
+        // wires the pool share bits in).
+        let (hit, _share_met) = classify_attempt(&pd_hex, params.bits, None);
         if t_win.elapsed().as_secs() >= 60 {
             println!(
                 "M8NET stats: {n_win} units/{:.0}s ({:.2} u/s) nonce={nonce} hits={n_hit}",
@@ -1580,6 +1614,52 @@
 }
 
 // ---- network-loop helpers (new; not part of the cloned segment)
+/// Trusted-face difficulty sentinel (S2-a pin 1): a node template's bits must
+/// sit inside the protocol domain [1, BITS_MAX]. Deliberately NOT
+/// "tbits >= START_BITS": the retarget legitimately walks below the genesis
+/// 4 (v1 clamps at BITS_MIN=2, v2 at 1 — bits_for_height in tnet-core
+/// lib.rs), and mining at retargeted-low bits is the chain working as
+/// designed, not an attack. Impossible bits (0, or above the ceiling) mean
+/// the peer sent garbage: loud fail-closed, the domain named in the panic.
+fn require_template_bits(tbits: u8) -> u8 {
+    assert!(
+        tbits >= 1 && tbits as u32 <= tnet_core::BITS_MAX,
+        "M8NET template bits {tbits} outside the protocol domain [1, {}] — refusing to mine on impossible difficulty",
+        tnet_core::BITS_MAX
+    );
+    tbits
+}
+
+/// Epoch-1 interim window (S2-a pin 8, bits three-site fix ②): with no
+/// template, mining on the genesis START_BITS floor is only allowed while
+/// the tip is strictly inside the first retarget horizon (h < EPOCH2_BLOCKS)
+/// and the height needs no state_root feed (h % 50 != 0). Past the window
+/// the round is refused loudly — the chain's difficulty is unknown without
+/// a template, and guessing it mines the wrong chain.
+fn interim_path_allowed(h: u64) -> bool {
+    h < tnet_core::EPOCH2_BLOCKS && h % 50 != 0
+}
+
+/// Share/hit dual-target discriminator (Stage 2 §5; S2-a lands the pure
+/// skeleton with solo semantics, S2-b wires the pool share bits in).
+/// `tbits` is the assembled template difficulty; `share_target` is the
+/// pool-issued share difficulty, re-clamped into [1, tbits] here — the
+/// hostile-pool clamp: a pool must not push the share test above the hit
+/// test (that would hide hit-level work inside mere shares) nor down to 0
+/// (that would flood every attempt as a share). Solo mode passes None and
+/// the loop behaves exactly as before pools existed.
+fn classify_attempt(pd_hex: &str, tbits: u8, share_target: Option<u32>) -> (bool, bool) {
+    let hit_met = tnet_core::validate::check_target_v2(pd_hex, tbits as usize);
+    let share_met = match share_target {
+        Some(sb) => {
+            let sb = sb.clamp(1, tbits.max(1) as u32);
+            tnet_core::validate::check_target_v2(pd_hex, sb as usize)
+        }
+        None => false,
+    };
+    (hit_met, share_met)
+}
+
 fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -2095,5 +2175,99 @@ mod vouch_echo_tests {
         );
         // a non-string entry: fail-closed
         assert!(vouches_of_template(&serde_json::json!({"vouches_echo": [1]})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod bits_fix_tests {
+    use super::{classify_attempt, interim_path_allowed, require_template_bits};
+
+    // S2-a pin 1: the sentinel holds the protocol domain — and, regression
+    // pin, deliberately NOT a fake ">= START_BITS" monotonicity: bits 1-3
+    // are legitimate retargeted difficulty (lib.rs clamps at BITS_MIN=2 in
+    // v1, at 1 in v2) and must mine, not panic. The frozen-constant asserts
+    // anchor the domain arithmetic to genesis facts; if the protocol ever
+    // re-bases them, this test is the tripwire.
+    #[test]
+    fn template_bits_sentinel_holds_the_protocol_domain_not_a_monotonicity_myth() {
+        assert_eq!(tnet_core::START_BITS, 4);
+        assert_eq!(tnet_core::BITS_MIN, 2);
+        assert_eq!(tnet_core::BITS_MAX, 24);
+        assert_eq!(tnet_core::EPOCH2_BLOCKS, 30);
+        for b in [1u8, 2, 3, 4, 12, 24] {
+            assert_eq!(require_template_bits(b), b, "bits {b} is protocol-legal");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "outside the protocol domain")]
+    fn template_bits_zero_is_refused() {
+        require_template_bits(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside the protocol domain")]
+    fn template_bits_above_the_ceiling_is_refused() {
+        require_template_bits(25);
+    }
+
+    // S2-a pin 8: the interim window is tip < EPOCH2_BLOCKS minus the
+    // state_root heights (h % 50 == 0); h=30 itself — the ruling's strict
+    // bound — and every %50 height refuse.
+    #[test]
+    fn interim_window_is_epoch1_strict() {
+        assert!(interim_path_allowed(1));
+        assert!(interim_path_allowed(29));
+        assert!(
+            !interim_path_allowed(30),
+            "h=30 is past the strict tip < EPOCH2_BLOCKS bound"
+        );
+        assert!(!interim_path_allowed(31));
+        assert!(!interim_path_allowed(50), "state_root height needs a template");
+        assert!(!interim_path_allowed(100));
+    }
+
+    // Discriminator (dual-pin skeleton): a share-level digest credits a share
+    // and never a hit; a hit-level digest is both (the share rides the hit
+    // — mined blocks still count as window work); the hostile clamp pins
+    // the share test into [1, tbits]; solo (None) never produces a share.
+    #[test]
+    fn share_hit_discriminator_separates_the_two_targets() {
+        // 0x1f… = 3 leading zero bits
+        let three = "1fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        // 0x0f… = 4 leading zero bits
+        let four = "0fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        // 0xff… = 0 leading zero bits
+        let none = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+        // share-level (3 ≥ 2) but below the hit test (3 < 4): a share, and
+        // the hit path must stay silent — no assemble, no submit
+        assert_eq!(classify_attempt(three, 4, Some(2)), (false, true));
+        // hit-level digest: both targets met
+        assert_eq!(classify_attempt(four, 4, Some(4)), (true, true));
+        // hostile pool pushes the share test above tbits (9 > 4): clamped
+        // down — the share test follows the hit difficulty, not the pool's
+        // number (hit-level work cannot be hidden inside mere shares)
+        assert_eq!(classify_attempt(four, 4, Some(9)), (true, true));
+        // hostile pool pushes the share test to 0: clamped to 1 — a digest
+        // with no leading zeros is NOT a share (no flood valve)
+        assert_eq!(classify_attempt(none, 4, Some(0)), (false, false));
+        // solo: no share target exists; the hit test acts alone — exactly
+        // the pre-pool loop
+        assert_eq!(classify_attempt(four, 4, None), (true, false));
+        assert_eq!(classify_attempt(three, 4, None), (false, false));
+    }
+
+    // Fix ① regression anchor, expressed on the pure face: the difficulty
+    // argument flows from the assembled template (params.bits), so a
+    // retargeted 12-bit template tests at 12 — the old START_BITS constant
+    // would have passed this digest and the node would have rejected it.
+    #[test]
+    fn retargeted_template_tests_at_its_own_bits() {
+        // 8 leading zero bits: passes bits<=8, fails bits=12
+        let eight = "00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        assert_eq!(classify_attempt(eight, 12, None).0, false);
+        assert_eq!(classify_attempt(eight, 8, None).0, true);
+        assert_eq!(classify_attempt(eight, 4, None).0, true);
     }
 }
