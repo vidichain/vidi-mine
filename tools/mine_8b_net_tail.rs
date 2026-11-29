@@ -362,6 +362,67 @@
         picked
     })();
     #[cfg(feature = "cuda")]
+    {
+        // G19 Phase 1 right-sizing (measurement-driven, 2026-11-30): the WGSL
+        // stack in the cloned main() opening is loaded unconditionally, but
+        // the cuda mining path never touches it — its weight maps + workspace
+        // buffers stay resident alongside the CUDA Forward (~9GB of dead
+        // weight; the two-stack total is what the "17.5GB miner" profile
+        // measured, and it OOMs a 12G card at the second weight load).
+        // Destroy the whole WGSL face when the backend is cuda:
+        // wgpu::Buffer::destroy frees the device memory, clearing the holder
+        // maps drops the handles. The WGSL backend keeps its stack untouched
+        // — this arm runs only for cuda/auto→cuda.
+        if matches!(flag_backend, Some(Backend::Cuda)) {
+            for b in tb_w8.values() {
+                b.destroy();
+            }
+            for b in tb_wt.values() {
+                b.destroy();
+            }
+            for b in tb_s.values() {
+                b.destroy();
+            }
+            for b in gain_bufs.values() {
+                b.destroy();
+            }
+            x_b.destroy();
+            x2_b.destroy();
+            h_b.destroy();
+            a_b.destroy();
+            step_b.destroy();
+            amax_b.destroy();
+            q_raw_b.destroy();
+            k_raw_b.destroy();
+            v_b.destroy();
+            qn_b.destroy();
+            kn_b.destroy();
+            q_fx_b.destroy();
+            k_fx_b.destroy();
+            qa_b.destroy();
+            ka_b.destroy();
+            qs_b.destroy();
+            ks_b.destroy();
+            va_b.destroy();
+            vs_b.destroy();
+            sc_b.destroy();
+            probs_b.destroy();
+            attn_b.destroy();
+            o_out_b.destroy();
+            act_b.destroy();
+            g_rawb.destroy();
+            u_rawb.destroy();
+            d_outb.destroy();
+            err_b.destroy();
+            dummy_b.destroy();
+            gdbg_b.destroy();
+            qdbg_b.destroy();
+            logits_b.destroy();
+            device.destroy();
+            println!("M8NET wgsl stack released (12G single-context discipline)");
+        }
+    }
+    #[cfg(feature = "cuda")]
     let (backend, mut cuda_fwd): (Backend, Option<kernels_cuda::Forward>) = match flag_backend {
         None | Some(Backend::Wgsl) => (Backend::Wgsl, None),
         Some(want) => match kernels_cuda::kat_gemm() {
