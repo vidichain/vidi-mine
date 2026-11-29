@@ -32,13 +32,29 @@ miner. Regenerate with:
 python tools/gen_mine_8b_net.py && cargo build --release
 ```
 
+## Quick start
+
+1. Fetch and verify the weight pack and fixtures with
+   [`vidi-models`](../vidi-models/) (`fetch`, then `verify`; both check SHA256SUMS).
+2. Build the miner — generator first, then cargo (see above).
+3. Start a node and note its `--rpc` address. The node default is
+   `127.0.0.1:9211` while this miner defaults to `127.0.0.1:9111` — set
+   `TN_NODE_RPC` explicitly to the node's address.
+4. Export `TN_PACK_DIR` and `TN_U4DIR`, then run `./target/release/mine_8b_net`.
+5. The first run reads the whole pack and is I/O-bound before it is GPU-bound.
+   Keep the pack on an SSD, or prewarm the page cache with a sequential read
+   (`find "$TN_PACK_DIR" -type f -exec cat {} + > /dev/null` on Linux/macOS).
+
+Stop gracefully by touching `TN_STOP_FILE` and letting the current unit finish;
+never hard-kill a GPU process.
+
 ## Running
 
 | env | meaning |
 |---|---|
 | `TN_PACK_DIR` | int8 weight pack directory (release artifact, not in git) |
 | `TN_U4DIR` | mining fixtures directory (release artifact, not in git) |
-| `TN_NODE_RPC` | node RPC endpoint (default `127.0.0.1:9111`) |
+| `TN_NODE_RPC` | node RPC endpoint (default `127.0.0.1:9111`; the node's own default `--rpc` is `9211`, so set this explicitly) |
 | `TN_MINER_RPC` | local verify-RPC listen address (default `127.0.0.1:9121`) |
 | `TN_MINER_ID` | miner label (defaults to hostname) |
 | `TN_KEY` | miner key file (4896-byte ML-DSA-87 secret; auto-generated; never commit — `*.key` is git-ignored) |
