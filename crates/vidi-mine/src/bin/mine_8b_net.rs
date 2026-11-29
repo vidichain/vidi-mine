@@ -2914,6 +2914,27 @@ fn main() {
                         }
                         Err(e) => eprintln!("M8NET pack report sign failed: {e}"),
                     }
+                    // 34z-61 (K8): signed recompute receipt — carries the whole
+                    // re-execution input so the receipt is itself a challenge
+                    // artifact (a third party can re-run seed→toks and compare).
+                    // Independent domain from vr_sig/pack; additive `vr.receipt`.
+                    let rcpt_fields = tnet_core::keys::VerifyReceiptFields {
+                        endpoint_addr: &pack_addr,
+                        height: vheight,
+                        seed: &vseed,
+                        miner: &vminer,
+                        toks: &r["vr"]["toks"].as_array().cloned().unwrap_or_default()
+                            .iter().filter_map(|x| x.as_i64()).collect::<Vec<i64>>(),
+                        logits_digest_hex: ld.as_str(),
+                        pow_digest_hex: pd.as_str(),
+                        ok: true,
+                    };
+                    match tnet_core::keys::verify_receipt_sign(&miner_sk, &rcpt_fields) {
+                        Ok(sig) => {
+                            r["vr"]["receipt"] = serde_json::Value::String(hexs(&sig));
+                        }
+                        Err(e) => eprintln!("M8NET vr receipt sign failed: {e}"),
+                    }
                     r
                 }
                 Err(e) => {
