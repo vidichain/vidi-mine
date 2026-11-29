@@ -2778,6 +2778,13 @@ fn main() {
             std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
         ),
     > = None;
+    // pool-relayed hit in flight (S2-b §2, ruling five): (height, local hash,
+    // nonce, unit_ms, toks, submitted_at). The ack comes back as {"hit": …}
+    // on the pool connection and is consumed at the loop top; a 60s silence
+    // takes the accept-unknown tip reconciliation, same as the node path.
+    let mut pending_hit_pool: Option<(u64, String, u64, f64, Vec<i64>, std::time::Instant)> =
+        None;
+    let mut pool_hit_ack: Option<serde_json::Value> = None;
 
     loop {
         // consume a hit answer if the background submitter finished one
@@ -3068,6 +3075,59 @@ fn main() {
                     }
                 }
             }
+            if let Some(hit_ack) = mv.get("hit") {
+                pool_hit_ack = Some(hit_ack.clone());
+            }
+        }
+        // pool-relayed hit ack (S2-b §2, ruling five): the pool answers
+        // {"hit": …} once its node relay lands — normalized here into the
+        // same bookkeeping faces as the node's hitr. No hash echo rides the
+        // pool ack (the wire-equality gate is a node-direct face); a false
+        // reject still reconciles against the chain tip, and a 60s-silent
+        // relay takes the same accept-unknown fallback.
+        if let Some((ph2, pbh2, pnonce2, punit2, ptoks2, submitted_at)) = pending_hit_pool.take() {
+            let ack = pool_hit_ack.take();
+            let timed_out =
+                ack.is_none() && submitted_at.elapsed() >= std::time::Duration::from_secs(60);
+            if ack.is_none() && !timed_out {
+                // still in flight — put it back and carry on
+                pending_hit_pool = Some((ph2, pbh2, pnonce2, punit2, ptoks2, submitted_at));
+            } else {
+                if timed_out {
+                    eprintln!("M8NET hit: pool relay silent 60s (accept-unknown); reconciling against the chain tip");
+                }
+                let ok = ack
+                    .as_ref()
+                    .map(|a| a["ok"].as_bool().unwrap_or(false))
+                    .unwrap_or(false);
+                if ok || tip_hash_is(&node_rpc, &pbh2) {
+                    println!(
+                        "M8NET HIT h={ph2} (pool relay{}) nonce={pnonce2} unit_ms={punit2:.0} hash={}.. toks={ptoks2:?}",
+                        if ok { " ack" } else { " tip-reconciled" },
+                        &pbh2[..16.min(pbh2.len())]
+                    );
+                    mined.push((ph2, pbh2.clone()));
+                    append_mined_log(&mined_log_path, ph2, &pbh2);
+                    if let Some((_, qf, ql)) = seal_queue.first().cloned() {
+                        mined.retain(|(mh, _)| *mh > ql);
+                        rewrite_mined_log(&mined_log_path, &mined);
+                        seal_queue.remove(0);
+                        println!(
+                            "M8NET seal frontier advanced to h={ql} (seal covered [{qf}..={ql}]): {} candidate(s) remain",
+                            mined.len()
+                        );
+                    }
+                    let fwd_h = ph2;
+                    if pool.as_ref().map(|pl| pl.committed).unwrap_or(false)
+                        && !pending_fwd.contains(&fwd_h)
+                    {
+                        pending_fwd.push(fwd_h);
+                    }
+                } else {
+                    println!("M8NET hit rejected h={ph2} (pool relay): {ack:?}");
+                }
+                tip = None; // force a tip refresh
+            }
         }
         // (a3) pool spotchecks (S2-b §3): the same GPU idle window, the same
         // forward path as mining and verify — serial AFTER verify jobs
@@ -3214,7 +3274,7 @@ fn main() {
             println!("M8NET stop-file detected, exiting gracefully");
             break;
         }
-        if pending_hit.is_some() {
+        if pending_hit.is_some() || pending_hit_pool.is_some() {
             // a hit is in flight: the loop top serves verify jobs and consumes
             // the answer — mining another unit for this height would be wasted
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -3891,6 +3951,30 @@ fn main() {
         };
         let my_hash = tnet_core::v03::block_hash_v03(&block).expect("local header hash");
         let bh = hexs(&my_hash);
+        // S2-b §2 (ruling five): pool mode relays the hit THROUGH the pool —
+        // route_hit forwards it (with the L2 delegation advertisement) to the
+        // node and opens the settlement obligation keyed by the block's
+        // miner field. The answer comes back on this connection and is
+        // consumed at the loop top. A failed pool write falls through to the
+        // direct-node submit below (degradation face — the block must not be
+        // lost on a pool hiccup).
+        if let Some(pl) = &pool {
+            let hit_line = serde_json::json!({"hit": {"face": hexs(&face), "verify_rpc": miner_rpc_listen.clone()}})
+                .to_string();
+            if pool_write_line(pl, &hit_line) {
+                tip = None; // force a tip refresh
+                nonce = nonce.wrapping_add(1);
+                pending_hit_pool = Some((
+                    h,
+                    bh.clone(),
+                    nonce - 1,
+                    unit_ms,
+                    toks.clone(),
+                    std::time::Instant::now(),
+                ));
+                continue;
+            }
+        }
         // (d) on hit -> submit the face from a BACKGROUND thread: the node
         // answers hitr only after gpu_recompute, which asks THIS loop to serve
         // a verify job — an inline blocking read self-deadlocks (30s stall per
@@ -4333,7 +4417,15 @@ fn fwd_build_and_submit(
     let v: serde_json::Value =
         serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e}"))?;
     let err = v["err"].as_str().unwrap_or("");
-    if !v["ok"].as_bool().unwrap_or(false) && !err.starts_with("duplicate") {
+    // "already pooled" = our own earlier attempt is in flight (the
+    // sender+nonce twin is ours by construction, and the rebuild above is
+    // deterministic, so the id below matches the pooled tx byte for byte) —
+    // an in-flight success face: report it, don't strike (smoke run 4: both
+    // "failed" forwards actually mined, h=3/h=4 txs=1).
+    if !v["ok"].as_bool().unwrap_or(false)
+        && !err.starts_with("duplicate")
+        && !err.contains("already pooled")
+    {
         return Err(if err.is_empty() {
             "submit failed".into()
         } else {
