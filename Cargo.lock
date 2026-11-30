@@ -484,6 +484,7 @@ dependencies = [
  "pow2-pcg64",
  "serde_json",
  "sha2",
+ "vidi-kernels-ref",
 ]
 
 [[package]]
