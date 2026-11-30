@@ -418,7 +418,16 @@
             gdbg_b.destroy();
             qdbg_b.destroy();
             logits_b.destroy();
-            device.destroy();
+            // wgpu 0.20 defers resource deletion on some backends (Dx12/WDDM):
+            // drive the queue WHILE THE DEVICE IS STILL ALIVE so the pending
+            // buffer frees actually complete before the CUDA side allocates
+            // (otherwise cuMemAlloc still sees them). Do NOT device.destroy()
+            // here — a destroyed device never fires completion callbacks, so
+            // the poll below would park this thread forever (measured 4.7h
+            // hang, polltest 075738, 2026-11-30). The device handle stays
+            // alive but idle (~0 memory) through the cuda path.
+            queue.submit([]);
+            device.poll(wgpu::Maintain::Wait);
             println!("M8NET wgsl stack released (12G single-context discipline)");
         }
     }
