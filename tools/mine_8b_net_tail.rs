@@ -943,6 +943,17 @@
         // ordering verifies through). ok=false rejections sign through the
         // zeroed-slot branch: a lying rejection is attributable to this key.
         while let Ok((vseed, vnonce, vheight, vminer, back)) = job_rx.try_recv() {
+            // 34zR1: re-probe the stop file at EVERY job boundary — the queue
+            // drains serially (one full forward per job) and the loop-bottom
+            // probe is unreachable while it runs; without this a busy verify
+            // queue holds the main loop for the whole queue depth and the
+            // control plane goes silent (2026-11-30 stall family). Jobs left
+            // queued stay in the channel: if the stop file is removed before
+            // the loop-bottom probe fires, the next round serves them.
+            if stop_file_set() {
+                println!("M8NET stop-file detected in verify queue, exiting gracefully");
+                break;
+            }
             let t0v = std::time::Instant::now();
             let resp = match (|| -> Result<(Vec<i64>, String, String, String), String> {
                 let prompt = pow2_pcg64::prompt_from_seed(&vseed, 151936, 384);
@@ -1177,6 +1188,12 @@
         // busy from the reader thread, which the pool counts, never
         // punishes). Recompute → sign → answer on the pool connection.
         while let Ok((sc_id, seed_hex, sc_nonce, sc_height, expect_bits)) = spot_rx.try_recv() {
+            // 34zR1: same per-job stop probe as the verify drain — a
+            // spotcheck recompute is a full forward too.
+            if stop_file_set() {
+                println!("M8NET stop-file detected in spotcheck queue, exiting gracefully");
+                break;
+            }
             let _ = expect_bits; // the pool compares digests, not bits — informational
             let seed_b = hexb_v(&seed_hex);
             if seed_b.len() != 32 {
@@ -1252,9 +1269,19 @@
                     }
                 };
             }
-            let s = match std::net::TcpStream::connect(&node_rpc) {
-                Ok(s) => s,
-                Err(_) => return None, // node down/loading: the normal case, silent
+            // 34zR1: bound the connect — an OS-default SYN timeout (up to ~2min
+            // on Linux) would hold the loop past the stop-file probe in the
+            // unreachable branch below and stall the control plane exactly when
+            // the node is restarting (2026-11-30 stall family). Resolution
+            // failure shares the silent node-down semantics.
+            let addr = std::net::ToSocketAddrs::to_socket_addrs(&node_rpc)
+                .ok()
+                .and_then(|mut i| i.next());
+            let s = match addr
+                .map(|a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(3)))
+            {
+                Some(Ok(s)) => s,
+                _ => return None, // node down/loading: the normal case, silent
             };
             poll_step!("set_read_timeout", s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok());
             let mut w = &s;
@@ -1275,10 +1302,7 @@
                     // livelock (miner launched while the node is down): this
                     // continue would otherwise spin past the stop-file check
                     // at the loop bottom forever
-                    if std::env::var("TN_STOP_FILE").ok()
-                        .map(|p| std::fs::metadata(p).is_ok())
-                        .unwrap_or(false)
-                    {
+                    if stop_file_set() {
                         println!("M8NET stop-file detected, exiting gracefully");
                         break;
                     }
@@ -1309,10 +1333,7 @@
             }
         }
         // graceful-shutdown hook (§2.1-1 discipline): exit naturally once the stop file is detected (checked once per unit)
-        if std::env::var("TN_STOP_FILE").ok()
-            .map(|p| std::fs::metadata(p).is_ok())
-            .unwrap_or(false)
-        {
+        if stop_file_set() {
             println!("M8NET stop-file detected, exiting gracefully");
             break;
         }
@@ -2083,6 +2104,18 @@
 }
 
 // ---- network-loop helpers (new; not part of the cloned segment)
+/// STOP-file probe (34zR1): one helper so every starvation-prone drain and
+/// wait path probes the SAME file the SAME way. The control plane
+/// (restart-a4/watchdog) signals only through this file; drains that can hold
+/// the main loop for minutes (busy verify queue, spotchecks, tip connect)
+/// must re-probe at every job boundary — the loop-bottom check alone is
+/// unreachable under a busy queue (2026-11-30 chain-stall + silent control
+/// plane family).
+fn stop_file_set() -> bool {
+    std::env::var("TN_STOP_FILE").ok()
+        .map(|p| std::fs::metadata(p).is_ok())
+        .unwrap_or(false)
+}
 /// Trusted-face difficulty sentinel (S2-a pin 1): a node template's bits must
 /// sit inside the protocol domain [1, BITS_MAX]. Deliberately NOT
 /// "tbits >= START_BITS": the retarget legitimately walks below the genesis
