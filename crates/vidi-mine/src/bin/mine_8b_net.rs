@@ -2560,13 +2560,15 @@ fn main() {
                     f.set_ids(&seq).map_err(|e| format!("cuda set_ids: {e}"))?;
                     let lg_all: Vec<i64> = if step == 0 && b2c_trace {
                         // one taped forward = same compute + per-layer x hashes
-                        let (lg, tp) = f.logits_with_tape();
+                        let (lg, tp) = f
+                            .logits_with_tape()
+                            .map_err(|e| format!("cuda logits_with_tape: {e}"))?;
                         for (li, h) in tp.iter().enumerate() {
                             println!("B2C C L{} x_mlp {h}", li + 1);
                         }
                         lg
                     } else {
-                        f.logits()
+                        f.logits().map_err(|e| format!("cuda logits: {e}"))?
                     };
                     let row_off: usize = (n - 1) * vocab;
                     let last_row: Vec<i64> = lg_all[row_off..row_off + vocab].to_vec();
