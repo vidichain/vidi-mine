@@ -2197,6 +2197,23 @@ fn main() {
         vidi_kernels_ref::pack::wq_finish_hex(h)
     };
     println!("M8NET running pack digest: {pack_digest_full}");
+    // 34zV2 (V3): the running pack digest must reproduce manifest.pack.wq —
+    // fail-closed at boot, BEFORE any device is created (same face as the
+    // CUDA loader pin): a swapped, truncated or edited tensor cannot boot
+    // into either backend.
+    {
+        let want_wq = man["pack"]["wq"]
+            .as_str()
+            .unwrap_or_else(|| panic!("M8NET FATAL: manifest field 'pack.wq' missing"));
+        if pack_digest_full[..16] != *want_wq {
+            eprintln!(
+                "M8NET FATAL: pack wq fingerprint mismatch: manifest {want_wq} != running {} — refusing to boot (34zV2 V3)",
+                &pack_digest_full[..16]
+            );
+            std::process::exit(3);
+        }
+        println!("M8NET pack wq ok ({want_wq})");
+    }
     // v0.3: the header's miner field is the 33-byte address (ver byte + pk hash)
     let miner_addr: [u8; 33] = tnet_core::v03::addr_bytes_of_pk(&miner_pk_bytes);
     let miner_id: [u8; 32] = {
