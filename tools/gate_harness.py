@@ -59,7 +59,9 @@ class MockNode:
                 pass
 
 
-def wait_port(port, deadline_s=120):
+def wait_port(port, deadline_s=300):   # 120s was too tight under CPU contention
+                                       # (§5 corpus run shares the box): pack
+                                       # load alone can pass two minutes.
     t0 = now()
     while now() - t0 < deadline_s:
         try:
