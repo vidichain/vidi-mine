@@ -82,6 +82,10 @@ def main():
     ap.add_argument("--stop-after-reply", type=int, default=2)
     ap.add_argument("--no-stop", action="store_true",
                     help="R3 timing mode: no STOP touch; graceful exit after all replies")
+    ap.add_argument("--sequential", action="store_true",
+                    help="R2 face3: one job at a time, reply i before job i+1")
+    ap.add_argument("--heartbeat", action="store_true",
+                    help="R2 face2: set TN_VERIFY_HEARTBEAT and count vrb lines")
     ap.add_argument("--save-replies",
                     help="dump full verify replies (JSONL) for cross-state bit-exact diff")
     a = ap.parse_args()
@@ -107,6 +111,8 @@ def main():
         "TN_BACKEND": "cuda",
         "TN_STOP_FILE": stopf,
     })
+    if a.heartbeat:
+        env["TN_VERIFY_HEARTBEAT"] = "1"
     p = subprocess.Popen([a.exe], env=env, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                          errors="replace", bufsize=1)
@@ -125,34 +131,49 @@ def main():
     wait_port(a.miner_rpc)
     print(f"[{a.label}] verify port up after {now()-t0:.1f}s; warming (pack load)")
 
-    # inject jobs: one connection per job, keep open for the reply
+    # inject jobs: one connection per job; reply = the line carrying "vr"
+    # (heartbeat mode streams "vrb" progress lines before it — counted)
     seed = hashlib.sha256(a.label.encode()).hexdigest()
     miner_hex = "51" + "11" * 32          # 33B address face (ver + 32)
     conns = []
     reply_ts = []
-    def inject(i):
+    def read_reply(s, i):
+        s.settimeout(600)
+        buf, vrbs = b"", 0
+        while True:
+            try:
+                chunk = s.recv(65536)
+            except OSError as e:
+                reply_ts.append((i, now(), f"ERR {e}".encode(), b"", vrbs))
+                return
+            if not chunk:
+                break
+            buf += chunk
+            vrbs += buf.count(b'"vrb"')
+            if b'"vr"' in buf:
+                break
+        reply_ts.append((i, now(), buf[:60], buf, vrbs))
+    def inject_and_wait(i):
         s = socket.create_connection(("127.0.0.1", a.miner_rpc), timeout=600)
         req = json.dumps({"verify": {"seed": seed, "miner": miner_hex,
                                      "nonce": 1000 + i, "height": 502 + i}})
         s.sendall((req + "\n").encode())
         conns.append((i, s))
-    def reader_conns():
+        read_reply(s, i)
+    if a.sequential:
+        # R2 face3: strict serial — reply i arrives before job i+1 is sent
+        for i in range(a.jobs):
+            inject_and_wait(i)
+    else:
+        for i in range(a.jobs):
+            s = socket.create_connection(("127.0.0.1", a.miner_rpc), timeout=600)
+            req = json.dumps({"verify": {"seed": seed, "miner": miner_hex,
+                                         "nonce": 1000 + i, "height": 502 + i}})
+            s.sendall((req + "\n").encode())
+            conns.append((i, s))
+            time.sleep(0.15)
         for i, s in conns:
-            try:
-                s.settimeout(600)
-                buf = b""
-                while b"\n" not in buf:
-                    chunk = s.recv(65536)
-                    if not chunk:
-                        break
-                    buf += chunk
-                reply_ts.append((i, now(), buf[:60], buf))
-            except OSError as e:
-                reply_ts.append((i, now(), f"ERR {e}", b""))
-    for i in range(a.jobs):
-        inject(i)
-        time.sleep(0.15)
-    threading.Thread(target=reader_conns, daemon=True).start()
+            read_reply(s, i)
 
     # touch STOP after the Nth reply (mid-drain: remaining jobs still queued)
     if a.no_stop:
@@ -165,7 +186,7 @@ def main():
         open(stopf, "w").close()
     else:
         target = min(a.stop_after_reply, a.jobs)
-        while len([1 for i, t, d, b in reply_ts if i < target]) < target:
+        while len([1 for i, t, d, b, v in reply_ts if i < target]) < target:
             if p.poll() is not None:
                 break
             time.sleep(0.2)
@@ -190,12 +211,16 @@ def main():
     print(f"[{a.label}] detect={'%.2f' % delta + 's' if delta else 'NOT DETECTED'} "
           f"(STOP->log line)")
     print(f"[{a.label}] GATE {'PASS' if delta is not None and delta < 5.0 else 'FAIL'} (<5s)")
-    for i, t, d, buf in reply_ts:
-        print(f"[{a.label}] reply job{i} +{t-t_touch:+.2f}s {d!r}")
+    for i, t, d, buf, vrbs in reply_ts:
+        print(f"[{a.label}] reply job{i} +{t-t_touch:+.2f}s vrbs={vrbs} {d!r}")
+    if a.heartbeat:
+        tot = sum(v for _, _, _, _, v in reply_ts)
+        print(f"[{a.label}] HEARTBEAT total vrb lines: {tot} "
+              f"({'ON-face PASS' if tot > 0 else 'OFF-face (0 expected)' if not a.heartbeat else 'FAIL'}")
     if a.save_replies:
         with open(a.save_replies, "w", encoding="utf-8") as rf:
-            for i, t, d, buf in reply_ts:
-                rf.write(json.dumps({"job": i, "t": t, "reply": buf.decode(
+            for i, t, d, buf, vrbs in reply_ts:
+                rf.write(json.dumps({"job": i, "t": t, "vrbs": vrbs, "reply": buf.decode(
                     "utf-8", errors="replace").strip()}) + "\n")
         print(f"[{a.label}] replies -> {a.save_replies}")
     log.close()
