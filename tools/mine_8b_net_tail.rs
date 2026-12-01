@@ -94,6 +94,38 @@
         let seed32: [u8; 32] = seed.try_into().expect("seed length");
         let (sk, pk) = tnet_core::keys::keypair_from_seed(&seed32);
         tnet_core::keys::bytes_save(&key_path, &sk).expect("failed to write miner key");
+        // 34zR5: the fresh key must be BORN hardened. On Windows a new file
+        // inherits the directory's loose ACL (Everyone / BUILTIN\Users /
+        // Authenticated Users), which the load gate (tnet-core keys.rs,
+        // sk_permissions_ok) refuses — so an auto-generated key deadlocked
+        // the miner on its very first run. Strip inheritance and grant the
+        // current user full control in-process, BEFORE the birth self-check
+        // below; a failed harden is a FATAL at birth, never a silent
+        // world-readable key.
+        #[cfg(windows)]
+        {
+            let user = match std::env::var("USERNAME") {
+                Ok(u) => u,
+                Err(_) => {
+                    eprintln!("M8NET FATAL: USERNAME env unset; cannot harden the fresh key ACL");
+                    std::process::exit(4);
+                }
+            };
+            let st = std::process::Command::new("icacls")
+                .arg(&key_path)
+                .arg("/inheritance:r")
+                .arg("/grant:r")
+                .arg(format!("{user}:F"))
+                .status()
+                .expect("failed to spawn icacls for key hardening");
+            if !st.success() {
+                eprintln!(
+                    "M8NET FATAL: icacls key hardening failed (exit {:?})",
+                    st.code()
+                );
+                std::process::exit(4);
+            }
+        }
         // 34z-40 rider: self-check the fresh key immediately — a generation
         // path that skips the permission gate only fails on the FIRST
         // RESTART (the 34z-35 lab FATAL). Fail at birth instead.
