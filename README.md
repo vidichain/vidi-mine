@@ -59,6 +59,8 @@ never hard-kill a GPU process.
 | `TN_MINER_ID` | miner label (defaults to hostname) |
 | `TN_KEY` | miner key file (4896-byte ML-DSA-87 secret; auto-generated; never commit — `*.key` is git-ignored) |
 | `TN_STOP_FILE` | graceful-stop sentinel file (checked once per unit) |
+| `TN_POOL_ADDR` | pool endpoint `host:port` — set it to mine into a pool: shares, hits, spot-check answers and settlement forwarding are handled for you; unset = solo (the loop is byte-identical with the pre-pool behavior) |
+| `TN_POOL_WALLET` | the pool's wallet address your settled coinbases auto-forward to (the signed commitment rides in the pool hello; needs settlement enabled on the pool side — if the commitment is refused, the miner retries without it and stays on solo accounting, loudly) |
 | `TN_VERIFY_HEARTBEAT` | stream `{"vrb"}` progress frames during verify recompute (off by default; the node re-arms its quiet window on each frame) |
 
 ## Layout

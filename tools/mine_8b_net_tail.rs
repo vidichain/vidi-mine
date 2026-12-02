@@ -1160,6 +1160,17 @@
                     }
                 }
             }
+            if let Some(pd) = mv.get("paid") {
+                // 34zG4b: the pool pushes the settlement face when the
+                // window pays — the miner's own earnings receipt line.
+                let tx = pd["tx_id"].as_str().unwrap_or("?");
+                eprintln!(
+                    "M8NET pool paid h={}: {} atoms (tx {}..) — settlement receipt landed",
+                    pd["height"].as_u64().unwrap_or(0),
+                    pd["amount"].as_u64().unwrap_or(0),
+                    &tx[..16.min(tx.len())]
+                );
+            }
             if let Some(hit_ack) = mv.get("hit") {
                 pool_hit_ack = Some(hit_ack.clone());
             }
