@@ -79,8 +79,8 @@ def main() -> None:
     assert "prompts_bin = read" in lines[1464], f"line 1465 = {lines[1464]!r}"
     assert "out_path" in lines[1483], f"line 1484 = {lines[1483]!r}"
     assert lines[1494].strip().startswith("// ---- constants"), f"line 1495 = {lines[1494]!r}"
-    assert "let mut x0_bytes" in lines[1870], f"line 1871 = {lines[1870]!r}"
-    assert "log2e_b" in lines[1976], f"line 1977 = {lines[1976]!r}"
+    assert "let mut x0_bytes" in lines[1879], f"line 1880 = {lines[1879]!r}"  # 34zP16: +9 (wgpu-30 host-API lines upstream)
+    assert "log2e_b" in lines[1985], f"line 1986 = {lines[1985]!r}"  # 34zP16: +9
 
     # rewrite 1419 (pack dir) and 1461 (fixtures dir) as env-configurable,
     # with monorepo-relative fallbacks resolvable from this crate's manifest
@@ -107,7 +107,7 @@ def main() -> None:
         line_1461,
         seg(1462, 1464),                   # mfix parse
         seg(1466, 1483),                   # constants -> max_n
-        seg(1495, 1977),                   # constants/device/pipelines/buffers/stage wrappers (through log2e_b)
+        seg(1495, 1986),                   # constants/device/pipelines/buffers/stage wrappers (through log2e_b)  # 34zP16: end +9
         tail,
     ]
     out = "".join(parts)
@@ -161,7 +161,7 @@ def main() -> None:
             mapped_at_creation: true,
         });
         if !bytes.is_empty() {
-            b.slice(..).get_mapped_range_mut()[..bytes.len()].copy_from_slice(bytes);
+            b.slice(0..bytes.len() as u64).get_mapped_range_mut().expect("buffer map").copy_from_slice(bytes); // 34zP16: wgpu 29+ write views are WriteOnly - map the sub-range instead
         }
         b.unmap();
         b
@@ -186,10 +186,10 @@ def main() -> None:
             s.map_async(wgpu::MapMode::Write, move |r| {
                 tx.send(r).unwrap();
             });
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             if rx.recv().unwrap().is_ok() {
-                s.get_mapped_range_mut()[..chunk.len()].copy_from_slice(chunk);
-                drop(s.get_mapped_range_mut());
+                s.get_mapped_range_mut().expect("buffer map").copy_from_slice(chunk); // 34zP16: view covers exactly the mapped sub-range
+                drop(s.get_mapped_range_mut().expect("buffer map"));
                 st.unmap();
                 mapped = true;
                 break;
@@ -200,7 +200,7 @@ def main() -> None:
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         enc.copy_buffer_to_buffer(&st, 0, target, offset, chunk.len() as u64);
         queue.submit(Some(enc.finish()));
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         drop(st);
     };
     let storage_buf = |device: &wgpu::Device, bytes: &[u8], extra: wgpu::BufferUsages| -> wgpu::Buffer {
@@ -234,10 +234,10 @@ def main() -> None:
         s.map_async(wgpu::MapMode::Read, move |res| {
             t.send(res).unwrap();
         });
-        let _ = device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         r.recv().unwrap().expect("map");
-        let out = s.get_mapped_range().to_vec();
-        drop(s.get_mapped_range());
+        let out = s.get_mapped_range().expect("buffer map").to_vec();
+        drop(s.get_mapped_range().expect("buffer map"));
         rb.unmap();
         out
     }"""
@@ -269,7 +269,7 @@ def main() -> None:
                 s.map_async(wgpu::MapMode::Read, move |res| {
                     t.send(res).unwrap();
                 });
-                let _ = device.poll(wgpu::Maintain::Wait);
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
                 if r.recv().unwrap().is_ok() {
                     rb = cand;
                     mapped = true;
@@ -286,8 +286,8 @@ def main() -> None:
             }
             let _ = mapped;
             let s = rb.slice(..len);
-            out.extend_from_slice(&s.get_mapped_range()[..len as usize]);
-            drop(s.get_mapped_range());
+            out.extend_from_slice(&s.get_mapped_range().expect("buffer map")[..len as usize]);
+            drop(s.get_mapped_range().expect("buffer map"));
             rb.unmap();
             drop(rb);
             off += len;
@@ -316,10 +316,10 @@ def main() -> None:
         s.map_async(wgpu::MapMode::Read, move |res| {
             t.send(res).unwrap();
         });
-        let _ = device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         r.recv().unwrap().expect("map");
-        let out = s.get_mapped_range().to_vec();
-        drop(s.get_mapped_range());
+        let out = s.get_mapped_range().expect("buffer map").to_vec();
+        drop(s.get_mapped_range().expect("buffer map"));
         rb.unmap();
         out
     }"""

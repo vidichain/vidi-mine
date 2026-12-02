@@ -1541,11 +1541,18 @@ fn main() {
     println!("M8-G1 constants ACT_Q={act_q} Q={big_q} LOG2E={log2e_v} sqrt_chain==official: true");
 
     // ---- device
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+    // 34zP16 (wgpu 30): headless InstanceDescriptor (Default removed at v28)
+    // and the DX12 shader compiler pinned to Fxc - same shader codegen as
+    // the 0.20 era; Auto would introduce a DXC/FXC fallback face (dispatch
+    // ruling 2026-12-03: bit-exactness variable held fixed).
+    let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    instance_desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+    let instance = wgpu::Instance::new(instance_desc); // 34zP16: wgpu 30 takes InstanceDescriptor by value
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false, // 34zP16: real adapter limits (0.20 behavior), no bucketing
     }))
     .expect("no adapter");
     let feats = adapter.features();
@@ -1568,8 +1575,9 @@ fn main() {
                 | wgpu::Features::SHADER_INT64
                 | if profiling_env { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
             required_limits: limits,
-        },
-        None,
+        
+            ..Default::default() // 34zP16: experimental_features/memory_hints/trace at wgpu 30 defaults
+        }
     ))
     .expect("request_device");
 
@@ -1582,8 +1590,9 @@ fn main() {
             label: Some(entry),
             layout: None,
             module,
-            entry_point: entry,
+            entry_point: Some(entry), // 34zP16: Option<&str> at wgpu 23+
             compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None, // 34zP16: wgpu 22+ pipeline cache field
         })
     };
     let mut pipelines = HashMap::new();
@@ -1625,10 +1634,10 @@ fn main() {
             s.map_async(wgpu::MapMode::Write, move |r| {
                 tx.send(r).unwrap();
             });
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             if rx.recv().unwrap().is_ok() {
-                s.get_mapped_range_mut()[..chunk.len()].copy_from_slice(chunk);
-                drop(s.get_mapped_range_mut());
+                s.get_mapped_range_mut().expect("buffer map").copy_from_slice(chunk); // 34zP16: view covers exactly the mapped sub-range
+                drop(s.get_mapped_range_mut().expect("buffer map"));
                 st.unmap();
                 mapped = true;
                 break;
@@ -1639,7 +1648,7 @@ fn main() {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         enc.copy_buffer_to_buffer(&st, 0, target, offset, chunk.len() as u64);
         queue.submit(Some(enc.finish()));
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         drop(st);
     };
     let storage_buf = |device: &wgpu::Device, bytes: &[u8], extra: wgpu::BufferUsages| -> wgpu::Buffer {
@@ -1692,7 +1701,7 @@ fn main() {
                 s.map_async(wgpu::MapMode::Read, move |res| {
                     t.send(res).unwrap();
                 });
-                let _ = device.poll(wgpu::Maintain::Wait);
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
                 if r.recv().unwrap().is_ok() {
                     rb = cand;
                     mapped = true;
@@ -1709,8 +1718,8 @@ fn main() {
             }
             let _ = mapped;
             let s = rb.slice(..len);
-            out.extend_from_slice(&s.get_mapped_range()[..len as usize]);
-            drop(s.get_mapped_range());
+            out.extend_from_slice(&s.get_mapped_range().expect("buffer map")[..len as usize]);
+            drop(s.get_mapped_range().expect("buffer map"));
             rb.unmap();
             drop(rb);
             off += len;
@@ -2523,7 +2532,7 @@ fn main() {
             // hang, polltest 075738, 2026-11-30). The device handle stays
             // alive but idle (~0 memory) through the cuda path.
             queue.submit([]);
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             println!("M8NET wgsl stack released (12G single-context discipline)");
         }
     }
@@ -2757,7 +2766,7 @@ fn main() {
                     }
                 }
             }
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             {
                 let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
                 let gb = gain_bufs.get("model.norm.weight").unwrap();

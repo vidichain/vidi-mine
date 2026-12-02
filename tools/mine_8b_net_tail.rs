@@ -476,7 +476,7 @@
             // hang, polltest 075738, 2026-11-30). The device handle stays
             // alive but idle (~0 memory) through the cuda path.
             queue.submit([]);
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             println!("M8NET wgsl stack released (12G single-context discipline)");
         }
     }
@@ -710,7 +710,7 @@
                     }
                 }
             }
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             {
                 let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
                 let gb = gain_bufs.get("model.norm.weight").unwrap();
