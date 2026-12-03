@@ -17,6 +17,8 @@ path = "src/bin/mine_8b_net.rs"
 wgpu = "30.0"
 pollster = "0.3"
 sha2 = "0.10"
+zeroize = "1"
+getrandom = "0.4"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tnet-core = { path = "../../../vidi-node/crates/tnet-core" }
 pow2-pcg64 = { path = "../../../vidi-kernels/crates/pow2-pcg64" }

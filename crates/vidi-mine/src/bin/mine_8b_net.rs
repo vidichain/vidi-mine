@@ -2140,15 +2140,24 @@ fn main() {
             eprintln!("M8NET FATAL: {e}");
             std::process::exit(4);
         }
-        let sk = tnet_core::keys::sk_load(&key_path).expect("failed to load miner key");
+        let sk = zeroize::Zeroizing::new(
+            tnet_core::keys::sk_load(&key_path).expect("failed to load miner key"),
+        );
         let (addr_v1, pk) = tnet_core::keys::addr_of_sk(&sk).expect("failed to parse private key");
         let h = Sha256::digest(&pk);
         let m32: String = h.iter().take(32).map(|b| format!("{b:02x}")).collect();
         (sk, pk, m32, addr_v1)
     } else {
-        let seed = tnet_core::keys::seed_random();
-        let seed32: [u8; 32] = seed.try_into().expect("seed length");
+        // 34zP41: the seed comes from the OS CSPRNG (getrandom) — the old
+        // seed_random() hashed clock/pid inputs, predictable material, not
+        // secret. The seed is zeroized after the keypair expansion and the
+        // key rides a Zeroizing buffer for the whole run (UFCS paths: this
+        // fragment carries no imports of its own).
+        let mut seed32 = [0u8; 32];
+        getrandom::fill(&mut seed32).expect("OS CSPRNG unavailable");
         let (sk, pk) = tnet_core::keys::keypair_from_seed(&seed32);
+        zeroize::Zeroize::zeroize(&mut seed32);
+        let sk = zeroize::Zeroizing::new(sk);
         tnet_core::keys::bytes_save(&key_path, &sk).expect("failed to write miner key");
         // 34zR5: the fresh key must be BORN hardened. On Windows a new file
         // inherits the directory's loose ACL (Everyone / BUILTIN\Users /
@@ -4088,7 +4097,7 @@ fn main() {
         if t_win.elapsed().as_secs() >= 60 {
             // 34zP31: rate below 0.01 u/s displayed as 0.00 at {:.2} (the
             // 8B judge loop runs ~70s/unit on the fleet) — dual scale keeps
-            // the rate readable at any pace: u/s to 4 decimals + u/h at
+            // rates readable at any pace: u/s to 4 decimals + u/h at
             // human scale. Display-only; no computed value changes.
             let secs = t_win.elapsed().as_secs_f64();
             let ups = n_win as f64 / secs;
