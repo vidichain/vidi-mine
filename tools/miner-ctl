@@ -38,8 +38,9 @@
 #                    --workdir <dir> --log <log> --dry-run
 #
 # Cross-machine: the same file runs on both fleet hosts (Linux bash and
-# Git Bash on Windows). Remote use wraps it in ssh:
-#   ssh ubuntu@192.168.1.221 -- miner-ctl stop --preset 221 --stop-file ~/vidi/34zS1-legacy/STOP
+# Git Bash on Windows). Remote use wraps it in ssh (host addresses live in
+# the LOCAL runbook only — never in this public file):
+#   ssh <221-host> -- miner-ctl stop --preset 221 --stop-file <stop-file-path>
 set -euo pipefail
 
 # platform default image name (P24 lesson: Linux runs the no-suffix real name)
@@ -164,7 +165,7 @@ case "$CMD" in
     fi
     echo "miner-ctl: pids=[$(echo $pids | tr '\n' ' ')] — touching STOP sentinel $STOP_FILE (graceful exit only; no kill path exists)"
     if [ "$DRY_RUN" = 1 ]; then
-      echo "{\"tool\":\"miner-ctl\",\"cmd\":\"stop\",\"state\":\"dry-run: would touch $STOP_FILE and wait ≤ ${TIMEOUT}s for exit (vram<$VRAM_FLOOR + zero compute apps)\",\"dry_run\":true}"
+      echo "{\"tool\":\"miner-ctl\",\"cmd\":\"stop\",\"state\":\"dry-run: would touch $STOP_FILE and wait ≤ ${TIMEOUT}s for exit (vram<$VRAM_FLOOR + miner pid gone)\",\"dry_run\":true}"
       exit 0
     fi
     [ -n "$STOP_FILE" ] || die "--stop-file required for a real stop" 2
@@ -173,7 +174,10 @@ case "$CMD" in
     while :; do
       if confirm_exited; then
         rm -f "$STOP_FILE"   # runbook: sentinel dies with the miner (no resume insta-exit)
-        echo "miner-ctl: miner exited gracefully; vram=$(vram_used_mib)MiB (< $VRAM_FLOOR), compute-apps zero; sentinel removed"
+        # honest compute-apps face: the desktop baseline is NOT zero (see the
+        # calibration note on confirm_exited) — print the real count instead
+        # of asserting a zero only the headless host can deliver
+        echo "miner-ctl: miner exited gracefully; vram=$(vram_used_mib)MiB (< $VRAM_FLOOR), compute-apps entries=$(compute_pids | wc -l | tr -d ' '); sentinel removed"
         exit 0
       fi
       if [ "$(date +%s)" -ge "$deadline" ]; then
