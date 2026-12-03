@@ -2030,10 +2030,17 @@
             }
         }
         if t_win.elapsed().as_secs() >= 60 {
+            // 34zP31: rate below 0.01 u/s displayed as 0.00 at {:.2} (the
+            // 8B judge loop runs ~70s/unit on the fleet) — dual scale keeps
+            // the rate readable at any pace: u/s to 4 decimals + u/h at
+            // human scale. Display-only; no computed value changes.
+            let secs = t_win.elapsed().as_secs_f64();
+            let ups = n_win as f64 / secs;
             println!(
-                "M8NET stats: {n_win} units/{:.0}s ({:.2} u/s) nonce={nonce} hits={n_hit}",
-                t_win.elapsed().as_secs_f64(),
-                n_win as f64 / t_win.elapsed().as_secs_f64()
+                "M8NET stats: {n_win} units/{:.0}s ({:.4} u/s, {:.1} u/h) nonce={nonce} hits={n_hit}",
+                secs,
+                ups,
+                ups * 3600.0
             );
             t_win = std::time::Instant::now();
             n_win = 0;
