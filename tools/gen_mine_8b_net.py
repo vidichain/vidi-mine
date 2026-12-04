@@ -69,45 +69,60 @@ def main() -> None:
     def seg(a: int, b: int) -> str:
         return "".join(lines[a - 1 : b])  # 1-indexed inclusive
 
-    # boundary asserts (protect against judge-loop line drift before cloning)
-    assert lines[1417].startswith("fn main()"), f"line 1418 = {lines[1417]!r}"
-    assert lines[1229].startswith("fn pow_seed"), f"line 1230 = {lines[1229]!r}"
-    assert lines[1374].startswith("fn sampler"), f"line 1375 = {lines[1374]!r}"
-    assert lines[1415].rstrip() == "}", f"line 1416 = {lines[1415]!r}"
-    assert "let dir = PathBuf" in lines[1418], f"line 1419 = {lines[1418]!r}"
-    assert "u4dir" in lines[1460], f"line 1461 = {lines[1460]!r}"
-    assert "prompts_bin = read" in lines[1464], f"line 1465 = {lines[1464]!r}"
-    assert "out_path" in lines[1483], f"line 1484 = {lines[1483]!r}"
-    assert lines[1494].strip().startswith("// ---- constants"), f"line 1495 = {lines[1494]!r}"
-    assert "let mut x0_bytes" in lines[1879], f"line 1880 = {lines[1879]!r}"  # 34zP16: +9 (wgpu-30 host-API lines upstream)
-    assert "log2e_b" in lines[1985], f"line 1986 = {lines[1985]!r}"  # 34zP16: +9
+    # 34zP97: anchors are located by CONTENT, not by hardcoded line numbers —
+    # the judge-loop base legitimately drifts (typed-death lanes add lines),
+    # and a content anchor re-asserts structure where a line number could
+    # only silently mis-slice. Every anchor must occur exactly once.
+    def find_first(pred, what: str, start: int = 0) -> int:
+        for i in range(start, len(lines)):
+            if pred(lines[i]):
+                return i  # 0-based index of the FIRST hit
+        raise AssertionError(f"anchor {what}: no hit at/after line {start + 1}")
 
-    # rewrite 1419 (pack dir) and 1461 (fixtures dir) as env-configurable,
-    # with monorepo-relative fallbacks resolvable from this crate's manifest
-    line_1419 = lines[1418].replace(
+    i_main = find_first(lambda l: l.startswith("fn main()"), "fn main()")
+    i_pow_seed = find_first(lambda l: l.startswith("fn pow_seed"), "fn pow_seed")
+    i_sampler = find_first(lambda l: l.startswith("fn sampler"), "fn sampler")
+    i_dir = find_first(lambda l: "let dir = PathBuf" in l, "let dir = PathBuf", i_main)
+    i_fixture = find_first(lambda l: "let fixture_ids" in l, "fixture_ids", i_dir)
+    i_u4dir = find_first(lambda l: "let u4dir = PathBuf" in l, "let u4dir = PathBuf", i_fixture)
+    i_prompts = find_first(lambda l: "prompts_bin = read" in l, "prompts_bin = read", i_u4dir)
+    i_out_path = find_first(lambda l: "let out_path" in l, "out_path", i_prompts)
+    i_const = find_first(lambda l: l.strip().startswith("// ---- constants"), "// ---- constants", i_out_path)
+    i_x0 = find_first(lambda l: "let mut x0_bytes" in l, "let mut x0_bytes", i_const)
+    i_log2e = find_first(lambda l: "log2e_b" in l, "log2e_b", i_x0)
+    # structural sanity: the anchor CHAIN must be strictly ordered (each
+    # segment slice is derived from its neighbours, so order is the invariant)
+    chain = [i_pow_seed, i_sampler, i_main, i_dir, i_fixture, i_u4dir,
+             i_prompts, i_out_path, i_const, i_x0, i_log2e]
+    assert all(a < b for a, b in zip(chain, chain[1:])), f"anchor chain out of order: {chain}"
+    assert lines[i_main - 1].strip() == "" and lines[i_main - 2].rstrip() == "}",         "fn main() must be preceded by a blank line closing the sampler family"
+
+    # rewrite the pack-dir and fixtures-dir lines as env-configurable, with
+    # monorepo-relative fallbacks resolvable from this crate's manifest
+    line_dir = lines[i_dir].replace(
         'let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../vectors/p0-8b");',
         'let dir = PathBuf::from(std::env::var("TN_PACK_DIR")\n'
         '        .unwrap_or_else(|_| format!("{}/../../../vidi-kernels/vectors/p0-8b", env!("CARGO_MANIFEST_DIR"))));',
     )
-    assert line_1419 != lines[1418], "1419 rewrite missed"
-    line_1461 = lines[1460].replace(
+    assert line_dir != lines[i_dir], "pack-dir rewrite missed"
+    line_u4dir = lines[i_u4dir].replace(
         'let u4dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../vectors/u4-mining");',
         'let u4dir = PathBuf::from(std::env::var("TN_U4DIR")\n'
         '        .unwrap_or_else(|_| format!("{}/../../../vidi-kernels/vectors/u4-mining", env!("CARGO_MANIFEST_DIR"))));',
     )
-    assert line_1461 != lines[1460], "1461 rewrite missed"
+    assert line_u4dir != lines[i_u4dir], "u4dir rewrite missed"
 
     parts = [
         HEADER,
-        seg(2, 1417),                      # doc tail line + WGSL/judge loop verbatim (skips original line 1)
+        seg(2, i_main - 1),                # doc tail + WGSL/judge loop verbatim (skip the blank line before fn main)
         "fn main() {\n",
-        line_1419,
-        seg(1420, 1445),                   # manifest/config/gains/w8/s
-        seg(1459, 1460),                   # u4dir comment context
-        line_1461,
-        seg(1462, 1464),                   # mfix parse
-        seg(1466, 1483),                   # constants -> max_n
-        seg(1495, 1986),                   # constants/device/pipelines/buffers/stage wrappers (through log2e_b)  # 34zP16: end +9
+        line_dir,
+        seg(i_dir + 2, i_fixture - 1),     # manifest/config/gains/w8/s (through s_bytes; ids_bytes is fixture-internal)
+        seg(i_u4dir, i_u4dir),             # u4dir comment context line
+        line_u4dir,
+        seg(i_u4dir + 2, i_prompts),       # mfix parse (through its closing ");")
+        seg(i_prompts + 2, i_out_path),    # constants -> max_n
+        seg(i_const + 1, i_log2e + 1),     # constants/device/pipelines/buffers/stage wrappers (through log2e_b)
         tail,
     ]
     out = "".join(parts)
@@ -235,7 +250,7 @@ def main() -> None:
             t.send(res).unwrap();
         });
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        r.recv().unwrap().expect("map");
+        r.recv().unwrap().unwrap_or_else(|e| { eprintln!("mine_8b: map: {e}"); std::process::exit(1); });
         let out = s.get_mapped_range().expect("buffer map").to_vec();
         drop(s.get_mapped_range().expect("buffer map"));
         rb.unmap();
@@ -253,7 +268,6 @@ def main() -> None:
         while off < size {
             let mut len = chunk_size.min(size - off);
             let rb;
-            let mut mapped = false;
             loop {
                 let cand = device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
@@ -272,7 +286,6 @@ def main() -> None:
                 let _ = device.poll(wgpu::PollType::wait_indefinitely());
                 if r.recv().unwrap().is_ok() {
                     rb = cand;
-                    mapped = true;
                     break;
                 }
                 // MAP rejected (BAR1 headroom insufficient) -> cand dropped whole with its stale map state, rebuilt halved
@@ -284,7 +297,6 @@ def main() -> None:
                 }
                 panic!("BAR1 read map retries exhausted");
             }
-            let _ = mapped;
             let s = rb.slice(..len);
             out.extend_from_slice(&s.get_mapped_range().expect("buffer map")[..len as usize]);
             drop(s.get_mapped_range().expect("buffer map"));
@@ -317,7 +329,7 @@ def main() -> None:
             t.send(res).unwrap();
         });
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        r.recv().unwrap().expect("map");
+        r.recv().unwrap().unwrap_or_else(|e| { eprintln!("mine_8b: map: {e}"); std::process::exit(1); });
         let out = s.get_mapped_range().expect("buffer map").to_vec();
         drop(s.get_mapped_range().expect("buffer map"));
         rb.unmap();
@@ -330,11 +342,26 @@ def main() -> None:
     assert READBACK_R_OLD in out, "readback_range pattern missed (clone drift)"
     out = out.replace(READBACK_R_OLD, READBACK_R_NEW)
 
+    # 34zP97: judge-loop fixture helpers with no caller on the net face
+    # (sha16/pow_seed serve the base's fixture anchoring and expected-value
+    # checks, which the network loop replaces). The frozen base text stays
+    # verbatim (judge-loop byte discipline), so the net-only suppression is
+    # injected here at assembly, anchored on the unique fn heads — a kernels
+    # rename trips the assert loudly instead of silently dropping the allow.
+    for fn_head in ["fn sha16(bytes: &[u8]) -> String {",
+                    "fn pow_seed(prev: &[u8], miner: &[u8], nonce: u64"]:
+        assert out.count(fn_head) == 1, f"allow(dead_code) anchor not unique: {fn_head}"
+        out = out.replace(
+            fn_head,
+            "#[allow(dead_code)] // net variant: fixture-face judge-loop helper, no caller on this face\n"
+            + fn_head,
+        )
+
     OUT.write_text(out, encoding="utf-8")
     print(f"mine_8b_net.rs generated: {len(out.splitlines())} lines")
     # clone integrity spot checks: WGSL constants and key judge-loop fns in place
     for probe in ["fn rne_f64", "fn pow_seed(", "fn chacha20_block(", "fn draws_bytes(",
-                  "fn smp1_rne_shift", "fn sampler(", "fn consume(", "let mut embed_x0",
+                  "fn smp1_rne_shift", "fn sampler(", "fn consume(", "embed_x0 = |",
                   "vidi/test/v0/pow/seed/v1", "vidi/test/v0/draws/v1", "vidi/test/v0/fx/v1|"]:
         assert probe in out, f"clone integrity: {probe} missing"
     # frozen norma domain strings must not appear in the new network-loop segment

@@ -12,6 +12,12 @@
     // =========================================================================
     use std::io::Write as _;
     use std::io::BufRead as _;
+    // 34zP97: the cloned main() opening declares fixture-face constants the
+    // net loop never reads (the base consumes them for fixture anchoring and
+    // expected-value checks the network loop replaces). One suppression line
+    // reads them so the frozen clone text stays verbatim (rustc
+    // unused_variables on net-only faces).
+    let _ = (&n_man, &target_bits, &height_v, &miner_b, &tx_root_b, &trace);
 
     /// [Domain-string substitution note] mine_8b.rs:1230 `pow_seed` wrapped in its testnet form:
     /// domain string b"norma/pow/seed/v1" -> b"vidi/test/v0/pow/seed/v1", everything else verbatim.
@@ -24,7 +30,7 @@
         h.update(prev);
         h.update(miner);
         h.update(nonce.to_le_bytes());
-        h.update(&[0u8; 32]); // tx_root (v0 has no txs)
+        h.update([0u8; 32]); // tx_root (v0 has no txs)
         h.update(height.to_le_bytes());
         h.finalize().into()
     }
@@ -99,7 +105,7 @@
         // fragment carries no imports of its own).
         let mut seed32 = [0u8; 32];
         getrandom::fill(&mut seed32).expect("OS CSPRNG unavailable");
-        let (sk, pk) = tnet_core::keys::keypair_from_seed(&seed32);
+        let (sk, _pk) = tnet_core::keys::keypair_from_seed(&seed32);
         zeroize::Zeroize::zeroize(&mut seed32);
         let sk = zeroize::Zeroizing::new(sk);
         tnet_core::keys::bytes_save(&key_path, &sk).expect("failed to write miner key");
@@ -210,7 +216,7 @@
     }
     // v0.3: the header's miner field is the 33-byte address (ver byte + pk hash)
     let miner_addr: [u8; 33] = tnet_core::v03::addr_bytes_of_pk(&miner_pk_bytes);
-    let miner_id: [u8; 32] = {
+    let _miner_id: [u8; 32] = {
         let mut a = [0u8; 32];
         for i in 0..32 {
             a[i] = u8::from_str_radix(&miner_hex32[i * 2..i * 2 + 2], 16).unwrap();
@@ -381,7 +387,7 @@
     // a loud WARN). Sampling/RNG/digests stay on the shared CPU path.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Backend { Wgsl, Cuda, Auto }
-    let flag_backend: Option<Backend> = (|| {
+    let flag_backend: Option<Backend> = {
         let mut it = std::env::args().skip(1);
         let mut picked: Option<Backend> = None;
         while let Some(a) = it.next() {
@@ -418,7 +424,7 @@
             }
         }
         picked
-    })();
+    };
     #[cfg(feature = "cuda")]
     {
         // G19 Phase 1 right-sizing (measurement-driven, 2026-11-30): the WGSL
@@ -549,7 +555,7 @@
     // P2-era tape via logits_with_tape). Default off: no digests, no extra
     // readbacks, byte path untouched.
     let b2c_trace = std::env::var("TN_B2C_TRACE").is_ok();
-    let mut forward_unit = |seed: &[u8; 32],
+    let mut forward_unit = |_seed: &[u8; 32],
          dr: &[u8],
          prompt: Vec<i64>|
          -> Result<(Vec<i64>, String), String> {
@@ -729,8 +735,7 @@
             }
             let need_full = step == 4;
             let row_off = ((n - 1) * vocab * 8) as u64;
-            let last_row: Vec<u8>;
-            if need_full {
+            let last_row: Vec<u8> = if need_full {
                 // B1b-2b② measurement: split the step-4 cost into PCIe readback
                 // vs CPU digest (the digest hashes ALL n x vocab rows — protocol
                 // face; if it dominates, the cost is CPU hashing, not GPU work).
@@ -747,13 +752,13 @@
                     "M8NET step4 readback={rb_ms:.0}ms digest={dg_ms:.0}ms bytes={}",
                     fb.len()
                 );
-                last_row = fb[row_off as usize..row_off as usize + vocab * 8].to_vec();
+                fb[row_off as usize..row_off as usize + vocab * 8].to_vec()
             } else {
-                last_row = readback_range(&device, &queue, &logits_b, row_off, (vocab * 8) as u64);
-            }
+                readback_range(&device, &queue, &logits_b, row_off, (vocab * 8) as u64)
+            };
             if step < 4 {
-                let lg_row: Vec<i64> = last_row.chunks_exact(8)
-                    .map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect();
+                let lg_row: Vec<i64> = last_row.as_chunks::<8>().0.iter()
+                    .map(|c| i64::from_le_bytes(*c)).collect();
                 let draw_u = u64::from_le_bytes(dr[step * 8..step * 8 + 8].try_into().unwrap());
                 let tok = sampler(&lg_row, draw_u, Some(t_mul), Some(t_shift), Some(top_k), None,
                                   act_q, big_q, log2e_v, &chain);
@@ -851,16 +856,7 @@
     // serve a verify job; an inline blocking read would self-deadlock on
     // the 30s read timeout (observed live: every hit logged accept-unknown
     // and the mined-block bookkeeping never ran).
-    let mut pending_hit: Option<
-        (
-            u64,
-            String,
-            u64,
-            f64,
-            Vec<i64>,
-            std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
-        ),
-    > = None;
+    let mut pending_hit: Option<InFlightHit> = None;
     // pool-relayed hit in flight (S2-b §2, ruling five): (height, local hash,
     // nonce, unit_ms, toks, submitted_at). The ack comes back as {"hit": …}
     // on the pool connection and is consumed at the loop top; a 60s silence
@@ -1014,7 +1010,7 @@
                     hh.update(tag.as_bytes());
                     hh.update(b"|int64|(4,)|");
                     for t in &toks {
-                        hh.update(&t.to_le_bytes());
+                        hh.update(t.to_le_bytes());
                     }
                     hh.update(b";");
                     hexs(&hh.finalize())
@@ -1269,7 +1265,7 @@
                     hh.update(tag.as_bytes());
                     hh.update(b"|int64|(4,)|");
                     for t in &toks {
-                        hh.update(&t.to_le_bytes());
+                        hh.update(t.to_le_bytes());
                     }
                     hh.update(b";");
                     hexs(&hh.finalize())
@@ -1564,10 +1560,7 @@
         let tpl_seals = seal_queue.first().map(|c| c.0.clone()).unwrap_or_default();
         let tpl_req = serde_json::json!({"template": {"miner": hexs(&miner_addr),
             "seals": tpl_seals}});
-        let got_tpl: Result<
-            (u64, String, u8, Option<[u8; 32]>, Vec<tnet_core::v03::TxV03>, Vec<tnet_core::v03::SealV03>, Vec<String>, Vec<tnet_core::v03::VouchV03>, Vec<String>, Option<u64>, Option<u64>),
-            String,
-        > = (|| {
+        let got_tpl: Result<TemplateOffer, String> = (|| {
             let s = std::net::TcpStream::connect(&node_rpc).map_err(|e| format!("connect: {e}"))?;
             s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .map_err(|e| format!("set_read_timeout: {e}"))?;
@@ -1776,7 +1769,7 @@
                         miner: miner_addr,
                         state_root: tsr,
                         base_fee: fee_base,
-                        fee_burned: fee_burned,
+                        fee_burned,
                     },
                     ttxs,
                     tseals,
@@ -1996,7 +1989,7 @@
             hh.update(b"(4,)");
             hh.update(b"|");
             for t in &toks {
-                hh.update(&t.to_le_bytes());
+                hh.update(t.to_le_bytes());
             }
             hh.update(b";");
             hh.finalize().iter().map(|b| format!("{b:02x}")).collect()
@@ -2191,6 +2184,30 @@ fn require_template_bits(tbits: u8) -> u8 {
     tbits
 }
 
+// 34zP97: named aliases for the two wide protocol tuple types (clippy
+// type_complexity; layout and semantics unchanged).
+type InFlightHit = (
+    u64,
+    String,
+    u64,
+    f64,
+    Vec<i64>,
+    std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
+);
+type TemplateOffer = (
+    u64,
+    String,
+    u8,
+    Option<[u8; 32]>,
+    Vec<tnet_core::v03::TxV03>,
+    Vec<tnet_core::v03::SealV03>,
+    Vec<String>,
+    Vec<tnet_core::v03::VouchV03>,
+    Vec<String>,
+    Option<u64>,
+    Option<u64>,
+);
+
 /// Epoch-1 interim window (S2-a pin 8, bits three-site fix ②): with no
 /// template, mining on the genesis START_BITS floor is only allowed while
 /// the tip is strictly inside the first retarget horizon (h < EPOCH2_BLOCKS)
@@ -2198,7 +2215,7 @@ fn require_template_bits(tbits: u8) -> u8 {
 /// the round is refused loudly — the chain's difficulty is unknown without
 /// a template, and guessing it mines the wrong chain.
 fn interim_path_allowed(h: u64) -> bool {
-    h < tnet_core::EPOCH2_BLOCKS && h % 50 != 0
+    h < tnet_core::EPOCH2_BLOCKS && !h.is_multiple_of(50)
 }
 
 /// Share/hit dual-target discriminator (Stage 2 §5; S2-a lands the pure
@@ -2829,7 +2846,7 @@ fn build_seal_hex_range(
 /// only forgoes escrow that burns recoverably after the window; an
 /// over-count costs the whole stake. Returns (excluded, corrected).
 fn merge_chain_pairs(
-    mined: &mut Vec<(u64, String)>,
+    mined: &mut [(u64, String)],
     pairs: &[serde_json::Value],
     corrected: &mut usize,
     excluded: &mut usize,
@@ -2864,7 +2881,7 @@ fn merge_chain_pairs(
 fn rebuild_mined_from_chain(
     node_rpc: &str,
     miner_addr: &[u8; 33],
-    mined: &mut Vec<(u64, String)>,
+    mined: &mut [(u64, String)],
 ) -> Result<(usize, usize), String> {
     let q = |msg: &str| -> Result<serde_json::Value, String> {
         use std::io::{BufRead as _, Write as _};
@@ -3185,6 +3202,11 @@ mod bits_fix_tests {
 // ---- S2-b pins (loop-side core faces; pin 10 = the live GPU smoke, its
 // evidence archived in the tech-verification logs) ---------------------------
 mod pool_client_pins {
+    // 34zP97: the plain (non-test) build strips the #[test] bodies before
+    // resolution, so this glob looks unused to the plain-face lint; the test
+    // face resolves its super items through it (deleting it breaks the
+    // cargo-test compile with E0425 on the pin helpers).
+    #[allow(unused_imports)]
     use super::*;
 
     /// Pin 5 (miner side, dispatcher pin): the margin is frozen at the

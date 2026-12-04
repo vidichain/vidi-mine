@@ -1190,6 +1190,7 @@ fn addres(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ---------------------------------------------------------------- host
 
+#[allow(dead_code)] // net variant: fixture-face judge-loop helper, no caller on this face
 fn sha16(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
@@ -1197,7 +1198,7 @@ fn sha16(bytes: &[u8]) -> String {
 }
 
 fn read(p: &PathBuf) -> Vec<u8> {
-    std::fs::read(p).unwrap_or_else(|e| panic!("read {:?}: {e}", p))
+    std::fs::read(p).unwrap_or_else(|e| { eprintln!("mine_8b: read {:?}: {e}", p); std::process::exit(1); })
 }
 
 fn isqrt_host(n: i64) -> i64 {
@@ -1239,6 +1240,7 @@ fn u32p(vals: &[u32]) -> Vec<u8> {
 // =========================================================================
 
 /// POW1 reconciled formula (mining.py::pow_seed).
+#[allow(dead_code)] // net variant: fixture-face judge-loop helper, no caller on this face
 fn pow_seed(prev: &[u8], miner: &[u8], nonce: u64, height: u64, tx_root: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"norma/pow/seed/v1");
@@ -1334,6 +1336,7 @@ fn smp1_rne_div(a: i64, b: i64) -> i64 {
     q + up as i64
 }
 
+#[allow(dead_code)]
 fn smp1_isqrt_scalar(n: i64) -> i64 {
     if n <= 0 { return 0; }
     let mut x = 0i64;
@@ -1358,6 +1361,7 @@ fn fx_exp2_neg(x_q: &[i64], q_in: i32, q_out: i32, chain: &[i64]) -> Vec<i64> {
         let n = (xq >> q_in).clamp(0, 62);
         let frac = xq - (n << q_in);
         let mut out = (1i64 << q_out) >> n;
+        #[allow(clippy::needless_range_loop)]
         for k in 0..q_in as usize {
             let bit = (frac >> (q_in - 1 - k as i32)) & 1;
             if bit == 1 {
@@ -1384,6 +1388,7 @@ fn order_desc_tie(v: &[i64]) -> Vec<usize> {
     idx
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sampler(logits: &[i64], draw: u64, mul: Option<i64>, shift: Option<i32>,
            top_k: Option<usize>, top_p_q: Option<i64>, q: i32,
            big_q: i32, log2e: i64, chain: &[i64]) -> usize {
@@ -1426,7 +1431,6 @@ fn consume(p: &[i64], idx: &[usize], draw: u64, q: i32) -> usize {
     let pick = cumsum.partition_point(|&c| c <= u).min(p.len() - 1);
     idx[pick]
 }
-
 fn main() {
     // 34z-40: --print-pk ops face — load TN_KEY, print the ML-DSA-87 public
     // key hex + address, exit 0. Runs BEFORE any pack/model initialization
@@ -1458,62 +1462,67 @@ fn main() {
     let dir = PathBuf::from(std::env::var("TN_PACK_DIR")
         .unwrap_or_else(|_| format!("{}/../../../vidi-kernels/vectors/p0-8b", env!("CARGO_MANIFEST_DIR"))));
     let man: serde_json::Value =
-        serde_json::from_str(&String::from_utf8(read(&dir.join("manifest.json"))).unwrap())
-            .expect("manifest");
-    let h_dim = man["config"]["h"].as_u64().unwrap() as usize;
-    let layers = man["config"]["l"].as_u64().unwrap() as usize;
-    let nh = man["config"]["nh"].as_u64().unwrap() as usize;
-    let kvh = man["config"]["kvh"].as_u64().unwrap() as usize;
-    let hd = man["config"]["hd"].as_u64().unwrap() as usize;
-    let rep = man["config"]["rep"].as_u64().unwrap() as usize;
-    let vocab = man["config"]["vocab"].as_u64().unwrap() as usize;
-    let inter = man["config"]["inter"].as_u64().unwrap() as usize;
-    let n_man = man["n_tokens"].as_u64().unwrap() as usize; // 384-fixture convention (for anchoring/expected comparison)
+        serde_json::from_str(&String::from_utf8(read(&dir.join("manifest.json"))).unwrap_or_else(|e| { eprintln!("mine_8b: input read: {e}"); std::process::exit(1); }))
+            .unwrap_or_else(|e| {
+                    eprintln!("mine_8b: manifest: {e}"); std::process::exit(1);
+                });
+    let h_dim = man["config"]["h"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: h: missing or wrong type"); std::process::exit(1); }) as usize;
+    let layers = man["config"]["l"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: l: missing or wrong type"); std::process::exit(1); }) as usize;
+    let nh = man["config"]["nh"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: nh: missing or wrong type"); std::process::exit(1); }) as usize;
+    let kvh = man["config"]["kvh"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: kvh: missing or wrong type"); std::process::exit(1); }) as usize;
+    let hd = man["config"]["hd"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: hd: missing or wrong type"); std::process::exit(1); }) as usize;
+    let rep = man["config"]["rep"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: rep: missing or wrong type"); std::process::exit(1); }) as usize;
+    let vocab = man["config"]["vocab"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: vocab: missing or wrong type"); std::process::exit(1); }) as usize;
+    let inter = man["config"]["inter"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: inter: missing or wrong type"); std::process::exit(1); }) as usize;
+    let n_man = man["n_tokens"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: n_tokens: missing or wrong type"); std::process::exit(1); }) as usize; // 384-fixture convention (for anchoring/expected comparison)
     let qdim = nh * hd;
     let kvdim = kvh * hd;
 
     // ---- side-load: all expected-pack tensors + gains + ids
-    let index = man["weights"]["index"].as_object().unwrap();
+    let index = man["weights"]["index"].as_object().unwrap_or_else(|| { eprintln!("mine_8b: json: index: missing or wrong type"); std::process::exit(1); });
     let mut gains_host: HashMap<String, Vec<u8>> = HashMap::new();
     for (name, ent) in index {
-        if ent["shape"].as_array().unwrap().len() == 1 {
+        if ent["shape"].as_array().unwrap_or_else(|| { eprintln!("mine_8b: json: shape: missing or wrong type"); std::process::exit(1); }).len() == 1 {
             let sani = name.replace('/', "__");
             gains_host.insert(name.clone(), read(&dir.join(format!("expected/gains/{sani}.bin"))));
         }
     }
     let w8_i8 = read(&dir.join("expected/pack/model.embed_tokens.weight.w8.bin"));
     let s_bytes = read(&dir.join("expected/pack/model.embed_tokens.weight.s.bin"));
-
     // ---- U4 mining fixtures (pre-registered readout thresholds §1, in internal ops archive)
     let u4dir = PathBuf::from(std::env::var("TN_U4DIR")
         .unwrap_or_else(|_| format!("{}/../../../vidi-kernels/vectors/u4-mining", env!("CARGO_MANIFEST_DIR"))));
     let mfix: serde_json::Value =
-        serde_json::from_str(&String::from_utf8(read(&u4dir.join("fixtures.json"))).unwrap())
-            .expect("u4 fixtures");
-    let seq_len = mfix["global"]["seq"].as_u64().unwrap() as usize;      // 384
-    let n_new = mfix["global"]["n_new"].as_u64().unwrap() as usize;      // 4
-    let top_k = mfix["global"]["top_k"].as_u64().unwrap() as usize;
-    let target_bits = mfix["global"]["target_bits"].as_u64().unwrap() as usize;
-    let height_v = mfix["global"]["height"].as_u64().unwrap();
-    let t_mul = mfix["global"]["temperature_ms"][0].as_i64().unwrap();
-    let t_shift = mfix["global"]["temperature_ms"][1].as_i64().unwrap() as i32;
-    let act_q = mfix["constants"]["ACT_Q"].as_i64().unwrap() as i32;
-    let big_q = mfix["constants"]["Q"].as_i64().unwrap() as i32;
-    let log2e_v = mfix["constants"]["LOG2E"].as_i64().unwrap();
-    let chain_fx: Vec<i64> = mfix["sqrt_chain_Q30"].as_array().unwrap()
-        .iter().map(|x| x.as_i64().unwrap()).collect();
+        serde_json::from_str(&String::from_utf8(read(&u4dir.join("fixtures.json"))).unwrap_or_else(|e| { eprintln!("mine_8b: input read: {e}"); std::process::exit(1); }))
+            .unwrap_or_else(|e| {
+                    eprintln!("mine_8b: u4 fixtures: {e}"); std::process::exit(1);
+                });
+    let seq_len = mfix["global"]["seq"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: seq: missing or wrong type"); std::process::exit(1); }) as usize;      // 384
+    let n_new = mfix["global"]["n_new"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: n_new: missing or wrong type"); std::process::exit(1); }) as usize;      // 4
+    let top_k = mfix["global"]["top_k"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: top_k: missing or wrong type"); std::process::exit(1); }) as usize;
+    let target_bits = mfix["global"]["target_bits"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: target_bits: missing or wrong type"); std::process::exit(1); }) as usize;
+    let height_v = mfix["global"]["height"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: height: missing or wrong type"); std::process::exit(1); });
+    let t_mul = mfix["global"]["temperature_ms"][0].as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: temperature_ms: missing or wrong type"); std::process::exit(1); });
+    let t_shift = mfix["global"]["temperature_ms"][1].as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: temperature_ms: missing or wrong type"); std::process::exit(1); }) as i32;
+    let act_q = mfix["constants"]["ACT_Q"].as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: ACT_Q: missing or wrong type"); std::process::exit(1); }) as i32;
+    let big_q = mfix["constants"]["Q"].as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: Q: missing or wrong type"); std::process::exit(1); }) as i32;
+    let log2e_v = mfix["constants"]["LOG2E"].as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: LOG2E: missing or wrong type"); std::process::exit(1); });
+    let chain_fx: Vec<i64> = mfix["sqrt_chain_Q30"].as_array().unwrap_or_else(|| { eprintln!("mine_8b: json: sqrt_chain_Q30: missing or wrong type"); std::process::exit(1); })
+        .iter().map(|x| x.as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: sqrt_chain_Q30: missing or wrong type"); std::process::exit(1); })).collect();
     let hexb = |s: &str| -> Vec<u8> {
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or_else(|e| { eprintln!("mine_8b: json: {e}"); std::process::exit(1); })).collect()
     };
-    let miner_b: Vec<u8> = hexb(mfix["global"]["miner_hex"].as_str().unwrap());
-    let tx_root_b: Vec<u8> = hexb(mfix["global"]["tx_root_hex"].as_str().unwrap());
+    let miner_b: Vec<u8> = hexb(mfix["global"]["miner_hex"].as_str().unwrap_or_else(|| { eprintln!("mine_8b: json: miner_hex: missing or wrong type"); std::process::exit(1); }));
+    let tx_root_b: Vec<u8> = hexb(mfix["global"]["tx_root_hex"].as_str().unwrap_or_else(|| { eprintln!("mine_8b: json: tx_root_hex: missing or wrong type"); std::process::exit(1); }));
     let max_n = seq_len + n_new; // 388
     // ---- constants
     let freqs: Vec<i64> = man["freqs_q"]
         .as_array()
-        .unwrap()
+        .unwrap_or_else(|| {
+                eprintln!("mine_8b: json: freqs_q: missing or wrong type"); std::process::exit(1);
+            })
         .iter()
-        .map(|v| v.as_i64().unwrap())
+        .map(|v| v.as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: freqs_q: missing or wrong type"); std::process::exit(1); }))
         .collect();
     let chain = sqrt_chain_host();
     let atan: [i32; 32] = [
@@ -1527,7 +1536,7 @@ fn main() {
     let log2e: i64 = 1549082005;
     let sqrt_hd = f64::from_bits(u64::from_le_bytes(
         (0..8)
-            .map(|i| u8::from_str_radix(&man["sqrt_hd_bits"].as_str().unwrap()[i * 2..i * 2 + 2], 16).unwrap())
+            .map(|i| u8::from_str_radix(&man["sqrt_hd_bits"].as_str().unwrap_or_else(|| { eprintln!("mine_8b: json: sqrt_hd_bits: missing or wrong type"); std::process::exit(1); })[i * 2..i * 2 + 2], 16).unwrap_or_else(|e| { eprintln!("mine_8b: hex parse: {e}"); std::process::exit(1); }))
             .collect::<Vec<u8>>()
             .try_into()
             .unwrap(),
@@ -1554,7 +1563,9 @@ fn main() {
         force_fallback_adapter: false,
         apply_limit_buckets: false, // 34zP16: real adapter limits (0.20 behavior), no bucketing
     }))
-    .expect("no adapter");
+    .unwrap_or_else(|e| {
+            eprintln!("mine_8b: no adapter: {e}"); std::process::exit(1);
+        });
     let feats = adapter.features();
     assert!(
         feats.contains(wgpu::Features::SHADER_F64 | wgpu::Features::SHADER_INT64),
@@ -1579,7 +1590,9 @@ fn main() {
             ..Default::default() // 34zP16: experimental_features/memory_hints/trace at wgpu 30 defaults
         }
     ))
-    .expect("request_device");
+    .unwrap_or_else(|e| {
+            eprintln!("mine_8b: request_device: {e}"); std::process::exit(1);
+        });
 
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("p1"),
@@ -1685,7 +1698,6 @@ fn main() {
         while off < size {
             let mut len = chunk_size.min(size - off);
             let rb;
-            let mut mapped = false;
             loop {
                 let cand = device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
@@ -1704,7 +1716,6 @@ fn main() {
                 let _ = device.poll(wgpu::PollType::wait_indefinitely());
                 if r.recv().unwrap().is_ok() {
                     rb = cand;
-                    mapped = true;
                     break;
                 }
                 // MAP rejected (BAR1 headroom insufficient) -> cand dropped whole with its stale map state, rebuilt halved
@@ -1716,7 +1727,6 @@ fn main() {
                 }
                 panic!("BAR1 read map retries exhausted");
             }
-            let _ = mapped;
             let s = rb.slice(..len);
             out.extend_from_slice(&s.get_mapped_range().expect("buffer map")[..len as usize]);
             drop(s.get_mapped_range().expect("buffer map"));
@@ -1808,7 +1818,7 @@ fn main() {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(group, &bg, &[]);
-            pass.dispatch_workgroups(((threads as u32) + wg as u32 - 1) / wg as u32, 1, 1);
+            pass.dispatch_workgroups((threads as u32).div_ceil(wg as u32), 1, 1);
         }
         gpu.queue.submit(Some(enc.finish()));
     };
@@ -1866,7 +1876,7 @@ fn main() {
             for (gi, bg) in &bgs {
                 pass.set_bind_group(*gi, bg, &[]);
             }
-            pass.dispatch_workgroups(((threads as u32) + wg as u32 - 1) / wg as u32, 1, 1);
+            pass.dispatch_workgroups((threads as u32).div_ceil(wg as u32), 1, 1);
         }
         gpu.queue.submit(Some(enc.finish()));
     };
@@ -1879,7 +1889,7 @@ fn main() {
     let chain_b = storage_buf(&device, &chain.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
     let atan_b = storage_buf(&device, &atan.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
     let pos_b = storage_buf(&device, &(0..max_n as i64).collect::<Vec<_>>().iter().map(|v| *v as i32).collect::<Vec<_>>().iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
-    let emb_sb = storage_buf(&device, &s_bytes, wgpu::BufferUsages::empty());
+    let _emb_sb = storage_buf(&device, &s_bytes, wgpu::BufferUsages::empty());
     let idsb = storage_buf(&device, &vec![0u8; max_n * 4], wgpu::BufferUsages::empty());
 
     // per-layer tensor buffers (w8 i32 widening + s f64 + gains i64)
@@ -1905,9 +1915,9 @@ fn main() {
         let sb = read(&dir.join(format!("expected/pack/{sani}.s.bin")));
         if fastgemm {
             // k-major packing: word[k*ROWSP4 + (r>>2)], byte j = the int8 of row 4q+j (LE)
-            let shp = index.get(name).unwrap()["shape"].as_array().unwrap().clone();
-            let rows = shp[0].as_u64().unwrap() as usize;
-            let kk = shp[1].as_u64().unwrap() as usize;
+            let shp = index.get(name).unwrap()["shape"].as_array().unwrap_or_else(|| { eprintln!("mine_8b: json: shape: missing or wrong type"); std::process::exit(1); }).clone();
+            let rows = shp[0].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: shape: missing or wrong type"); std::process::exit(1); }) as usize;
+            let kk = shp[1].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: shape: missing or wrong type"); std::process::exit(1); }) as usize;
             assert_eq!(wb.len(), rows * kk, "pack w8 size does not match manifest shape: {name}");
             let r4 = rows.div_ceil(4);
             let mut wt = vec![0u32; kk * r4];
@@ -1945,22 +1955,21 @@ fn main() {
     // x0 replicates the embed kernel bit-exactly on host (8B embed i32 widening 2.49GB > 2GB binding limit →
     // host computes: x = rne(f64(w8[i8]) * s[row]) * gain, multiply order matches the kernel; rne=half-to-even)
     let w8_i8: Vec<i8> = w8_i8.iter().map(|&b| b as i8).collect();
-    let s_emb: Vec<f64> = s_bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+    let s_emb: Vec<f64> = s_bytes.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)).collect();
     let gain_emb = 4096.0f64;
     let mut x0_bytes: Vec<u8> = Vec::with_capacity(max_n * h_dim * 8);
-    let mut embed_x0 = |seq_ids: &[i64], out: &mut Vec<u8>| {
+    let embed_x0 = |seq_ids: &[i64], out: &mut Vec<u8>| {
         out.clear();
         // p0-8b embed = per-tensor quantization (CLAUDE.md convention): s.bin is a single scalar; 0.6B per-row would be a per-row table
-        for t in 0..seq_ids.len() {
-            let row = seq_ids[t] as usize;
+        for &sid in seq_ids.iter() {
+            let row = sid as usize;
             let s_row = if s_emb.len() == 1 { s_emb[0] } else { s_emb[row] };
             for j in 0..h_dim {
                 let v = (w8_i8[row * h_dim + j] as f64 * s_row) * gain_emb;
                 let f = v.floor();
                 let diff = v - f;
                 let r: i64 = if diff > 0.5 { f as i64 + 1 }
-                    else if diff < 0.5 { f as i64 }
-                    else if (f as i64) % 2 == 0 { f as i64 } else { f as i64 + 1 };
+                    else if diff < 0.5 || (f as i64) % 2 == 0 { f as i64 } else { f as i64 + 1 };
                 out.extend_from_slice(&r.to_le_bytes());
             }
         }
@@ -2052,7 +2061,7 @@ fn main() {
     };
     let gain_f_b = storage_buf(&device, &4096f64.to_le_bytes(), wgpu::BufferUsages::empty());
     let zero_f_b = storage_buf(&device, &0f64.to_le_bytes(), wgpu::BufferUsages::empty());
-    let sqrt_hd_b = storage_buf(&device, &sqrt_hd.to_le_bytes(), wgpu::BufferUsages::empty());
+    let _sqrt_hd_b = storage_buf(&device, &sqrt_hd.to_le_bytes(), wgpu::BufferUsages::empty());
     let log2e_b = storage_buf(&device, &log2e.to_le_bytes(), wgpu::BufferUsages::empty());
 
     // =========================================================================
@@ -2068,6 +2077,12 @@ fn main() {
     // =========================================================================
     use std::io::Write as _;
     use std::io::BufRead as _;
+    // 34zP97: the cloned main() opening declares fixture-face constants the
+    // net loop never reads (the base consumes them for fixture anchoring and
+    // expected-value checks the network loop replaces). One suppression line
+    // reads them so the frozen clone text stays verbatim (rustc
+    // unused_variables on net-only faces).
+    let _ = (&n_man, &target_bits, &height_v, &miner_b, &tx_root_b, &trace);
 
     /// [Domain-string substitution note] mine_8b.rs:1230 `pow_seed` wrapped in its testnet form:
     /// domain string b"norma/pow/seed/v1" -> b"vidi/test/v0/pow/seed/v1", everything else verbatim.
@@ -2080,7 +2095,7 @@ fn main() {
         h.update(prev);
         h.update(miner);
         h.update(nonce.to_le_bytes());
-        h.update(&[0u8; 32]); // tx_root (v0 has no txs)
+        h.update([0u8; 32]); // tx_root (v0 has no txs)
         h.update(height.to_le_bytes());
         h.finalize().into()
     }
@@ -2155,7 +2170,7 @@ fn main() {
         // fragment carries no imports of its own).
         let mut seed32 = [0u8; 32];
         getrandom::fill(&mut seed32).expect("OS CSPRNG unavailable");
-        let (sk, pk) = tnet_core::keys::keypair_from_seed(&seed32);
+        let (sk, _pk) = tnet_core::keys::keypair_from_seed(&seed32);
         zeroize::Zeroize::zeroize(&mut seed32);
         let sk = zeroize::Zeroizing::new(sk);
         tnet_core::keys::bytes_save(&key_path, &sk).expect("failed to write miner key");
@@ -2266,7 +2281,7 @@ fn main() {
     }
     // v0.3: the header's miner field is the 33-byte address (ver byte + pk hash)
     let miner_addr: [u8; 33] = tnet_core::v03::addr_bytes_of_pk(&miner_pk_bytes);
-    let miner_id: [u8; 32] = {
+    let _miner_id: [u8; 32] = {
         let mut a = [0u8; 32];
         for i in 0..32 {
             a[i] = u8::from_str_radix(&miner_hex32[i * 2..i * 2 + 2], 16).unwrap();
@@ -2437,7 +2452,7 @@ fn main() {
     // a loud WARN). Sampling/RNG/digests stay on the shared CPU path.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Backend { Wgsl, Cuda, Auto }
-    let flag_backend: Option<Backend> = (|| {
+    let flag_backend: Option<Backend> = {
         let mut it = std::env::args().skip(1);
         let mut picked: Option<Backend> = None;
         while let Some(a) = it.next() {
@@ -2474,7 +2489,7 @@ fn main() {
             }
         }
         picked
-    })();
+    };
     #[cfg(feature = "cuda")]
     {
         // G19 Phase 1 right-sizing (measurement-driven, 2026-11-30): the WGSL
@@ -2605,7 +2620,7 @@ fn main() {
     // P2-era tape via logits_with_tape). Default off: no digests, no extra
     // readbacks, byte path untouched.
     let b2c_trace = std::env::var("TN_B2C_TRACE").is_ok();
-    let mut forward_unit = |seed: &[u8; 32],
+    let mut forward_unit = |_seed: &[u8; 32],
          dr: &[u8],
          prompt: Vec<i64>|
          -> Result<(Vec<i64>, String), String> {
@@ -2785,8 +2800,7 @@ fn main() {
             }
             let need_full = step == 4;
             let row_off = ((n - 1) * vocab * 8) as u64;
-            let last_row: Vec<u8>;
-            if need_full {
+            let last_row: Vec<u8> = if need_full {
                 // B1b-2b② measurement: split the step-4 cost into PCIe readback
                 // vs CPU digest (the digest hashes ALL n x vocab rows — protocol
                 // face; if it dominates, the cost is CPU hashing, not GPU work).
@@ -2803,13 +2817,13 @@ fn main() {
                     "M8NET step4 readback={rb_ms:.0}ms digest={dg_ms:.0}ms bytes={}",
                     fb.len()
                 );
-                last_row = fb[row_off as usize..row_off as usize + vocab * 8].to_vec();
+                fb[row_off as usize..row_off as usize + vocab * 8].to_vec()
             } else {
-                last_row = readback_range(&device, &queue, &logits_b, row_off, (vocab * 8) as u64);
-            }
+                readback_range(&device, &queue, &logits_b, row_off, (vocab * 8) as u64)
+            };
             if step < 4 {
-                let lg_row: Vec<i64> = last_row.chunks_exact(8)
-                    .map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect();
+                let lg_row: Vec<i64> = last_row.as_chunks::<8>().0.iter()
+                    .map(|c| i64::from_le_bytes(*c)).collect();
                 let draw_u = u64::from_le_bytes(dr[step * 8..step * 8 + 8].try_into().unwrap());
                 let tok = sampler(&lg_row, draw_u, Some(t_mul), Some(t_shift), Some(top_k), None,
                                   act_q, big_q, log2e_v, &chain);
@@ -2907,16 +2921,7 @@ fn main() {
     // serve a verify job; an inline blocking read would self-deadlock on
     // the 30s read timeout (observed live: every hit logged accept-unknown
     // and the mined-block bookkeeping never ran).
-    let mut pending_hit: Option<
-        (
-            u64,
-            String,
-            u64,
-            f64,
-            Vec<i64>,
-            std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
-        ),
-    > = None;
+    let mut pending_hit: Option<InFlightHit> = None;
     // pool-relayed hit in flight (S2-b §2, ruling five): (height, local hash,
     // nonce, unit_ms, toks, submitted_at). The ack comes back as {"hit": …}
     // on the pool connection and is consumed at the loop top; a 60s silence
@@ -3070,7 +3075,7 @@ fn main() {
                     hh.update(tag.as_bytes());
                     hh.update(b"|int64|(4,)|");
                     for t in &toks {
-                        hh.update(&t.to_le_bytes());
+                        hh.update(t.to_le_bytes());
                     }
                     hh.update(b";");
                     hexs(&hh.finalize())
@@ -3325,7 +3330,7 @@ fn main() {
                     hh.update(tag.as_bytes());
                     hh.update(b"|int64|(4,)|");
                     for t in &toks {
-                        hh.update(&t.to_le_bytes());
+                        hh.update(t.to_le_bytes());
                     }
                     hh.update(b";");
                     hexs(&hh.finalize())
@@ -3620,10 +3625,7 @@ fn main() {
         let tpl_seals = seal_queue.first().map(|c| c.0.clone()).unwrap_or_default();
         let tpl_req = serde_json::json!({"template": {"miner": hexs(&miner_addr),
             "seals": tpl_seals}});
-        let got_tpl: Result<
-            (u64, String, u8, Option<[u8; 32]>, Vec<tnet_core::v03::TxV03>, Vec<tnet_core::v03::SealV03>, Vec<String>, Vec<tnet_core::v03::VouchV03>, Vec<String>, Option<u64>, Option<u64>),
-            String,
-        > = (|| {
+        let got_tpl: Result<TemplateOffer, String> = (|| {
             let s = std::net::TcpStream::connect(&node_rpc).map_err(|e| format!("connect: {e}"))?;
             s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .map_err(|e| format!("set_read_timeout: {e}"))?;
@@ -3832,7 +3834,7 @@ fn main() {
                         miner: miner_addr,
                         state_root: tsr,
                         base_fee: fee_base,
-                        fee_burned: fee_burned,
+                        fee_burned,
                     },
                     ttxs,
                     tseals,
@@ -4052,7 +4054,7 @@ fn main() {
             hh.update(b"(4,)");
             hh.update(b"|");
             for t in &toks {
-                hh.update(&t.to_le_bytes());
+                hh.update(t.to_le_bytes());
             }
             hh.update(b";");
             hh.finalize().iter().map(|b| format!("{b:02x}")).collect()
@@ -4247,6 +4249,30 @@ fn require_template_bits(tbits: u8) -> u8 {
     tbits
 }
 
+// 34zP97: named aliases for the two wide protocol tuple types (clippy
+// type_complexity; layout and semantics unchanged).
+type InFlightHit = (
+    u64,
+    String,
+    u64,
+    f64,
+    Vec<i64>,
+    std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
+);
+type TemplateOffer = (
+    u64,
+    String,
+    u8,
+    Option<[u8; 32]>,
+    Vec<tnet_core::v03::TxV03>,
+    Vec<tnet_core::v03::SealV03>,
+    Vec<String>,
+    Vec<tnet_core::v03::VouchV03>,
+    Vec<String>,
+    Option<u64>,
+    Option<u64>,
+);
+
 /// Epoch-1 interim window (S2-a pin 8, bits three-site fix ②): with no
 /// template, mining on the genesis START_BITS floor is only allowed while
 /// the tip is strictly inside the first retarget horizon (h < EPOCH2_BLOCKS)
@@ -4254,7 +4280,7 @@ fn require_template_bits(tbits: u8) -> u8 {
 /// the round is refused loudly — the chain's difficulty is unknown without
 /// a template, and guessing it mines the wrong chain.
 fn interim_path_allowed(h: u64) -> bool {
-    h < tnet_core::EPOCH2_BLOCKS && h % 50 != 0
+    h < tnet_core::EPOCH2_BLOCKS && !h.is_multiple_of(50)
 }
 
 /// Share/hit dual-target discriminator (Stage 2 §5; S2-a lands the pure
@@ -4885,7 +4911,7 @@ fn build_seal_hex_range(
 /// only forgoes escrow that burns recoverably after the window; an
 /// over-count costs the whole stake. Returns (excluded, corrected).
 fn merge_chain_pairs(
-    mined: &mut Vec<(u64, String)>,
+    mined: &mut [(u64, String)],
     pairs: &[serde_json::Value],
     corrected: &mut usize,
     excluded: &mut usize,
@@ -4920,7 +4946,7 @@ fn merge_chain_pairs(
 fn rebuild_mined_from_chain(
     node_rpc: &str,
     miner_addr: &[u8; 33],
-    mined: &mut Vec<(u64, String)>,
+    mined: &mut [(u64, String)],
 ) -> Result<(usize, usize), String> {
     let q = |msg: &str| -> Result<serde_json::Value, String> {
         use std::io::{BufRead as _, Write as _};
@@ -5241,6 +5267,11 @@ mod bits_fix_tests {
 // ---- S2-b pins (loop-side core faces; pin 10 = the live GPU smoke, its
 // evidence archived in the tech-verification logs) ---------------------------
 mod pool_client_pins {
+    // 34zP97: the plain (non-test) build strips the #[test] bodies before
+    // resolution, so this glob looks unused to the plain-face lint; the test
+    // face resolves its super items through it (deleting it breaks the
+    // cargo-test compile with E0425 on the pin helpers).
+    #[allow(unused_imports)]
     use super::*;
 
     /// Pin 5 (miner side, dispatcher pin): the margin is frozen at the
