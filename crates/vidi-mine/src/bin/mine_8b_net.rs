@@ -5012,7 +5012,7 @@ mod seal_memory_tests {
     use super::*;
 
     fn hex64(b: u8) -> String {
-        std::iter::repeat(format!("{:02x}", b)).take(32).collect()
+        format!("{:02x}", b).repeat(32)
     }
 
     fn pair(h: u64, b: u8) -> serde_json::Value {
@@ -5275,9 +5275,9 @@ mod bits_fix_tests {
     fn retargeted_template_tests_at_its_own_bits() {
         // 8 leading zero bits: passes bits<=8, fails bits=12
         let eight = "00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-        assert_eq!(classify_attempt(eight, 12, None).0, false);
-        assert_eq!(classify_attempt(eight, 8, None).0, true);
-        assert_eq!(classify_attempt(eight, 4, None).0, true);
+        assert!(!classify_attempt(eight, 12, None).0);
+        assert!(classify_attempt(eight, 8, None).0);
+        assert!(classify_attempt(eight, 4, None).0);
     }
 }
 
@@ -5368,7 +5368,6 @@ mod pool_client_pins {
     #[test]
     fn pool_share_target_stays_inside_the_hit_band() {
         let three = "1fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-        let four = "0fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
         // hostile pool says 9 > tbits 4: clamped INTO the hit band — the
         // share test follows the hit difficulty, so 3-zero work no longer
         // credits (it was never going to be judged a share there)
