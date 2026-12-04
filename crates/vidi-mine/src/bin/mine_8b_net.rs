@@ -4745,10 +4745,23 @@ fn tip_hash_is(node_rpc: &str, hash_hex: &str) -> bool {
     .unwrap_or(false)
 }
 
+// 34zP97b (ruling #10): the tip hash is NODE-CONTROLLED input — a malformed
+// (odd-length, non-hex, wrong-size) answer used to panic the miner at three
+// points below (slice, radix decode, copy_from_slice). All three now die
+// typed and loud instead; the honest path is byte-identical.
 fn prev_hex_bytes(s: &str) -> Vec<u8> {
+    if !s.len().is_multiple_of(2) {
+        eprintln!("M8NET FATAL: tip hash hex has odd length {}", s.len());
+        std::process::exit(1);
+    }
     (0..s.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .map(|i| {
+            u8::from_str_radix(&s[i..i + 2], 16).unwrap_or_else(|e| {
+                eprintln!("M8NET FATAL: tip hash hex decode failed at byte {i}: {e}");
+                std::process::exit(1);
+            })
+        })
         .collect()
 }
 
@@ -4756,6 +4769,10 @@ fn prev_hex_bytes(s: &str) -> Vec<u8> {
 fn prev32(s: &str) -> [u8; 32] {
     let v = prev_hex_bytes(s);
     let mut a = [0u8; 32];
+    if v.len() != 32 {
+        eprintln!("M8NET FATAL: tip hash hex is {} bytes, want 32", v.len());
+        std::process::exit(1);
+    }
     a.copy_from_slice(&v);
     a
 }
