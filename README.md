@@ -62,6 +62,16 @@ never hard-kill a GPU process.
 | `TN_POOL_ADDR` | pool endpoint `host:port` — set it to mine into a pool: shares, hits, spot-check answers and settlement forwarding are handled for you; unset = solo (the loop is byte-identical with the pre-pool behavior) |
 | `TN_POOL_WALLET` | the pool's wallet address your settled coinbases auto-forward to (the signed commitment rides in the pool hello; needs settlement enabled on the pool side — if the commitment is refused, the miner retries without it and stays on solo accounting, loudly) |
 | `TN_VERIFY_HEARTBEAT` | stream `{"vrb"}` progress frames during verify recompute (off by default; the node re-arms its quiet window on each frame) |
+| `TN_BACKEND` | compute backend: `wgsl` (reference, any vendor) / `cuda` (NVIDIA performance core) / `auto` (default: cuda when usable, wgsl otherwise) — the `--backend` flag sets the same thing |
+| `TN_SEAL_TRIGGER` | trigger a seal attempt every N won blocks (default 16) |
+| `TN_SEAL_REBUILD` | set to `0` to disable the post-seal fixture rebuild |
+| `TN_HIT_SUBMIT_ATTEMPTS` | hit-submit retry budget per hit, 1..=5 (default 3) |
+| `TN_HIT_REPLY_QUIET_S` | seconds a hit reply may stay quiet before the attempt counts as dead (default 8) |
+
+Flags: `--print-pk` prints the miner public key and exits; `--backend wgsl|cuda|auto`
+overrides the compute backend (same face as `TN_BACKEND`). Internal debug doors
+`TN_B2C_TRACE` / `TN_B2C_DUMP_L1` exist in the binary but are not operator knobs —
+they dump seal internals for troubleshooting only.
 
 ## Layout
 
