@@ -748,6 +748,18 @@
     let mut n_hit: u64 = 0;
     let mut t_win = std::time::Instant::now();
     let mut n_win: u64 = 0;
+    // 34zP169: liveness heartbeat interval (env-tunable for short tests;
+    // default 300s = the recommended five minutes). The stats line below
+    // hangs AFTER a completed mining round, so a healthy miner whose node
+    // is down (3s retry ring) or whose hit is in flight (500ms poll) can
+    // sit silent for many minutes — and its log mtime then lies about
+    // liveness (the 12-05 incident read a 19h-frozen mtime as a dead
+    // miner). The heartbeat prints at the loop TOP instead, on every path.
+    let alive_secs: u64 = std::env::var("M8NET_ALIVE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let mut t_alive = std::time::Instant::now();
 
     // C3/C4 state: persisted seal-candidate memory (helpers below). A restart
     // restores "which blocks I mined" from disk; the sealed frontier moves
@@ -831,6 +843,19 @@
     let mut pool_hit_ack: Option<serde_json::Value> = None;
 
     loop {
+        // 34zP169: liveness heartbeat at the loop top — the node-down retry
+        // ring, the hit-in-flight poll and the normal round all pass here,
+        // so the log always moves and `M8NET alive` is externally
+        // observable liveness (see the declaration above for why the
+        // stats line alone cannot do this).
+        if t_alive.elapsed().as_secs() >= alive_secs {
+            println!(
+                "M8NET alive tip={} hits={n_hit}",
+                tip.as_ref().map(|(th, _)| *th).unwrap_or(0)
+            );
+            let _ = std::io::stdout().flush();
+            t_alive = std::time::Instant::now();
+        }
         // consume a hit answer if the background submitter finished one
         if let Some((ph, pbh, pnonce, punit_ms, ptoks, rx)) = &mut pending_hit {
             match rx.try_recv() {
@@ -2009,6 +2034,11 @@
                 ups,
                 ups * 3600.0
             );
+            // 34zP169: explicit flush on the periodic face (std's Stdout is
+            // already line-buffered even under redirection, so this is a
+            // belt-and-suspenders pin, not a fix — the real fix is the
+            // heartbeat above covering the silent paths).
+            let _ = std::io::stdout().flush();
             t_win = std::time::Instant::now();
             n_win = 0;
         }

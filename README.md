@@ -62,6 +62,7 @@ never hard-kill a GPU process.
 | `TN_POOL_ADDR` | pool endpoint `host:port` — set it to mine into a pool: shares, hits, spot-check answers and settlement forwarding are handled for you; unset = solo (the loop is byte-identical with the pre-pool behavior) |
 | `TN_POOL_WALLET` | the pool's wallet address your settled coinbases auto-forward to (the signed commitment rides in the pool hello; needs settlement enabled on the pool side — if the commitment is refused, the miner retries without it and stays on solo accounting, loudly) |
 | `TN_VERIFY_HEARTBEAT` | stream `{"vrb"}` progress frames during verify recompute (off by default; the node re-arms its quiet window on each frame) |
+| `M8NET_ALIVE_SECS` | liveness-heartbeat interval in seconds (default `300`): every interval the miner prints `M8NET alive tip=<h> hits=<n>` at the top of its loop — including while the node is unreachable or a hit is in flight, the paths the 60s stats line cannot reach — so the log mtime always reflects liveness |
 | `TN_BACKEND` | compute backend: `wgsl` (reference, any vendor) / `cuda` (NVIDIA performance core) / `auto` (default: cuda when usable, wgsl otherwise) — the `--backend` flag sets the same thing |
 | `TN_SEAL_TRIGGER` | trigger a seal attempt every N won blocks (default 16) |
 | `TN_SEAL_REBUILD` | set to `0` to disable the post-seal fixture rebuild |
