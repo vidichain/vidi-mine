@@ -385,46 +385,11 @@
     // behavior; cuda is an explicit requirement (startup KAT gate, NO silent
     // fallback); auto is the only spelling allowed to fall back to wgsl (with
     // a loud WARN). Sampling/RNG/digests stay on the shared CPU path.
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    enum Backend { Wgsl, Cuda, Auto }
-    let flag_backend: Option<Backend> = {
-        let mut it = std::env::args().skip(1);
-        let mut picked: Option<Backend> = None;
-        while let Some(a) = it.next() {
-            match a.as_str() {
-                "--backend" => {
-                    let v = it.next().unwrap_or_default();
-                    picked = Some(match v.as_str() {
-                        "wgsl" => Backend::Wgsl,
-                        "cuda" => Backend::Cuda,
-                        "auto" => Backend::Auto,
-                        other => {
-                            eprintln!("M8NET FATAL: --backend expects wgsl|cuda|auto, got {other:?}");
-                            std::process::exit(2);
-                        }
-                    });
-                }
-                x => {
-                    eprintln!("M8NET FATAL: unknown argument {x} (supported: --backend wgsl|cuda|auto)");
-                    std::process::exit(2);
-                }
-            }
-        }
-        if picked.is_none() {
-            if let Ok(v) = std::env::var("TN_BACKEND") {
-                picked = Some(match v.as_str() {
-                    "wgsl" => Backend::Wgsl,
-                    "cuda" => Backend::Cuda,
-                    "auto" => Backend::Auto,
-                    other => {
-                        eprintln!("M8NET FATAL: TN_BACKEND expects wgsl|cuda|auto, got {other:?}");
-                        std::process::exit(2);
-                    }
-                });
-            }
-        }
-        picked
-    };
+    // 34zP148: the ARG PARSE itself moved to the head of main() (generator
+    // injection, right after the --print-pk face, BEFORE pack/model/GPU-stack
+    // init) so an unknown argument is judged in milliseconds instead of after
+    // the whole stack has been brought up. Same faces, same exit code (2);
+    // `flag_backend` is computed there and consumed below.
     #[cfg(feature = "cuda")]
     {
         // G19 Phase 1 right-sizing (measurement-driven, 2026-11-30): the WGSL

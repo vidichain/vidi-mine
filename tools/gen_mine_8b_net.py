@@ -163,7 +163,62 @@ def main() -> None:
     }
 """
     assert out.count("fn main() {\n") == 1, "print-pk injection anchor must be unique"
-    out = out.replace("fn main() {\n", "fn main() {\n" + PRINT_PK_BLOCK, 1)
+    # 34zP148: argument parsing is hoisted to the head of main(), right after
+    # the --print-pk face and BEFORE pack/model/GPU-stack init — an unknown
+    # argument is judged in milliseconds instead of after the manifest, the
+    # gains and the whole wgpu pipeline have been brought up. Same faces, same
+    # exit code (2), same --backend/TN_BACKEND semantics; only the timing
+    # moved. The tail's former late parse block was retired with this
+    # injection (same post-assembly mechanism as the print-pk block above).
+    BACKEND_ARGS_BLOCK = """    // 34zP148: argument parsing is hoisted BEFORE pack/model/GPU-stack
+    // initialization — an unknown argument is judged in milliseconds, not
+    // after the manifest, the gains and the whole wgpu pipeline have been
+    // brought up. Same faces, same exit code (2), same --backend/TN_BACKEND
+    // semantics; only the timing moved.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Backend { Wgsl, Cuda, Auto }
+    let flag_backend: Option<Backend> = {
+        let mut it = std::env::args().skip(1);
+        let mut picked: Option<Backend> = None;
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--backend" => {
+                    let v = it.next().unwrap_or_default();
+                    picked = Some(match v.as_str() {
+                        "wgsl" => Backend::Wgsl,
+                        "cuda" => Backend::Cuda,
+                        "auto" => Backend::Auto,
+                        other => {
+                            eprintln!("M8NET FATAL: --backend expects wgsl|cuda|auto, got {other:?}");
+                            std::process::exit(2);
+                        }
+                    });
+                }
+                x => {
+                    eprintln!("M8NET FATAL: unknown argument {x} (supported: --backend wgsl|cuda|auto)");
+                    std::process::exit(2);
+                }
+            }
+        }
+        if picked.is_none() {
+            if let Ok(v) = std::env::var("TN_BACKEND") {
+                picked = Some(match v.as_str() {
+                    "wgsl" => Backend::Wgsl,
+                    "cuda" => Backend::Cuda,
+                    "auto" => Backend::Auto,
+                    other => {
+                        eprintln!("M8NET FATAL: TN_BACKEND expects wgsl|cuda|auto, got {other:?}");
+                        std::process::exit(2);
+                    }
+                });
+            }
+        }
+        picked
+    };
+"""
+    out = out.replace(
+        "fn main() {\n", "fn main() {\n" + PRINT_PK_BLOCK + BACKEND_ARGS_BLOCK, 1
+    )
     # 221 no-ReBAR compatibility rewrite (net clone only; frozen base untouched):
     # mapped_at_creation on huge buffers needs resizable-BAR headroom (221 = BAR
     # 256MB), so staging is driven with explicit MAP_WRITE staging + queue writes;
