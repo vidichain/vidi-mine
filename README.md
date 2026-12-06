@@ -9,7 +9,8 @@ the chain rules in [`vidi-node/`](../vidi-node/).
 ## How it works
 
 Each mining unit: derive a seed from (prev hash, miner id, nonce, height) →
-PCG64 prompt → deterministic int8 forward pass (5 tokens) → draws + digests
+PCG64 prompt → deterministic int8 forward pass (5 forward steps, 4 committed
+tokens) → draws + digests
 → difficulty target check. On a hit, the miner assembles and signs a block
 (ML-DSA-87) and submits it to the node (submit-confirm settlement). The same
 binary also serves a GPU full-recompute verify RPC, so nodes can ask this
@@ -67,7 +68,7 @@ never hard-kill a GPU process.
 | `TN_SEAL_TRIGGER` | trigger a seal attempt every N won blocks (default 16) |
 | `TN_SEAL_REBUILD` | set to `0` to disable the post-seal fixture rebuild |
 | `TN_HIT_SUBMIT_ATTEMPTS` | hit-submit retry budget per hit, 1..=5 (default 3) |
-| `TN_HIT_REPLY_QUIET_S` | seconds a hit reply may stay quiet before the attempt counts as dead (default 8) |
+| `TN_HIT_REPLY_QUIET_S` | seconds a hit reply may stay quiet before the attempt counts as dead (default 12) |
 
 Flags: `--print-pk` prints the miner public key and exits; `--backend wgsl|cuda|auto`
 overrides the compute backend (same face as `TN_BACKEND`). Internal debug doors
