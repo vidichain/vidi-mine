@@ -2191,7 +2191,7 @@ fn main() {
             .and_then(|x| x.as_u64())
     }
 
-    // v0.2: miner key (TN_KEY -> 4896B private-key file; generated automatically if missing)
+    // miner key, the same face since v0.2 (TN_KEY -> 4896B private-key file; generated automatically if missing)
     let key_path = std::path::PathBuf::from(
         std::env::var("TN_KEY").unwrap_or_else(|_| "miner.key".into()),
     );
