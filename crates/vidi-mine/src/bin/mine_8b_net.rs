@@ -2005,7 +2005,7 @@ fn main() {
     let mut x0_bytes: Vec<u8> = Vec::with_capacity(max_n * h_dim * 8);
     let embed_x0 = |seq_ids: &[i64], out: &mut Vec<u8>| {
         out.clear();
-        // p0-8b embed = per-tensor quantization (CLAUDE.md convention): s.bin is a single scalar; 0.6B per-row would be a per-row table
+        // p0-8b embed = per-tensor quantization: s.bin is a single scalar; 0.6B per-row would be a per-row table
         for &sid in seq_ids.iter() {
             let row = sid as usize;
             let s_row = if s_emb.len() == 1 { s_emb[0] } else { s_emb[row] };
