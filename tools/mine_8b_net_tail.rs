@@ -68,12 +68,11 @@
     /// fee fields; the template face is the primary source (same-lock, no
     /// tip race).
     fn status_base_fee_next(node_rpc: &str) -> Option<u64> {
-        let s = std::net::TcpStream::connect(node_rpc).ok()?;
-        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        let mut link = dial_node(node_rpc, None).ok()?;
+        link.set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .ok()?;
-        let mut w = &s;
-        w.write_all(b"{\"status\": null}\n").ok()?;
-        let mut r = std::io::BufReader::new(s);
+        link.write_all(b"{\"status\": null}\n").ok()?;
+        let mut r = std::io::BufReader::new(link);
         let mut line = String::new();
         r.read_line(&mut line).ok()?;
         let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
@@ -225,6 +224,10 @@
     };
 
     let node_rpc = std::env::var("TN_NODE_RPC").unwrap_or_else(|_| "127.0.0.1:9111".into());
+    // E6 RPC TLS: warm the node-RPC TLS face at boot — a misconfigured
+    // TN_NODE_TLS/TN_NODE_PIN exits in milliseconds, not mid-round. dial_node
+    // consults the same face per connection (TLS off = historical plaintext).
+    node_tls_face();
     let miner_rpc_listen =
         std::env::var("TN_MINER_RPC").unwrap_or_else(|_| "127.0.0.1:9121".into());
     let miner_hex: String = miner_hex32.clone();
@@ -1312,19 +1315,13 @@
             // unreachable branch below and stall the control plane exactly when
             // the node is restarting (2026-11-30 stall family). Resolution
             // failure shares the silent node-down semantics.
-            let addr = std::net::ToSocketAddrs::to_socket_addrs(&node_rpc)
-                .ok()
-                .and_then(|mut i| i.next());
-            let s = match addr
-                .map(|a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(3)))
-            {
-                Some(Ok(s)) => s,
-                _ => return None, // node down/loading: the normal case, silent
+            let Ok(mut link) = dial_node(&node_rpc, Some(std::time::Duration::from_secs(3)))
+            else {
+                return None; // node down/loading: the normal case, silent
             };
-            poll_step!("set_read_timeout", s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok());
-            let mut w = &s;
-            poll_step!("send", w.write_all(b"{\"tip\":null}\n").ok());
-            let mut r = std::io::BufReader::new(s);
+            poll_step!("set_read_timeout", link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok());
+            poll_step!("send", link.write_all(b"{\"tip\":null}\n").ok());
+            let mut r = std::io::BufReader::new(link);
             poll_step!("read", r.read_line(&mut line).ok());
             let v: serde_json::Value = poll_step!("json", serde_json::from_str(line.trim()).ok());
             let t = poll_step!("tip key", v.get("tip"));
@@ -1551,12 +1548,13 @@
         let tpl_req = serde_json::json!({"template": {"miner": hexs(&miner_addr),
             "seals": tpl_seals}});
         let got_tpl: Result<TemplateOffer, String> = (|| {
-            let s = std::net::TcpStream::connect(&node_rpc).map_err(|e| format!("connect: {e}"))?;
-            s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            let mut link =
+                dial_node(&node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+            link.set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .map_err(|e| format!("set_read_timeout: {e}"))?;
-            let mut w = &s;
-            w.write_all(format!("{tpl_req}\n").as_bytes()).map_err(|e| format!("send: {e}"))?;
-            let mut r = std::io::BufReader::new(s);
+            link.write_all(format!("{tpl_req}\n").as_bytes())
+                .map_err(|e| format!("send: {e}"))?;
+            let mut r = std::io::BufReader::new(link);
             let mut line = String::new();
             r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
             let v: serde_json::Value =
@@ -1823,14 +1821,12 @@
                             }
                         };
                     }
-                    let s = match std::net::TcpStream::connect(&node_rpc) {
-                        Ok(s) => s,
-                        Err(_) => return None, // node down/loading: normal, silent
+                    let Ok(mut link) = dial_node(&node_rpc, None) else {
+                        return None; // node down/loading: normal, silent
                     };
-                    pool_step!("set_read_timeout", s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok());
-                    let mut w = &s;
-                    pool_step!("send", w.write_all(b"{\"pool\":null}\n").ok());
-                    let mut r = std::io::BufReader::new(s);
+                    pool_step!("set_read_timeout", link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok());
+                    pool_step!("send", link.write_all(b"{\"pool\":null}\n").ok());
+                    let mut r = std::io::BufReader::new(link);
                     pool_step!("read", r.read_line(&mut line).ok());
                     let v: serde_json::Value = pool_step!("json", serde_json::from_str(line.trim()).ok());
                     let p = pool_step!("pool key", v.get("pool"));
@@ -2475,14 +2471,137 @@ fn pool_connect(
 
 /// The node's acct face for one address: (balance, nonce) — the fwd
 /// liquidity mirror and the tx nonce read from the same face the pool uses.
+// ---- E6 RPC TLS (34zW35 C4/C5): the node-RPC dial face --------------------
+// The miner dials the node RPC plane through the node's OWN transport module
+// (path-included by the generator: `mod tls` in the assembled product) — the
+// same pinned client the faucet and the light client run, no second
+// implementation. Opt-in via TN_NODE_TLS=1; pins via TN_NODE_PIN (comma-
+// separated sha256-cert-DER first-16-hex fingerprints, the Q5 pin form). With
+// TLS off (default) every dial is the historical plaintext connect — the
+// transition window keeps both faces alive until T3.
+
+/// The node-RPC TLS client face, initialized once from the environment at the
+/// first dial (the boot face in main warms it so a misconfig exits in
+/// milliseconds instead of mid-round). Empty pins fall through the Q1 policy
+/// inside client_face: warn-allow on the testnet identity, refuse on mainnet.
+fn node_tls_face() -> &'static Option<std::sync::Arc<rustls::ClientConfig>> {
+    static FACE: std::sync::OnceLock<Option<std::sync::Arc<rustls::ClientConfig>>> =
+        std::sync::OnceLock::new();
+    FACE.get_or_init(|| {
+        match std::env::var("TN_NODE_TLS").unwrap_or_default().as_str() {
+            "" => return None,
+            "1" | "true" => {}
+            other => {
+                eprintln!("M8NET FATAL: TN_NODE_TLS expects unset|1|true, got {other:?}");
+                std::process::exit(2);
+            }
+        }
+        let pins: Vec<String> = std::env::var("TN_NODE_PIN")
+            .unwrap_or_default()
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        // Q1 three-state lives in the transport module (client_face) — the
+        // miner reuses it verbatim rather than re-deciding locally.
+        let face = tls::client_face(&pins, "vidi/test");
+        match face {
+            Ok(f) => {
+                if pins.is_empty() {
+                    eprintln!(
+                        "M8NET warn: TN_NODE_TLS=1 with empty TN_NODE_PIN — dialing unpinned (testnet warn-allow)"
+                    );
+                }
+                println!("M8NET node rpc plane: TLS 1.3 (pins={})", pins.len());
+                Some(f.config)
+            }
+            Err(e) => {
+                eprintln!("M8NET FATAL: TN_NODE_TLS client face refused: {e}");
+                std::process::exit(2);
+            }
+        }
+    })
+}
+
+/// One node-RPC connection: plain TCP with TLS off, pinned TLS 1.3 with the
+/// face on (handshake refusal = a typed Err, never a plaintext fallback).
+/// `connect_timeout = Some(t)` bounds DNS+SYN the way the tip poll's 34zR1
+/// lane does; `None` keeps the OS-default connect semantics.
+fn dial_node(
+    node_rpc: &str,
+    connect_timeout: Option<std::time::Duration>,
+) -> Result<NodeLink, String> {
+    let sock = match connect_timeout {
+        None => std::net::TcpStream::connect(node_rpc),
+        Some(t) => {
+            let addr = std::net::ToSocketAddrs::to_socket_addrs(node_rpc)
+                .map_err(|e| format!("resolve: {e}"))
+                .and_then(|mut i| {
+                    i.next()
+                        .ok_or_else(|| "resolve: no address".to_string())
+                })?;
+            std::net::TcpStream::connect_timeout(&addr, t)
+        }
+    }
+    .map_err(|e| e.to_string())?;
+    match node_tls_face() {
+        Some(cfg) => tls::client_handshake(sock, cfg)
+            .map(NodeLink::Tls)
+            .map_err(|e| format!("tls handshake: {e}")),
+        None => Ok(NodeLink::Plain(sock)),
+    }
+}
+
+/// The reader/writer half of one node-RPC connection. `Read`/`Write` are
+/// implemented for the owned link, so a dial site keeps the historical shape:
+/// write the request, move the link into a BufReader for the reply line.
+enum NodeLink {
+    Plain(std::net::TcpStream),
+    // rustls::StreamOwned named at the rustls root (the transport module's own
+    // import of it is private — the public type is identical).
+    Tls(rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>),
+}
+
+impl NodeLink {
+    fn set_read_timeout(&self, d: Option<std::time::Duration>) -> std::io::Result<()> {
+        match self {
+            NodeLink::Plain(s) => s.set_read_timeout(d),
+            NodeLink::Tls(s) => s.sock.set_read_timeout(d),
+        }
+    }
+}
+
+impl std::io::Read for NodeLink {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            NodeLink::Plain(s) => s.read(buf),
+            NodeLink::Tls(s) => std::io::Read::read(s, buf),
+        }
+    }
+}
+
+impl std::io::Write for NodeLink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            NodeLink::Plain(s) => s.write(buf),
+            NodeLink::Tls(s) => std::io::Write::write(s, buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            NodeLink::Plain(s) => s.flush(),
+            NodeLink::Tls(s) => std::io::Write::flush(s),
+        }
+    }
+}
+
 fn node_acct_face(node_rpc: &str, addr_hex66: &str) -> Option<(u64, u64)> {
     use std::io::{BufRead as _, Write as _};
-    let s = std::net::TcpStream::connect(node_rpc).ok()?;
-    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
-    let mut w = &s;
-    w.write_all(format!("{{\"acct\":{{\"a\":\"{addr_hex66}\"}}}}\n").as_bytes())
+    let mut link = dial_node(node_rpc, None).ok()?;
+    link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+    link.write_all(format!("{{\"acct\":{{\"a\":\"{addr_hex66}\"}}}}\n").as_bytes())
         .ok()?;
-    let mut r = std::io::BufReader::new(s);
+    let mut r = std::io::BufReader::new(link);
     let mut line = String::new();
     r.read_line(&mut line).ok()?;
     let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
@@ -2497,11 +2616,10 @@ fn node_acct_face(node_rpc: &str, addr_hex66: &str) -> Option<(u64, u64)> {
 /// same request the pool's payout batch and the sdk examples use.
 fn node_status_face(node_rpc: &str) -> Option<serde_json::Value> {
     use std::io::{BufRead as _, Write as _};
-    let s = std::net::TcpStream::connect(node_rpc).ok()?;
-    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
-    let mut w = &s;
-    w.write_all(b"{\"status\":null}\n").ok()?;
-    let mut r = std::io::BufReader::new(s);
+    let mut link = dial_node(node_rpc, None).ok()?;
+    link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+    link.write_all(b"{\"status\":null}\n").ok()?;
+    let mut r = std::io::BufReader::new(link);
     let mut line = String::new();
     r.read_line(&mut line).ok()?;
     serde_json::from_str(line.trim()).ok()
@@ -2551,13 +2669,12 @@ fn fwd_build_and_submit(
     let face = tnet_core::v03::encode_tx_v03(&tx).map_err(|e| e.to_string())?;
     // submit (the pool's submit_payout face: a duplicate ack is success —
     // the tx is already on chain, which is all the forward needs)
-    let s = std::net::TcpStream::connect(node_rpc).map_err(|e| format!("connect: {e}"))?;
-    s.set_read_timeout(Some(std::time::Duration::from_secs(15)))
+    let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+    link.set_read_timeout(Some(std::time::Duration::from_secs(15)))
         .map_err(|e| format!("timeout: {e}"))?;
-    let mut w = &s;
-    w.write_all(format!("{{\"submit\":{{\"tx\":\"{}\"}}}}\n", hexs(&face)).as_bytes())
+    link.write_all(format!("{{\"submit\":{{\"tx\":\"{}\"}}}}\n", hexs(&face)).as_bytes())
         .map_err(|e| format!("send: {e}"))?;
-    let mut r = std::io::BufReader::new(s);
+    let mut r = std::io::BufReader::new(link);
     let mut line = String::new();
     r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
     let v: serde_json::Value =
@@ -2620,13 +2737,12 @@ fn hit_submit_once(
     quiet_secs: u64,
 ) -> Result<serde_json::Value, String> {
     use std::io::{BufRead, Write as _};
-    let s = std::net::TcpStream::connect(node_rpc).map_err(|e| format!("connect: {e}"))?;
-    s.set_read_timeout(Some(std::time::Duration::from_secs(quiet_secs)))
+    let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+    link.set_read_timeout(Some(std::time::Duration::from_secs(quiet_secs)))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
-    let mut w = &s;
-    w.write_all(format!("{req}\n").as_bytes())
+    link.write_all(format!("{req}\n").as_bytes())
         .map_err(|e| format!("send: {e}"))?;
-    let mut r = std::io::BufReader::new(s);
+    let mut r = std::io::BufReader::new(link);
     loop {
         let mut line = String::new();
         let n = r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
@@ -2658,12 +2774,11 @@ fn hit_submit_once(
 fn tip_hash_is(node_rpc: &str, hash_hex: &str) -> bool {
     (|| -> Result<bool, String> {
         use std::io::{BufRead, Write as _};
-        let s = std::net::TcpStream::connect(node_rpc).map_err(|e| format!("connect: {e}"))?;
-        s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+        link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .map_err(|e| e.to_string())?;
-        let mut w = &s;
-        w.write_all(b"{\"tip\":null}\n").map_err(|e| e.to_string())?;
-        let mut r = std::io::BufReader::new(s);
+        link.write_all(b"{\"tip\":null}\n").map_err(|e| e.to_string())?;
+        let mut r = std::io::BufReader::new(link);
         let mut line = String::new();
         r.read_line(&mut line).map_err(|e| e.to_string())?;
         let v: serde_json::Value = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
@@ -2897,13 +3012,12 @@ fn rebuild_mined_from_chain(
 ) -> Result<(usize, usize), String> {
     let q = |msg: &str| -> Result<serde_json::Value, String> {
         use std::io::{BufRead as _, Write as _};
-        let s = std::net::TcpStream::connect(node_rpc).map_err(|e| format!("connect: {e}"))?;
-        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+        link.set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .map_err(|e| format!("set_read_timeout: {e}"))?;
-        let mut w = &s;
-        w.write_all(format!("{msg}\n").as_bytes())
+        link.write_all(format!("{msg}\n").as_bytes())
             .map_err(|e| format!("send: {e}"))?;
-        let mut r = std::io::BufReader::new(s);
+        let mut r = std::io::BufReader::new(link);
         let mut line = String::new();
         r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
         serde_json::from_str::<serde_json::Value>(line.trim())
@@ -3324,5 +3438,71 @@ mod pool_client_pins {
         assert_eq!(DOM_POOL_FWD_COMMIT, &b"vidi/pool/v0.4/fwdcommit"[..]);
         assert_eq!(DOM_POOL_SPOTCHECK, &b"vidi/pool/v0.4/spotcheck"[..]);
         assert_eq!(FWD_FEE_MARGIN, 2_000_000u64);
+    }
+}
+
+#[cfg(test)]
+mod node_dial_tls_tests {
+    use super::*;
+    use std::io::{BufRead as _, Write as _};
+
+    /// E6 RPC TLS (34zW35 C4): the miner's node-RPC dial face proven
+    /// end-to-end — a real rustls server (the transport module's own
+    /// server_face, the same face the node runs) accepts, and dial_node
+    /// connects, pins, and roundtrips a JSON line through the NodeLink
+    /// (the Read/Write plumbing every dial site rides). The handshake and
+    /// pin-refusal faces themselves are module-proven by tnet-node's
+    /// rpc_tls_tests (the same client_handshake); this proves the miner's
+    /// own plumbing with the same module on both ends. The process-global
+    /// TLS face is latched ON for this binary's whole test pass; the
+    /// plaintext dial face keeps its production proof (the historical
+    /// TcpStream::connect path, unchanged).
+    #[test]
+    fn dial_node_tls_roundtrip_through_pinned_link() {
+        let dir = std::env::temp_dir().join(format!(
+            "m8net-tls-dial-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("tls dial test dir");
+        let face = tls::server_face(&dir).expect("tls: server face");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("tls: bind");
+        let addr = listener.local_addr().expect("tls: local addr").to_string();
+
+        // the server side: accept one conn, read one request line, answer one
+        let server_cfg = face.config.clone();
+        let peer = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().expect("tls: accept");
+            let mut s = tls::server_handshake(sock, &server_cfg).expect("tls: server handshake");
+            let mut line = String::new();
+            std::io::BufReader::new(&mut s)
+                .read_line(&mut line)
+                .expect("tls: server read");
+            assert!(
+                line.contains("\"tip\""),
+                "server must read the tip request: {line:?}"
+            );
+            let _ = s.write_all(b"{\"tip\":{\"height\":7,\"hash\":\"ab\"}}\n");
+            let _ = s.flush();
+        });
+
+        // the miner side: env face on, pin = the server cert's fingerprint
+        std::env::set_var("TN_NODE_TLS", "1");
+        std::env::set_var("TN_NODE_PIN", face.fingerprint.clone());
+        let mut link = dial_node(&addr, None).expect("tls: dial_node");
+        link.write_all(b"{\"tip\":null}\n").expect("tls: send");
+        let mut r = std::io::BufReader::new(link);
+        let mut line = String::new();
+        r.read_line(&mut line).expect("tls: read");
+        assert!(
+            line.contains("\"height\":7"),
+            "tip answer must roundtrip through the pinned link: {line:?}"
+        );
+        peer.join().expect("tls: server thread");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

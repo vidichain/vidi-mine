@@ -17,6 +17,11 @@ path = "src/bin/mine_8b_net.rs"
 wgpu = "30.0"
 pollster = "0.3"
 sha2 = "0.10"
+# E6 RPC TLS (34zW35 C4/C5): the miner's node-RPC dial face path-includes the
+# node's transport_tls module, so the TLS stack is pinned to the node's exact
+# versions — one compiled shape everywhere (same pin as vidi-faucet/vidi-light).
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "logging"] }
+rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "pem", "ring"] }
 zeroize = "1"
 getrandom = "0.4"
 serde_json = { version = "1", features = ["float_roundtrip"] }

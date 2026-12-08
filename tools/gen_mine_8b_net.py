@@ -59,7 +59,23 @@ HEADER = """\
 //! selected clones from the opening of main(), domain-string substitutions annotated case
 //! by case in the tail segment, the frozen base itself unmodified. Environment variables:
 //! TN_PACK_DIR / TN_U4DIR / TN_NODE_RPC / TN_MINER_RPC / TN_MINER_ID / TN_KEY /
-//! TN_STOP_FILE.]
+//! TN_STOP_FILE. The node-RPC dial face is TLS-capable: TN_NODE_TLS=1 +
+//! TN_NODE_PIN (comma-separated cert fingerprints) dial the node through the
+//! node's own transport module (path-included before main); unset = plaintext.]
+"""
+
+# E6 RPC TLS (34zW35 C4/C5): the network loop dials the node RPC plane through
+# the node's own transport module — the same pinned client the faucet and the
+# light client run (one implementation, no lookalike). The mod is declared at
+# top level just before main() (the judge-loop segment carries //! docs and
+# use items, so an earlier position would break inner-doc ordering); the
+# dial sites and the TN_NODE_TLS/TN_NODE_PIN face live in the tail segment.
+TLS_MOD_BLOCK = """// E6 RPC TLS: the node-RPC dial face reuses the node's own transport module
+// (path-included; the miner uses the client faces only, hence the allow).
+#[allow(dead_code)]
+#[path = "../../../../../vidi-node/crates/tnet-node/src/transport_tls.rs"]
+mod tls;
+
 """
 
 def main() -> None:
@@ -126,6 +142,11 @@ def main() -> None:
         tail,
     ]
     out = "".join(parts)
+    # E6 RPC TLS mod declaration (top-level, immediately before main(); the
+    # anchor must occur exactly once — the same sentinel discipline as the
+    # print-pk injection below).
+    assert out.count("fn main() {\n") == 1, "tls mod injection anchor must be unique"
+    out = out.replace("fn main() {\n", TLS_MOD_BLOCK + "fn main() {\n", 1)
     # Source-of-truth back-port (dispatcher ruling 2026-11-28, batch 34z-37):
     # the --print-pk ops face was hand-added to the PRODUCT in batch 34z-40
     # (commit 0300390) and the generator was never updated, so re-running the
