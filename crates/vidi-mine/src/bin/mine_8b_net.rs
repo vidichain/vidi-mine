@@ -1578,15 +1578,15 @@ fn main() {
         .map(|v| v.as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: freqs_q: missing or wrong type"); std::process::exit(1); }))
         .collect();
     let chain = sqrt_chain_host();
-    let atan: [i32; 32] = [
-        843314857, 497837829, 263043837, 133525159, 67021687, 33543516, 16775851, 8388437,
-        4194283, 2097149, 1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096,
-        2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1, 0,
-    ];
-    let pi: i64 = 3373259426;
-    let two_pi: i64 = 6746518852;
-    let cgain: i64 = 652032874;
-    let log2e: i64 = 1549082005;
+    // 34zA2 K-1: every non-linear table constant comes from the ONE source
+    // (vidi-kernels-ref/tables.rs); verify_tables below fingerprints them
+    // fail-closed before any of them is uploaded to the device.
+    let atan: [i32; 32] =
+        std::array::from_fn(|i| vidi_kernels_ref::tables::CORDIC_ATAN[i] as i32);
+    let pi: i64 = vidi_kernels_ref::tables::PI;
+    let two_pi: i64 = vidi_kernels_ref::tables::TWO_PI;
+    let cgain: i64 = vidi_kernels_ref::tables::CORDIC_GAIN;
+    let log2e: i64 = vidi_kernels_ref::tables::LOG2E;
     let sqrt_hd = f64::from_bits(u64::from_le_bytes(
         (0..8)
             .map(|i| u8::from_str_radix(&man["sqrt_hd_bits"].as_str().unwrap_or_else(|| { eprintln!("mine_8b: json: sqrt_hd_bits: missing or wrong type"); std::process::exit(1); })[i * 2..i * 2 + 2], 16).unwrap_or_else(|e| { eprintln!("mine_8b: hex parse: {e}"); std::process::exit(1); }))
@@ -1596,8 +1596,22 @@ fn main() {
     ));
 
     // ---- G1 constants gate: sqrt_chain recomputed in Rust == official export (same shape as SMP1 G1)
+    // 34zA2 K-1: the table fingerprint is checked FIRST; a mismatch refuses
+    // to start instead of mining wrong numbers.
+    if let Err(e) = vidi_kernels_ref::tables::verify_tables() {
+        println!("M8-FAIL G1 fx_tables: {e}");
+        std::process::exit(1);
+    }
     if chain != chain_fx {
         println!("M8-FAIL G1 sqrt_chain != fixture official export");
+        std::process::exit(1);
+    }
+    // 34zA2 K-1: the fixture's LOG2E and the table source must agree. Before
+    // the fix this line printed both values but never compared them, so the
+    // GPU softmax (table literal) and the host sampler (fixture value) could
+    // silently diverge inside one run.
+    if log2e_v != log2e {
+        println!("M8-FAIL G1 LOG2E fixture {log2e_v} != tables {log2e}");
         std::process::exit(1);
     }
     println!("M8-G1 constants ACT_Q={act_q} Q={big_q} LOG2E={log2e_v} sqrt_chain==official: true");
