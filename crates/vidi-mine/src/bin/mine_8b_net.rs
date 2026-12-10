@@ -285,12 +285,17 @@ fn q16amax(@builtin(global_invocation_id) gid: vec3<u32>) {
     let T = qprm[0]; let K = qprm[1];
     if (row >= T) { return; }
     let base = row * K;
-    var amax: i32 = 0;
+    var amax: u32 = 0u;
     for (var j: u32 = 0u; j < K; j++) {
-        let a = abs(qin[base + j]);
-        if (a > amax) { amax = a; }
+        // 34zA2 K-2: magnitude in the u32 domain. abs(i32) returns the
+        // negative at INT_MIN and the compare then skips it; the unsigned
+        // two's-complement negation keeps |INT_MIN| = 2^31 exactly.
+        let x = qin[base + j];
+        let ux = bitcast<u32>(x);
+        let m = select(ux, 0u - ux, x < 0);
+        if (m > amax) { amax = m; }
     }
-    atomicMax(&qamax, bitcast<u32>(amax));
+    atomicMax(&qamax, amax);
 }
 
 @group(0) @binding(0) var<storage, read> qqin: array<i32>;
@@ -305,7 +310,9 @@ fn q16quant(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     let NE = qprm2[0];
     if (idx >= NE) { return; }
-    let step: f64 = max(f64(bitcast<i32>(qamax2[0])) / 32767.0, f64(1e-12));
+    // 34zA2 K-2: qamax2 carries the u32 magnitude now; sign-extension via
+    // bitcast<i32> would turn |INT_MIN| into a negative step.
+    let step: f64 = max(f64(qamax2[0]) / 32767.0, f64(1e-12));
     if (idx == 0u) { qstep[0] = step; }
     let step32 = cvt_f64_f32(step);   // builtin f64→f32 truncates; must use the correctly-rounded conversion (trap-1 patch)
     let q32 = div_f32(f32(qqin[idx]), step32);   // IEEE-exact division (double trap: trap-1 + Vulkan FDiv tolerance)
@@ -1025,17 +1032,20 @@ fn softmax2(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id)
     }
 }
 
-var<workgroup> q2red: array<i32, 256>;
+var<workgroup> q2red: array<u32, 256>;
 @compute @workgroup_size(256)
 fn q16amax2(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let row = wid.x;
     let T = qprm[0]; let K = qprm[1];
     if (row >= T) { return; }
     let base = row * K;
-    var amax: i32 = 0;
+    var amax: u32 = 0u;
     for (var j = lid.x; j < K; j += 256u) {
-        let a = abs(qin[base + j]);
-        if (a > amax) { amax = a; }
+        // 34zA2 K-2: same u32 sign-magnitude rule as q16amax — see there.
+        let x = qin[base + j];
+        let ux = bitcast<u32>(x);
+        let m = select(ux, 0u - ux, x < 0);
+        if (m > amax) { amax = m; }
     }
     q2red[lid.x] = amax;
     workgroupBarrier();
@@ -1046,7 +1056,7 @@ fn q16amax2(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id)
         workgroupBarrier();
         stride = stride >> 1u;
     }
-    if (lid.x == 0u) { atomicMax(&qamax, bitcast<u32>(q2red[0])); }
+    if (lid.x == 0u) { atomicMax(&qamax, q2red[0]); }
 }
 
 // ================= wsum: T = Σ probs·v16 (int64 exact; GQA head mapping)
