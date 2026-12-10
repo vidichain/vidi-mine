@@ -811,10 +811,10 @@
         != 0
     {
         match rebuild_mined_from_chain(&node_rpc, &miner_addr, &mut mined) {
-            Ok((known_missing, corrected)) => {
-                if known_missing + corrected > 0 {
+            Ok((known_missing, corrected, pruned)) => {
+                if known_missing + corrected + pruned > 0 {
                     println!(
-                        "M8NET seal memory rebuild: +{known_missing} from chain (already-sealed history: excluded from the seal workset), {corrected} corrected; {} workset entries",
+                        "M8NET seal memory rebuild: +{known_missing} from chain (already-sealed history: excluded from the seal workset), {corrected} corrected, {pruned} ghost(s) pruned; {} workset entries",
                         mined.len()
                     );
                     rewrite_mined_log(&mined_log_path, &mined);
@@ -3021,12 +3021,18 @@ fn merge_chain_pairs(
 /// reconciles `mined` with the chain's word: cache hash mismatches are
 /// corrected to the chain; cache-missing heights are counted (excluded)
 /// but never inserted (see merge_chain_pairs — DoubleSeal fix). Returns
-/// (known_missing, corrected).
+/// (known_missing, corrected, pruned).
+/// 34zS3-b P1: after the merge, cache entries at heights the chain does NOT
+/// confirm as mined by us are pruned as duplicate-era ghosts — unlanded
+/// candidates the pre-832906d pool answered ok:true to. Pruning is the
+/// under-count direction (an honest under-count only forgoes escrow that
+/// burns recoverably after the window; an over-count poisons seals — the
+/// 2026-11-18 doctrine, same fail-closed side).
 fn rebuild_mined_from_chain(
     node_rpc: &str,
     miner_addr: &[u8; 33],
-    mined: &mut [(u64, String)],
-) -> Result<(usize, usize), String> {
+    mined: &mut Vec<(u64, String)>,
+) -> Result<(usize, usize, usize), String> {
     let q = |msg: &str| -> Result<serde_json::Value, String> {
         use std::io::{BufRead as _, Write as _};
         let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
@@ -3046,6 +3052,7 @@ fn rebuild_mined_from_chain(
     mined.sort_by_key(|(mh, _)| *mh);
     let mut corrected = 0usize;
     let mut excluded = 0usize;
+    let mut confirmed: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
     let mut from = 1u64;
     while from <= tip {
         let to = (from + 255).min(tip);
@@ -3054,10 +3061,26 @@ fn rebuild_mined_from_chain(
         let pairs = resp["mine"]["pairs"]
             .as_array()
             .ok_or_else(|| format!("mine: no pairs in {resp}"))?;
+        for p in pairs {
+            if let (Some(h), Some(hash)) = (p[0].as_u64(), p[1].as_str()) {
+                confirmed.insert(h, hash.to_string());
+            }
+        }
         merge_chain_pairs(mined, pairs, &mut corrected, &mut excluded)?;
         from = to + 1;
     }
-    Ok((excluded, corrected))
+    // 34zS3-b P1: the prune pass — a workset entry at a height the chain
+    // does not confirm for this miner is a ghost (it poisons the seal
+    // aggregation: "claimed N but chain shows M" / the circularity guard).
+    let before = mined.len();
+    mined.retain(|(mh, _)| confirmed.contains_key(mh));
+    let pruned = before - mined.len();
+    if pruned > 0 {
+        eprintln!(
+            "M8NET seal memory reconcile: pruned {pruned} ghost entry(ies)              (chain-unconfirmed heights — duplicate-era candidates)"
+        );
+    }
+    Ok((excluded, corrected, pruned))
 }
 
 fn hexb_v(s: &str) -> Vec<u8> {
