@@ -2406,6 +2406,11 @@ fn pool_connect(
         }
         return Err(format!("hello refused: {err}"));
     }
+    // 2026-12-10: the hello exchange needs the short read timeout, but the
+    // long-lived session must not inherit it — an idle session is not a dead
+    // one. The inherited 10 s timeout made every miner treat silence as a
+    // lost connection (re-ring every ~10 s, hits landing in the gap dropped).
+    let _ = s.set_read_timeout(None);
     let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let rt = s.try_clone().map_err(|e| format!("stream clone: {e}"))?;
     let w = std::sync::Arc::new(std::sync::Mutex::new(s));
@@ -2419,7 +2424,19 @@ fn pool_connect(
         loop {
             let mut line = String::new();
             match r.read_line(&mut line) {
-                Ok(0) | Err(_) => {
+                Ok(0) => {
+                    up2.store(false, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    // no timeout is set after the hello, but a platform may
+                    // still surface a transient one — never treat it as death
+                    continue;
+                }
+                Err(_) => {
                     up2.store(false, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
