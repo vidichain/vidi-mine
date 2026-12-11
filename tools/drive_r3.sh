@@ -1,5 +1,5 @@
 #!/bin/bash
-# 34zR3: three-state single-forward isolation, same machine, sequential runs.
+# three-state single-forward isolation, same machine, sequential runs.
 # States differ ONLY by env (same binary, same pack, same seeds):
 #   legacy   - neither toggle
 #   stream   - VRAM_LAYER_STREAM=1   (G19 Phase 2 ring upload pipeline)

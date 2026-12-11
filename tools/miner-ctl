@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # miner-ctl — the fleet window discipline (stop/status/resume) as one tool.
 #
-# 34zP32: the stop/resume hand chain from the 221/4090 window runs (STOP
+# the stop/resume hand chain from the 221/4090 window runs (STOP
 # sentinel, anchored process find, VRAM sentinel with per-host floor,
 # budget, loud timeout, ramp-up confirm) — previously a hand-typed command
 # chain, now one script. Miner-process face only: it never touches the
 # node, the chain, or any key file. GPU exit is graceful ONLY (STOP
 # sentinel; there is no kill path in this tool by design).
 #
-# Host presets (34zWin4090 runbook calibration):
+# Host presets (runbook calibration):
 #   --preset 4090   VRAM floor 2500 MiB (desktop baseline; dwm/Chrome/…)
 #   --preset 221    VRAM floor 1000 MiB (headless)
 # The floor is the "miner has really exited" line: wait until
@@ -131,7 +131,7 @@ tip_height() {  # line-JSON {"tip":null}; "-" on any failure (status never dies 
 }
 
 confirm_exited() {  # miner pid gone + VRAM under the host floor
-  # Calibration note (34zWin4090 window + 17:5x live read): the desktop's
+  # Calibration note (window + 17:5x live read): the desktop's
   # compute-apps list is NOT zero at baseline (the driver mixes graphics
   # and CUDA entries — 22 observed with the miner up), so the universal
   # exit test is "the miner's own pid is gone" + the VRAM floor. The
