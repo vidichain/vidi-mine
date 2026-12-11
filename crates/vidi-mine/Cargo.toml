@@ -17,7 +17,7 @@ path = "src/bin/mine_8b_net.rs"
 wgpu = "30.0"
 pollster = "0.3"
 sha2 = "0.10"
-# E6 RPC TLS (34zW35 C4/C5): the miner's node-RPC dial face path-includes the
+# E6 RPC TLS (C4/C5): the miner's node-RPC dial face path-includes the
 # node's transport_tls module, so the TLS stack is pinned to the node's exact
 # versions — one compiled shape everywhere (same pin as vidi-faucet/vidi-light).
 rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "logging"] }
@@ -27,7 +27,7 @@ getrandom = "0.4"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tnet-core = { path = "../../../vidi-node/crates/tnet-core" }
 pow2-pcg64 = { path = "../../../vidi-kernels/crates/pow2-pcg64" }
-# 34z-37: the wq pack-digest recipe lives in kernels-ref (ONE implementation,
+# the wq pack-digest recipe lives in kernels-ref (ONE implementation,
 # shared with the in-memory Pack); the miner streams the raw pack files
 # through the same byte-face updaters.
 vidi-kernels-ref = { path = "../../../vidi-kernels/crates/vidi-kernels-ref" }

@@ -12,7 +12,7 @@
     // =========================================================================
     use std::io::Write as _;
     use std::io::BufRead as _;
-    // 34zP97: the cloned main() opening declares fixture-face constants the
+    // the cloned main() opening declares fixture-face constants the
     // net loop never reads (the base consumes them for fixture anchoring and
     // expected-value checks the network loop replaces). One suppression line
     // reads them so the frozen clone text stays verbatim (rustc
@@ -97,7 +97,7 @@
         let m32: String = h.iter().take(32).map(|b| format!("{b:02x}")).collect();
         (sk, pk, m32, addr_v1)
     } else {
-        // 34zP41: the seed comes from the OS CSPRNG (getrandom) — the old
+        // the seed comes from the OS CSPRNG (getrandom) — the old
         // seed_random() hashed clock/pid inputs, predictable material, not
         // secret. The seed is zeroized after the keypair expansion and the
         // key rides a Zeroizing buffer for the whole run (UFCS paths: this
@@ -108,7 +108,7 @@
         zeroize::Zeroize::zeroize(&mut seed32);
         let sk = zeroize::Zeroizing::new(sk);
         tnet_core::keys::bytes_save(&key_path, &sk).expect("failed to write miner key");
-        // 34zR5: the fresh key must be BORN hardened. On Windows a new file
+        // the fresh key must be BORN hardened. On Windows a new file
         // inherits the directory's loose ACL (Everyone / BUILTIN\Users /
         // Authenticated Users), which the load gate (tnet-core keys.rs,
         // sk_permissions_ok) refuses — so an auto-generated key deadlocked
@@ -140,9 +140,9 @@
                 std::process::exit(4);
             }
         }
-        // 34z-40 rider: self-check the fresh key immediately — a generation
+        // rider: self-check the fresh key immediately — a generation
         // path that skips the permission gate only fails on the FIRST
-        // RESTART (the 34z-35 lab FATAL). Fail at birth instead.
+        // RESTART (the lab FATAL). Fail at birth instead.
         if let Err(e) = tnet_core::keys::sk_permissions_ok(&key_path) {
             eprintln!("M8NET FATAL: {e}");
             std::process::exit(4);
@@ -153,7 +153,7 @@
         (sk, pk, m32, addr_v1)
     };
     let miner_pk_hex = hexs(&miner_pk_bytes);
-    // 34z-37 (pack report): the running-pack fingerprint — the SAME recipe as
+    // (pack report): the running-pack fingerprint — the SAME recipe as
     // kernels-ref's Pack::wq_digest_full (ONE implementation: the byte-face
     // updaters below), streamed straight over the pack files in name order.
     // Nothing is retained, so the 12G single-context discipline is untouched.
@@ -196,7 +196,7 @@
         vidi_kernels_ref::pack::wq_finish_hex(h)
     };
     println!("M8NET running pack digest: {pack_digest_full}");
-    // 34zV2 (V3): the running pack digest must reproduce manifest.pack.wq —
+    // (V3): the running pack digest must reproduce manifest.pack.wq —
     // fail-closed at boot, BEFORE any device is created (same face as the
     // CUDA loader pin): a swapped, truncated or edited tensor cannot boot
     // into either backend.
@@ -206,7 +206,7 @@
             .unwrap_or_else(|| panic!("M8NET FATAL: manifest field 'pack.wq' missing"));
         if pack_digest_full[..16] != *want_wq {
             eprintln!(
-                "M8NET FATAL: pack wq fingerprint mismatch: manifest {want_wq} != running {} — refusing to boot (34zV2 V3)",
+                "M8NET FATAL: pack wq fingerprint mismatch: manifest {want_wq} != running {} — refusing to boot (V3)",
                 &pack_digest_full[..16]
             );
             std::process::exit(3);
@@ -388,7 +388,7 @@
     // behavior; cuda is an explicit requirement (startup KAT gate, NO silent
     // fallback); auto is the only spelling allowed to fall back to wgsl (with
     // a loud WARN). Sampling/RNG/digests stay on the shared CPU path.
-    // 34zP148: the ARG PARSE itself moved to the head of main() (generator
+    // the ARG PARSE itself moved to the head of main() (generator
     // injection, right after the --print-pk face, BEFORE pack/model/GPU-stack
     // init) so an unknown argument is judged in milliseconds instead of after
     // the whole stack has been brought up. Same faces, same exit code (2);
@@ -558,7 +558,7 @@
                     let row_off: usize = (n - 1) * vocab;
                     let last_row: Vec<i64> = lg_all[row_off..row_off + vocab].to_vec();
                     if step == 4 {
-                        // 34z-70 (Q1b): ONE logits-digest implementation lives in
+                        // (Q1b): ONE logits-digest implementation lives in
                         // kernels-ref (FX domain frozen); no inline derivation here.
                         logits_digest =
                             vidi_kernels_ref::digest::logits_digest(&lg_all, n, vocab);
@@ -719,7 +719,7 @@
                 let fb = readback(&device, &queue, &logits_b, (n * vocab * 8) as u64);
                 let rb_ms = t_rb.elapsed().as_secs_f64() * 1e3;
                 let t_dg = std::time::Instant::now();
-                // 34z-70 (Q1b): ONE logits-digest; hash the raw readback bytes
+                // (Q1b): ONE logits-digest; hash the raw readback bytes
                 // verbatim (byte-identical to the i64 wrapper, one formula).
                 logits_digest =
                     vidi_kernels_ref::digest::logits_digest_from_bytes(&fb, n, vocab);
@@ -759,7 +759,7 @@
     let mut n_hit: u64 = 0;
     let mut t_win = std::time::Instant::now();
     let mut n_win: u64 = 0;
-    // 34zP169: liveness heartbeat interval (env-tunable for short tests;
+    // liveness heartbeat interval (env-tunable for short tests;
     // default 300s = the recommended five minutes). The stats line below
     // hangs AFTER a completed mining round, so a healthy miner whose node
     // is down (3s retry ring) or whose hit is in flight (500ms poll) can
@@ -854,7 +854,7 @@
     let mut pool_hit_ack: Option<serde_json::Value> = None;
 
     loop {
-        // 34zP169: liveness heartbeat at the loop top — the node-down retry
+        // liveness heartbeat at the loop top — the node-down retry
         // ring, the hit-in-flight poll and the normal round all pass here,
         // so the log always moves and `M8NET alive` is externally
         // observable liveness (see the declaration above for why the
@@ -976,12 +976,12 @@
             }
         }
         // (a) verify jobs first (served in GPU idle windows; peer-side full recomputation on block acceptance = core of v0 proof of work)
-        // 34z-35 fix 3: every verdict is SIGNED over the shared vr preimage
+        // fix 3: every verdict is SIGNED over the shared vr preimage
         // (tnet_core::keys::vr_sig_* — the ONE implementation, same builder the
         // ordering verifies through). ok=false rejections sign through the
         // zeroed-slot branch: a lying rejection is attributable to this key.
         while let Ok((vseed, vnonce, vheight, vminer, back)) = job_rx.try_recv() {
-            // 34zR1: re-probe the stop file at EVERY job boundary — the queue
+            // re-probe the stop file at EVERY job boundary — the queue
             // drains serially (one full forward per job) and the loop-bottom
             // probe is unreachable while it runs; without this a busy verify
             // queue holds the main loop for the whole queue depth and the
@@ -1033,7 +1033,7 @@
                         }
                         Err(e) => eprintln!("M8NET vr sign failed (unsigned response): {e}"),
                     }
-                    // 34z-37 (pack report): the signed running-pack claim rides
+                    // (pack report): the signed running-pack claim rides
                     // the verify response (channel A). Independent preimage from
                     // the frozen verdict preimage; bound to (addr, digest, height).
                     let pack_addr = tnet_core::v03::addr_bytes_of_pk(&miner_pk_bytes);
@@ -1052,7 +1052,7 @@
                         }
                         Err(e) => eprintln!("M8NET pack report sign failed: {e}"),
                     }
-                    // 34z-61 (K8): signed recompute receipt — carries the whole
+                    // (K8): signed recompute receipt — carries the whole
                     // re-execution input so the receipt is itself a challenge
                     // artifact (a third party can re-run seed→toks and compare).
                     // Independent domain from vr_sig/pack; additive `vr.receipt`.
@@ -1088,7 +1088,7 @@
                         }
                         Err(e2) => eprintln!("M8NET vr sign failed (unsigned response): {e2}"),
                     }
-                    // 34z-37: same signed pack report on a rejection verdict —
+                    // same signed pack report on a rejection verdict —
                     // the pack claim is about what this miner runs, not about
                     // the verdict.
                     let pack_addr = tnet_core::v03::addr_bytes_of_pk(&miner_pk_bytes);
@@ -1167,7 +1167,7 @@
                 }
             }
             if let Some(pd) = mv.get("paid") {
-                // 34zG4b: the pool pushes the settlement face when the
+                // the pool pushes the settlement face when the
                 // window pays — the miner's own earnings receipt line.
                 let tx = pd["tx_id"].as_str().unwrap_or("?");
                 eprintln!(
@@ -1237,7 +1237,7 @@
         // busy from the reader thread, which the pool counts, never
         // punishes). Recompute → sign → answer on the pool connection.
         while let Ok((sc_id, seed_hex, sc_nonce, sc_height, expect_bits)) = spot_rx.try_recv() {
-            // 34zR1: same per-job stop probe as the verify drain — a
+            // same per-job stop probe as the verify drain — a
             // spotcheck recompute is a full forward too.
             if stop_file_set() {
                 println!("M8NET stop-file detected in spotcheck queue, exiting gracefully");
@@ -1318,7 +1318,7 @@
                     }
                 };
             }
-            // 34zR1: bound the connect — an OS-default SYN timeout (up to ~2min
+            // bound the connect — an OS-default SYN timeout (up to ~2min
             // on Linux) would hold the loop past the stop-file probe in the
             // unreachable branch below and stall the control plane exactly when
             // the node is restarting (2026-11-30 stall family). Resolution
@@ -2026,7 +2026,7 @@
             }
         }
         if t_win.elapsed().as_secs() >= 60 {
-            // 34zP31: rate below 0.01 u/s displayed as 0.00 at {:.2} (the
+            // rate below 0.01 u/s displayed as 0.00 at {:.2} (the
             // 8B judge loop runs ~70s/unit on the fleet) — dual scale keeps
             // rates readable at any pace: u/s to 4 decimals + u/h at
             // human scale. Display-only; no computed value changes.
@@ -2038,7 +2038,7 @@
                 ups,
                 ups * 3600.0
             );
-            // 34zP169: explicit flush on the periodic face (std's Stdout is
+            // explicit flush on the periodic face (std's Stdout is
             // already line-buffered even under redirection, so this is a
             // belt-and-suspenders pin, not a fix — the real fix is the
             // heartbeat above covering the silent paths).
@@ -2155,7 +2155,7 @@
 }
 
 // ---- network-loop helpers (new; not part of the cloned segment)
-/// STOP-file probe (34zR1): one helper so every starvation-prone drain and
+/// STOP-file probe (): one helper so every starvation-prone drain and
 /// wait path probes the SAME file the SAME way. The control plane
 /// (restart-a4/watchdog) signals only through this file; drains that can hold
 /// the main loop for minutes (busy verify queue, spotchecks, tip connect)
@@ -2183,7 +2183,7 @@ fn require_template_bits(tbits: u8) -> u8 {
     tbits
 }
 
-// 34zP97: named aliases for the two wide protocol tuple types (clippy
+// named aliases for the two wide protocol tuple types (clippy
 // type_complexity; layout and semantics unchanged).
 type InFlightHit = (
     u64,
@@ -2496,7 +2496,7 @@ fn pool_connect(
 
 /// The node's acct face for one address: (balance, nonce) — the fwd
 /// liquidity mirror and the tx nonce read from the same face the pool uses.
-// ---- E6 RPC TLS (34zW35 C4/C5): the node-RPC dial face --------------------
+// ---- E6 RPC TLS (C4/C5): the node-RPC dial face --------------------
 // The miner dials the node RPC plane through the node's OWN transport module
 // (path-included by the generator: `mod tls` in the assembled product) — the
 // same pinned client the faucet and the light client run, no second
@@ -2550,7 +2550,7 @@ fn node_tls_face() -> &'static Option<std::sync::Arc<rustls::ClientConfig>> {
 
 /// One node-RPC connection: plain TCP with TLS off, pinned TLS 1.3 with the
 /// face on (handshake refusal = a typed Err, never a plaintext fallback).
-/// `connect_timeout = Some(t)` bounds DNS+SYN the way the tip poll's 34zR1
+/// `connect_timeout = Some(t)` bounds DNS+SYN the way the tip poll's 
 /// lane does; `None` keeps the OS-default connect semantics.
 fn dial_node(
     node_rpc: &str,
@@ -2815,7 +2815,7 @@ fn tip_hash_is(node_rpc: &str, hash_hex: &str) -> bool {
     .unwrap_or(false)
 }
 
-// 34zP97b (ruling #10): the tip hash is NODE-CONTROLLED input — a malformed
+// (ruling #10): the tip hash is NODE-CONTROLLED input — a malformed
 // (odd-length, non-hex, wrong-size) answer used to panic the miner at three
 // points below (slice, radix decode, copy_from_slice). All three now die
 // typed and loud instead; the honest path is byte-identical.
@@ -3030,7 +3030,7 @@ fn merge_chain_pairs(
 /// corrected to the chain; cache-missing heights are counted (excluded)
 /// but never inserted (see merge_chain_pairs — DoubleSeal fix). Returns
 /// (known_missing, corrected, pruned).
-/// 34zS3-b P1: after the merge, cache entries at heights the chain does NOT
+/// P1: after the merge, cache entries at heights the chain does NOT
 /// confirm as mined by us are pruned as duplicate-era ghosts — unlanded
 /// candidates the pre-832906d pool answered ok:true to. Pruning is the
 /// under-count direction (an honest under-count only forgoes escrow that
@@ -3077,7 +3077,7 @@ fn rebuild_mined_from_chain(
         merge_chain_pairs(mined, pairs, &mut corrected, &mut excluded)?;
         from = to + 1;
     }
-    // 34zS3-b P1: the prune pass — a workset entry at a height the chain
+    // P1: the prune pass — a workset entry at a height the chain
     // does not confirm for this miner is a ghost (it poisons the seal
     // aggregation: "claimed N but chain shows M" / the circularity guard).
     let before = mined.len();
@@ -3376,7 +3376,7 @@ mod bits_fix_tests {
 // ---- S2-b pins (loop-side core faces; pin 10 = the live GPU smoke, its
 // evidence archived in the tech-verification logs) ---------------------------
 mod pool_client_pins {
-    // 34zP97: the plain (non-test) build strips the #[test] bodies before
+    // the plain (non-test) build strips the #[test] bodies before
     // resolution, so this glob looks unused to the plain-face lint; the test
     // face resolves its super items through it (deleting it breaks the
     // cargo-test compile with E0425 on the pin helpers).
@@ -3494,7 +3494,7 @@ mod node_dial_tls_tests {
     use super::*;
     use std::io::{BufRead as _, Write as _};
 
-    /// E6 RPC TLS (34zW35 C4): the miner's node-RPC dial face proven
+    /// E6 RPC TLS (C4): the miner's node-RPC dial face proven
     /// end-to-end — a real rustls server (the transport module's own
     /// server_face, the same face the node runs) accepts, and dial_node
     /// connects, pins, and roundtrips a JSON line through the NodeLink

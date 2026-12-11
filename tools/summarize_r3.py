@@ -1,6 +1,6 @@
 # Copyright 2026 The VIDI Project Authors
 # SPDX-License-Identifier: Apache-2.0
-"""summarize_r3.py -- 34zR3 three-state summary + bit-exact cross-state diff.
+"""summarize_r3.py -- three-state summary + bit-exact cross-state diff.
 
 Reads the gate harness logs (one per state) and the captured verify replies:
   - per-state forward wall times from the miner's own "verify seed=... (X.Xs)"
@@ -47,7 +47,7 @@ def face(reply):
         return None
 
 
-print("== 34zR3 three-state single-forward isolation ==")
+print("== three-state single-forward isolation ==")
 try:
     print(open(os.path.join(OUT, "env.txt"), encoding="utf-8").read().strip())
 except OSError:

@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! 34zP148 — spawn pins for the hoisted argument parse. CPU-safe faces only:
+//! — spawn pins for the hoisted argument parse. CPU-safe faces only:
 //! none of these routes ever initializes the GPU stack, and TN_PACK_DIR
 //! points at a path that does not exist — so a LATE parse (the pre-148
 //! order, where the argument loop ran after pack/model/GPU init) would die
@@ -12,7 +12,7 @@
 //! pack face is the early-proof.
 //!
 //!   1. `--print-pk` (TN_KEY fixture): exit 0, the pk/addr/addr_v1 lines —
-//!      the 34z-40 ops face, unchanged, judged before any pack init.
+//!      the ops face, unchanged, judged before any pack init.
 //!   2. unknown argument: exit 2, the verbatim M8NET FATAL face, judged
 //!      before the pack read.
 //!   3. `--backend banana` and TN_BACKEND=banana: exit 2, the verbatim
@@ -93,7 +93,7 @@ fn run(args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
     )
 }
 
-/// The 34z-40 ops face, unchanged by the hoist: `--print-pk` prints the
+/// The ops face, unchanged by the hoist: `--print-pk` prints the
 /// public half of the TN_KEY fixture and exits 0 — before any pack/model/GPU
 /// init (TN_PACK_DIR points nowhere and must never be touched).
 #[test]

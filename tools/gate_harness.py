@@ -1,6 +1,6 @@
 # Copyright 2026 The VIDI Project Authors
 # SPDX-License-Identifier: Apache-2.0
-"""gate_harness.py -- 34zR1 live-fire gate: STOP latency under a busy verify
+"""gate_harness.py -- live-fire gate: STOP latency under a busy verify
 queue, against a mock tip node (no live chain contact).
 
 Faces measured, per binary under test:

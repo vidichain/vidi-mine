@@ -64,7 +64,7 @@ HEADER = """\
 //! node's own transport module (path-included before main); unset = plaintext.]
 """
 
-# E6 RPC TLS (34zW35 C4/C5): the network loop dials the node RPC plane through
+# E6 RPC TLS (C4/C5): the network loop dials the node RPC plane through
 # the node's own transport module — the same pinned client the faucet and the
 # light client run (one implementation, no lookalike). The mod is declared at
 # top level just before main() (the judge-loop segment carries //! docs and
@@ -85,7 +85,7 @@ def main() -> None:
     def seg(a: int, b: int) -> str:
         return "".join(lines[a - 1 : b])  # 1-indexed inclusive
 
-    # 34zP97: anchors are located by CONTENT, not by hardcoded line numbers —
+    # anchors are located by CONTENT, not by hardcoded line numbers —
     # the judge-loop base legitimately drifts (typed-death lanes add lines),
     # and a content anchor re-asserts structure where a line number could
     # only silently mis-slice. Every anchor must occur exactly once.
@@ -147,8 +147,8 @@ def main() -> None:
     # print-pk injection below).
     assert out.count("fn main() {\n") == 1, "tls mod injection anchor must be unique"
     out = out.replace("fn main() {\n", TLS_MOD_BLOCK + "fn main() {\n", 1)
-    # Source-of-truth back-port (dispatcher ruling 2026-11-28, batch 34z-37):
-    # the --print-pk ops face was hand-added to the PRODUCT in batch 34z-40
+    # Source-of-truth back-port (dispatcher ruling 2026-11-28, batch ):
+    # the --print-pk ops face was hand-added to the PRODUCT in batch 
     # (commit 0300390) and the generator was never updated, so re-running the
     # generator silently dropped it. It lives in the cloned main() opening
     # region (between the judge loop and the main body), which the tail cannot
@@ -157,7 +157,7 @@ def main() -> None:
     # that moves "fn main() {" trips this assert (it is the sentinel).
     PRINT_PK_BLOCK = """    // --print-pk ops face — load TN_KEY, print the ML-DSA-87 public
     // key hex + address, exit 0. Runs BEFORE any pack/model initialization
-    // (key derivation needs none of it). The 34z-40 verify-map upgrade
+    // (key derivation needs none of it). The verify-map upgrade
     // (addr=pk=host:port) needs the pk hex; the key file itself never
     // travels — only its public half prints.
     if std::env::args().nth(1).as_deref() == Some("--print-pk") {
@@ -184,7 +184,7 @@ def main() -> None:
     }
 """
     assert out.count("fn main() {\n") == 1, "print-pk injection anchor must be unique"
-    # 34zP148: argument parsing is hoisted to the head of main(), right after
+    # argument parsing is hoisted to the head of main(), right after
     # the --print-pk face and BEFORE pack/model/GPU-stack init — an unknown
     # argument is judged in milliseconds instead of after the manifest, the
     # gains and the whole wgpu pipeline have been brought up. Same faces, same
@@ -418,7 +418,7 @@ def main() -> None:
     assert READBACK_R_OLD in out, "readback_range pattern missed (clone drift)"
     out = out.replace(READBACK_R_OLD, READBACK_R_NEW)
 
-    # 34zP97: judge-loop fixture helpers with no caller on the net face
+    # judge-loop fixture helpers with no caller on the net face
     # (sha16/pow_seed serve the base's fixture anchoring and expected-value
     # checks, which the network loop replaces). The frozen base text stays
     # verbatim (judge-loop byte discipline), so the net-only suppression is
