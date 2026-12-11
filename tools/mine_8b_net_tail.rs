@@ -11,7 +11,6 @@
     // Prompt generation = pow2-pcg64::prompt_from_seed (G1 gate 110/110 bit-exact; PCG64 ported to Rust).
     // =========================================================================
     use std::io::Write as _;
-    use std::io::BufRead as _;
     // the cloned main() opening declares fixture-face constants the
     // net loop never reads (the base consumes them for fixture anchoring and
     // expected-value checks the network loop replaces). One suppression line
@@ -74,7 +73,7 @@
         link.write_all(b"{\"status\": null}\n").ok()?;
         let mut r = std::io::BufReader::new(link);
         let mut line = String::new();
-        r.read_line(&mut line).ok()?;
+        read_line_capped(&mut r, &mut line).ok()?;
         let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
         v.pointer("/status/base_fee_next")
             .and_then(|x| x.as_u64())
@@ -244,20 +243,42 @@
     // for a full local-GPU recomputation; core of the G4 gate). Jobs are queued and handled in
     // the main loop's GPU idle windows (12G single-context discipline: mining and verification
     // run serially).
-    let (job_tx, job_rx) = std::sync::mpsc::channel::<(
+    // Bounded verify-job queue: the drain is serial (one full forward per
+    // job, ~70s), so an unbounded queue let a flood keep the drain non-empty
+    // indefinitely — mining starved and the liveness face went silent. 16
+    // pending jobs is generous; beyond it the request is refused busy.
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(
         [u8; 32],
         u64,
         u64,
         [u8; 33],
         std::sync::mpsc::Sender<String>,
-    )>();
+    )>(16);
+    // live verify-connection cap: thread-per-connection with no bound let a
+    // connection flood accumulate threads and fds
+    let verify_conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     {
         let l = std::net::TcpListener::bind(&miner_rpc_listen).expect("bind miner verify rpc");
+        let verify_conns = verify_conns.clone();
         std::thread::spawn(move || {
             for st in l.incoming() {
                 let Ok(s) = st else { continue };
+                // slow-loris guard: a client that connects and sends nothing
+                // (or half a line) used to park its thread and fd forever
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+                if verify_conns.load(std::sync::atomic::Ordering::Relaxed) >= 32 {
+                    // at cap: refuse without spawning (the socket closes on drop)
+                    let _ = std::io::Write::write_all(
+                        &mut &s,
+                        b"{\"vr\":{\"ok\":false,\"err\":\"verify server at connection cap\"}}\n",
+                    );
+                    continue;
+                }
+                verify_conns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let job_tx = job_tx.clone();
+                let verify_conns = verify_conns.clone();
                 std::thread::spawn(move || {
+                    let _conn_guard = ConnGuard(verify_conns);
                     // Every failure path answers {"vr":{"ok":false,"err":..}} — a
                     // silent drop makes "bad request" and "server dead"
                     // indistinguishable on the node side (v0.3 lesson: the 33B
@@ -278,8 +299,22 @@
                     };
                     let mut r = std::io::BufReader::new(s);
                     let mut line = String::new();
-                    if r.read_line(&mut line).unwrap_or(0) == 0 {
-                        fail(&mut w, "empty request line");
+                    let req_ok = match read_line_capped(&mut r, &mut line) {
+                        Ok(n) if n > 0 => true,
+                        Ok(_) => {
+                            fail(&mut w, "empty request line");
+                            false
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                            fail(&mut w, "request line exceeds the wire cap");
+                            false
+                        }
+                        Err(_) => {
+                            fail(&mut w, "request read failed");
+                            false
+                        }
+                    };
+                    if !req_ok {
                         return;
                     }
                     let v: serde_json::Value = match serde_json::from_str(line.trim()) {
@@ -293,8 +328,18 @@
                         fail(&mut w, "missing verify key");
                         return;
                     };
-                    let seed_b = hexb_v(vin["seed"].as_str().unwrap_or(""));
-                    let miner_b = hexb_v(vin["miner"].as_str().unwrap_or(""));
+                    // decode is typed: a malformed field answers a typed
+                    // refusal to THIS peer and the miner lives on (a
+                    // process exit here would make the verify port a
+                    // one-line remote kill)
+                    let (seed_b, miner_b) = match (hexb_v(vin["seed"].as_str().unwrap_or("")),
+                        hexb_v(vin["miner"].as_str().unwrap_or("")) ) {
+                        (Ok(s), Ok(m)) => (s, m),
+                        (Err(e), _) | (_, Err(e)) => {
+                            fail(&mut w, &format!("bad hex: {e}"));
+                            return;
+                        }
+                    };
                     // v0.3 addresses are 33 bytes (ver byte + 32); seeds stay 32
                     if seed_b.len() != 32 || miner_b.len() != 33 {
                         fail(&mut w, &format!(
@@ -309,13 +354,29 @@
                     let mut miner_a = [0u8; 33];
                     miner_a.copy_from_slice(&miner_b);
                     let (back, rx) = std::sync::mpsc::channel::<String>();
-                    let _ = job_tx.send((
+                    // A11: nonce and height must be present — a signed
+                    // verdict binds them, and a zero-default let a request
+                    // that omitted the fields mint a signed artifact over
+                    // (seed, 0, 0) with an attacker-chosen miner field
+                    let (Some(vnonce), Some(vheight)) = (
+                        vin["nonce"].as_u64(),
+                        vin["height"].as_u64(),
+                    ) else {
+                        fail(&mut w, "missing nonce/height");
+                        return;
+                    };
+                    if let Err(_full) = job_tx.try_send((
                         seed_a,
-                        vin["nonce"].as_u64().unwrap_or(0),
-                        vin["height"].as_u64().unwrap_or(0),
+                        vnonce,
+                        vheight,
                         miner_a,
                         back,
-                    ));
+                    )) {
+                        // queue full: answer busy (the node retries later)
+                        // instead of parking an unbounded pending set
+                        fail(&mut w, "verify queue full (busy)");
+                        return;
+                    }
                     // V2-2: stream {"vrb":...} progress lines while the job
                     // runs (env TN_VERIFY_HEARTBEAT at the deploy window; OFF
                     // by default — an old ordering reads ONE line and would
@@ -380,7 +441,15 @@
     let mut pool_fail_streak: u32 = 0;
     let mut pool_last_try = std::time::Instant::now() - std::time::Duration::from_secs(3600);
     let mut pending_fwd: Vec<u64> = Vec::new();
-    let mut awaiting_fwd_ack: Vec<u64> = Vec::new();
+    // (height, tx_id): the pool acks forwards FIFO over one connection, and a
+    // reconnect loses the acks but not the pool's obligations (they are keyed
+    // off the miner pk, not the socket) — the tx id is kept so a reconnect can
+    // RE-REPORT the same payment instead of blind-clearing (see the reconnect
+    // arm and the fwd_rereport queue).
+    let mut awaiting_fwd_ack: Vec<(u64, String)> = Vec::new();
+    // rounds whose report was written but whose ack died with the socket:
+    // drained one per loop onto the fresh session (idempotent pool answers).
+    let mut fwd_rereport: Vec<(u64, String)> = Vec::new();
     let mut fwd_fail_streak: u32 = 0;
     let mut fwd_stopped = false;
     // S2-b index-latency discipline: the pool's per-tx verification can only
@@ -404,6 +473,9 @@
     // that cannot pay a second round. Hold the following rounds until the
     // predecessor confirms (the pool's fwd ack), then pay them in order.
     let mut fwd_in_flight: Option<u64> = None;
+    // the tx id behind fwd_in_flight (kept so a reconnect can re-report the
+    // in-flight round instead of orphaning an already-submitted payment)
+    let mut fwd_in_flight_tx: Option<String> = None;
 
     // ---- backend selection (B1b-2): wgsl is the default and the live-network
     // behavior; cuda is an explicit requirement (startup KAT gate, NO silent
@@ -424,8 +496,15 @@
         // measured, and it OOMs a 12G card at the second weight load).
         // Destroy the whole WGSL face when the backend is cuda:
         // wgpu::Buffer::destroy frees the device memory, clearing the holder
-        // maps drops the handles. The WGSL backend keeps its stack untouched
-        // — this arm runs only for cuda/auto→cuda.
+        // maps drops the handles. The WGSL backend keeps its stack untouched.
+        // The gate tests the FLAG, deliberately: `auto` keeps the WGSL stack
+        // alive as its FALLBACK (auto = try cuda, fall back to wgsl on a
+        // loud WARN — a destroyed stack could not fall back), so on a 12G
+        // card auto runs both stacks and the OOM (if any) surfaces at the
+        // Forward::load probe where the typed fallback still rescues it.
+        // Residual window (documented): an OOM that first surfaces at a
+        // runtime forward has no fallback — the loop retries loudly; run
+        // `--backend cuda` explicitly when VRAM is known to fit.
         if matches!(flag_backend, Some(Backend::Cuda)) {
             for b in tb_w8.values() {
                 b.destroy();
@@ -611,7 +690,7 @@
                     d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
                 );
             }
-            // [221 no-ReBAR compatibility v5] x0 (12.7MB) goes through bar1_write (MAP staging + retries)
+            // [no-ReBAR compatibility v5] x0 (12.7MB) goes through bar1_write (MAP staging + retries)
             const EMB_CHUNK: usize = 4 * 1024 * 1024;
             for (i, chunk) in x0_bytes.chunks(EMB_CHUNK).enumerate() {
                 bar1_write(&device, &queue, &x_b, (i * EMB_CHUNK) as u64, chunk);
@@ -790,6 +869,8 @@
     let alive_secs: u64 = std::env::var("M8NET_ALIVE_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
+        .filter(|v| *v >= 1) // 0 would print every loop iteration (and every
+        // 500ms hit-poll spin) — treat it as unset
         .unwrap_or(300);
     let mut t_alive = std::time::Instant::now();
 
@@ -823,6 +904,8 @@
     let seal_trigger: usize = std::env::var("TN_SEAL_TRIGGER")
         .ok()
         .and_then(|v| v.parse().ok())
+        .filter(|v| *v >= 1) // 0 fires the trigger with an empty workset —
+        // the seal builder refuses ("no mined blocks") and the face exits 7
         .unwrap_or(16);
     // C4: startup rebuild — the chain is authoritative for what is KNOWN to
     // be mined by us; the jsonl cache is corrected/normalized against it.
@@ -866,11 +949,11 @@
     // the 30s read timeout (observed live: every hit logged accept-unknown
     // and the mined-block bookkeeping never ran).
     let mut pending_hit: Option<InFlightHit> = None;
-    // pool-relayed hit in flight (S2-b §2, ruling five): (height, local hash,
+    // pool-relayed hit in flight (S2-b §2 wire contract): (height, local hash,
     // nonce, unit_ms, toks, submitted_at). The ack comes back as {"hit": …}
     // on the pool connection and is consumed at the loop top; a 60s silence
     // takes the accept-unknown tip reconciliation, same as the node path.
-    let mut pending_hit_pool: Option<(u64, String, u64, f64, Vec<i64>, std::time::Instant)> =
+    let mut pending_hit_pool: Option<(u64, String, u64, f64, Vec<i64>, String, std::time::Instant)> =
         None;
     let mut pool_hit_ack: Option<serde_json::Value> = None;
 
@@ -1138,6 +1221,16 @@
                 t0v.elapsed().as_secs_f64()
             );
             let _ = back.send(serde_json::to_string(&resp).unwrap() + "\n");
+            // liveness inside the drain: a deep verify queue used to hold the
+            // main loop past the heartbeat interval (each job is a full
+            // forward) and the log mtime went stale mid-drain — the exact
+            // frozen-mtime false-alarm face the heartbeat was built to kill
+            if t_alive.elapsed().as_secs() >= alive_secs {
+                println!("M8NET alive (verify drain) tip={} hits={n_hit}",
+                    tip.as_ref().map(|(th, _)| *th).unwrap_or(0));
+                let _ = std::io::stdout().flush();
+                t_alive = std::time::Instant::now();
+            }
         }
 
         // (a2) pool share/fwd acks (S2-b): the reader thread forwards every
@@ -1150,8 +1243,18 @@
             if let Some(sh) = mv.get("share") {
                 if sh["ok"].as_bool() == Some(true) {
                     if let Some(next) = sh["next_target_bits"].as_u64() {
-                        if let Some(pl) = pool.as_mut() {
-                            pl.share_bits = next.min(u32::MAX as u64) as u32;
+                        // vardiff successor must stay in-domain: 0 (or huge)
+                        // used to be accepted verbatim — a 0 floored at 1 bit
+                        // by the classify clamp and turned ~half of all units
+                        // into share lines; keep the last good target instead
+                        if (1..=u32::MAX as u64).contains(&next) {
+                            if let Some(pl) = pool.as_mut() {
+                                pl.share_bits = next as u32;
+                            }
+                        } else {
+                            eprintln!(
+                                "M8NET pool: share ack carries out-of-domain next_target_bits ({next}); keeping the current target"
+                            );
                         }
                     }
                 } else {
@@ -1162,21 +1265,32 @@
                 }
             }
             if let Some(fw) = mv.get("fwd") {
-                if let Some(ack_h) = awaiting_fwd_ack.first().copied() {
+                if let Some((ack_h, _ack_tx)) = awaiting_fwd_ack.first().cloned() {
                     awaiting_fwd_ack.remove(0);
-                    if fw["ok"].as_bool().unwrap_or(false) {
+                    let fw_ok = fw["ok"].as_bool().unwrap_or(false);
+                    let err_txt = fw["err"].as_str().unwrap_or("?").to_string();
+                    // Success-shaped refusals: an explicit accept, or a named
+                    // obligation state that means the round is ALREADY
+                    // satisfied ("already funded" / "already paid"). A
+                    // re-report after a lost ack lands here — the payment is
+                    // on file, so neither may ever count as a failure.
+                    let already_funded = err_txt.contains("already funded");
+                    let already_paid = err_txt.contains("already paid");
+                    if fw_ok || already_funded || already_paid {
                         println!(
                             "M8NET pool fwd accepted h={ack_h} ({} ladder)",
-                            fw["verified"].as_str().unwrap_or("?")
+                            fw["verified"]
+                                .as_str()
+                                .unwrap_or(if fw_ok { "?" } else { "prior report stands" })
                         );
                         fwd_fail_streak = 0;
                         fwd_attempt_at.remove(&ack_h);
                         fwd_retry_at.remove(&ack_h);
                         if fwd_in_flight == Some(ack_h) {
                             fwd_in_flight = None; // confirmed: the queue may advance
+                            fwd_in_flight_tx = None;
                         }
                     } else {
-                        let err = fw["err"].as_str().unwrap_or("?");
                         // Classification (S2-b index-latency discipline):
                         //  - unknown round (the pool restarted and its memory
                         //    state is gone): discard silently, never strike;
@@ -1184,17 +1298,18 @@
                         //    park for one refresh window, never strike until a
                         //    real timeout;
                         //  - everything else is a real failure.
-                        let benign_absent = err.contains("no obligation for this round");
-                        let benign_inflight = err.contains("tx not found by the index")
-                            || err.contains("already pooled");
+                        let benign_absent = err_txt.contains("no obligation for this round");
+                        let benign_inflight = err_txt.contains("tx not found by the index")
+                            || err_txt.contains("already pooled");
                         if benign_absent {
                             eprintln!(
-                                "M8NET pool fwd dropped h={ack_h}: {err} (benign: unknown round, discarded)"
+                                "M8NET pool fwd dropped h={ack_h}: {err_txt} (benign: unknown round, discarded)"
                             );
                             fwd_attempt_at.remove(&ack_h);
                             fwd_retry_at.remove(&ack_h);
                             if fwd_in_flight == Some(ack_h) {
                                 fwd_in_flight = None; // the round is gone: release the queue
+                                fwd_in_flight_tx = None;
                             }
                         } else {
                             let first = *fwd_attempt_at
@@ -1206,7 +1321,7 @@
                                 fwd_fail_streak += 1;
                             }
                             eprintln!(
-                                "M8NET pool fwd refused h={ack_h}: {err} (retry in <= {FWD_INDEX_RETRY_S}s; streak {fwd_fail_streak}{})",
+                                "M8NET pool fwd refused h={ack_h}: {err_txt} (retry in <= {FWD_INDEX_RETRY_S}s; streak {fwd_fail_streak}{})",
                                 if real { "" } else { "; benign in-flight, not counted" }
                             );
                             if !pending_fwd.contains(&ack_h) {
@@ -1238,22 +1353,35 @@
                 );
             }
             if let Some(hit_ack) = mv.get("hit") {
-                pool_hit_ack = Some(hit_ack.clone());
+                // an ack is only meaningful while a relayed hit is pending —
+                // a late ack arriving after the 60s timeout (or a hostile
+                // line while idle) used to sit in the slot and poison the
+                // NEXT hit's bookkeeping (declared rejected without a chain
+                // check; its obligation then never opened → DELINQUENT)
+                if pending_hit_pool.is_some() {
+                    pool_hit_ack = Some(hit_ack.clone());
+                } else {
+                    eprintln!(
+                        "M8NET pool: hit ack with no relayed hit pending — dropped (stale or spurious)"
+                    );
+                }
             }
         }
-        // pool-relayed hit ack (S2-b §2, ruling five): the pool answers
+        // pool-relayed hit ack (S2-b §2 wire contract): the pool answers
         // {"hit": …} once its node relay lands — normalized here into the
         // same bookkeeping faces as the node's hitr. No hash echo rides the
         // pool ack (the wire-equality gate is a node-direct face); a false
         // reject still reconciles against the chain tip, and a 60s-silent
         // relay takes the same accept-unknown fallback.
-        if let Some((ph2, pbh2, pnonce2, punit2, ptoks2, submitted_at)) = pending_hit_pool.take() {
+        if let Some((ph2, pbh2, pnonce2, punit2, ptoks2, pface2, submitted_at)) =
+            pending_hit_pool.take()
+        {
             let ack = pool_hit_ack.take();
             let timed_out =
                 ack.is_none() && submitted_at.elapsed() >= std::time::Duration::from_secs(60);
             if ack.is_none() && !timed_out {
                 // still in flight — put it back and carry on
-                pending_hit_pool = Some((ph2, pbh2, pnonce2, punit2, ptoks2, submitted_at));
+                pending_hit_pool = Some((ph2, pbh2, pnonce2, punit2, ptoks2, pface2, submitted_at));
             } else {
                 if timed_out {
                     eprintln!("M8NET hit: pool relay silent 60s (accept-unknown); reconciling against the chain tip");
@@ -1262,7 +1390,8 @@
                     .as_ref()
                     .map(|a| a["ok"].as_bool().unwrap_or(false))
                     .unwrap_or(false);
-                if ok || tip_hash_is(&node_rpc, &pbh2) {
+                let tip_landed = !ok && tip_hash_is(&node_rpc, &pbh2);
+                if ok || tip_landed {
                     println!(
                         "M8NET HIT h={ph2} (pool relay{}) nonce={pnonce2} unit_ms={punit2:.0} hash={}.. toks={ptoks2:?}",
                         if ok { " ack" } else { " tip-reconciled" },
@@ -1285,6 +1414,61 @@
                     {
                         pending_fwd.push(fwd_h);
                     }
+                } else if timed_out {
+                    // The write into the old socket succeeded but the pool
+                    // never saw (or never relayed) the hit, and the tip does
+                    // not carry our block: ONE direct-node submit of the SAME
+                    // face before the face goes stale. Node-side single
+                    // acceptance per height makes the duplicate safe; without
+                    // this the block reward was lost permanently.
+                    eprintln!("M8NET hit: pool relay lost h={ph2}; one direct-node resubmit of the same face");
+                    let req2 = serde_json::json!({"hit": {"face": pface2,
+                        "verify_rpc": miner_rpc_listen.clone()}});
+                    match hit_submit_once(&node_rpc, &req2, 12) {
+                        Ok(v) => {
+                            let ok2 = v
+                                .get("hitr")
+                                .map(|o| o["ok"].as_bool().unwrap_or(false))
+                                .unwrap_or(false);
+                            let bh2s = v
+                                .get("hitr")
+                                .and_then(|o| o["hash"].as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if ok2 && (bh2s.is_empty() || bh2s == pbh2) {
+                                println!(
+                                    "M8NET HIT h={ph2} (direct resubmit) nonce={pnonce2} unit_ms={punit2:.0} hash={}..",
+                                    &pbh2[..16.min(pbh2.len())]
+                                );
+                                mined.push((ph2, pbh2.clone()));
+                                append_mined_log(&mined_log_path, ph2, &pbh2);
+                                if let Some((_, qf, ql)) = seal_queue.first().cloned() {
+                                    mined.retain(|(mh, _)| *mh > ql);
+                                    rewrite_mined_log(&mined_log_path, &mined);
+                                    seal_queue.remove(0);
+                                    println!(
+                                        "M8NET seal frontier advanced to h={ql} (seal covered [{qf}..={ql}]): {} candidate(s) remain",
+                                        mined.len()
+                                    );
+                                }
+                                let fwd_h = ph2;
+                                if pool.as_ref().map(|pl| pl.committed).unwrap_or(false)
+                                    && !pending_fwd.contains(&fwd_h)
+                                {
+                                    pending_fwd.push(fwd_h);
+                                }
+                            } else {
+                                println!(
+                                    "M8NET hit rejected h={ph2} (direct resubmit): hitr ok={ok2} hash={bh2s}"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            println!(
+                                "M8NET hit rejected h={ph2} (pool relay, direct resubmit also failed): {e} — the reward is lost if the block never landed"
+                            );
+                        }
+                    }
                 } else {
                     println!("M8NET hit rejected h={ph2} (pool relay): {ack:?}");
                 }
@@ -1304,7 +1488,15 @@
                 break;
             }
             let _ = expect_bits; // the pool compares digests, not bits — informational
-            let seed_b = hexb_v(&seed_hex);
+            let seed_b = match hexb_v(&seed_hex) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "M8NET pool spotcheck: malformed seed ({e}), skipped — the pool will age the id out"
+                    );
+                    continue;
+                }
+            };
             if seed_b.len() != 32 {
                 eprintln!(
                     "M8NET pool spotcheck: malformed seed (len {}), skipped — the pool will age the id out",
@@ -1354,6 +1546,14 @@
                 }
                 Err(e) => eprintln!("M8NET pool spotcheck recompute failed: {e}"),
             }
+            // same drain-interior liveness face as the verify drain (a
+            // spotcheck recompute is a full forward too)
+            if t_alive.elapsed().as_secs() >= alive_secs {
+                println!("M8NET alive (spotcheck drain) tip={} hits={n_hit}",
+                    tip.as_ref().map(|(th, _)| *th).unwrap_or(0));
+                let _ = std::io::stdout().flush();
+                t_alive = std::time::Instant::now();
+            }
         }
 
         // (b) tip refresh (peer disconnect -> fall back to local wait-and-keep-mining; G5 clause)
@@ -1390,7 +1590,7 @@
             poll_step!("set_read_timeout", link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok());
             poll_step!("send", link.write_all(b"{\"tip\":null}\n").ok());
             let mut r = std::io::BufReader::new(link);
-            poll_step!("read", r.read_line(&mut line).ok());
+            poll_step!("read", read_line_capped(&mut r, &mut line).ok());
             let v: serde_json::Value = poll_step!("json", serde_json::from_str(line.trim()).ok());
             let t = poll_step!("tip key", v.get("tip"));
             let height = poll_step!("height u64", t["height"].as_u64());
@@ -1484,15 +1684,34 @@
                             }
                             pool_fail_streak = 0;
                             fwd_stopped = false; // a fresh session re-arms the forwarder
-                            // A new pool session has no memory of the old
-                            // rounds: drop every stale forwarding face with
-                            // the re-arm so old heights can never count as
-                            // failures against the fresh session.
-                            pending_fwd.clear();
-                            awaiting_fwd_ack.clear();
+                            // The pool keys obligations off the miner's pk, not
+                            // the socket — they SURVIVE a connection blip. So a
+                            // reconnect must not amnesia them away (the old
+                            // blanket clear orphaned open obligations into
+                            // pool-side DELINQUENT, and stranded payments whose
+                            // report died with the socket):
+                            //  - unreported rounds stay queued (pending_fwd);
+                            //  - reported-but-unacked rounds move to the
+                            //    re-report queue with their ORIGINAL tx id — the
+                            //    pool's answers are idempotent (accept /
+                            //    already funded / already paid / no obligation
+                            //    are all success- or benign-shaped on this
+                            //    face), and first-binding keeps the same tx
+                            //    from funding a second round;
+                            //  - the in-flight round re-reports too.
+                            // Only the per-session pacing state is dropped.
+                            fwd_rereport.extend(awaiting_fwd_ack.drain(..));
+                            if let Some(fh) = fwd_in_flight.take() {
+                                if let Some(ftx) = fwd_in_flight_tx.take() {
+                                    if !fwd_rereport.iter().any(|(h, _)| *h == fh) {
+                                        fwd_rereport.push((fh, ftx));
+                                    }
+                                }
+                            } else {
+                                fwd_in_flight_tx = None;
+                            }
                             fwd_attempt_at.clear();
                             fwd_retry_at.clear();
-                            fwd_in_flight = None;
                             pool = Some(l);
                             tip = None; // the hello named a pool-side tip; refresh ours
                         }
@@ -1517,6 +1736,25 @@
         // coinbase − priced fee (pin 5), the fee must stay under
         // FWD_FEE_MARGIN, and one height per loop keeps the nonce/balance
         // arithmetic serial with FIFO ack resolution.
+        // Re-report drain (one per loop, FIFO ahead of fresh reports): a
+        // reconnect re-queues rounds whose ack died with the old socket.
+        // No new tx is built — the stored tx id is re-reported verbatim, so
+        // the node nonce is untouched and pool-side first-binding holds.
+        if !fwd_stopped {
+            if let Some(pl) = &pool {
+                if pl.committed && !fwd_rereport.is_empty() {
+                    if let Some((rh, rtx)) = fwd_rereport.first().cloned() {
+                        let rline = serde_json::json!({"fwd": {"tx_id": rtx,
+                            "height": rh, "from": miner_addr_hex66}})
+                            .to_string();
+                        if pool_write_line(pl, &rline) {
+                            fwd_rereport.remove(0);
+                            awaiting_fwd_ack.push((rh, rtx));
+                        }
+                    }
+                }
+            }
+        }
         if !fwd_stopped && fwd_may_send(fwd_in_flight) {
             if let Some(pl) = &pool {
                 if pl.committed && !pending_fwd.is_empty() {
@@ -1532,7 +1770,14 @@
                     let coin_m = tnet_core::v03::coinbase_for(fwd_h).0;
                     match node_acct_face(&node_rpc, &miner_addr_hex66) {
                         Some((balance, acct_nonce)) => {
-                            if balance >= coin_m.saturating_sub(FWD_FEE_MARGIN) {
+                            // the tx debits amount + fee == coin exactly, so
+                            // the gate must test the FULL debit: the old
+                            // coin−margin gate admitted balances inside the
+                            // margin band and produced a guaranteed
+                            // insufficient-funds rejection — a real strike
+                            // toward the 5-strike forwarder kill. Starting one
+                            // acct-poll later costs nothing (block cadence).
+                            if balance >= coin_m {
                                 match fwd_build_and_submit(
                                     &node_rpc,
                                     &miner_sk,
@@ -1553,7 +1798,8 @@
                                                 .entry(fwd_h)
                                                 .or_insert_with(std::time::Instant::now);
                                             fwd_in_flight = Some(fwd_h);
-                                            awaiting_fwd_ack.push(fwd_h);
+                                            fwd_in_flight_tx = Some(tx_id.clone());
+                                            awaiting_fwd_ack.push((fwd_h, tx_id));
                                             pending_fwd.remove(0);
                                         }
                                     }
@@ -1665,11 +1911,16 @@
                 .map_err(|e| format!("send: {e}"))?;
             let mut r = std::io::BufReader::new(link);
             let mut line = String::new();
-            r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+            read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
             let v: serde_json::Value =
                 serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e} (raw={line:?})"))?;
             if let Some(err) = v.get("err").and_then(|e| e.as_str()) {
-                return Err(err.to_string());
+                // node-origin errors are prefixed so downstream classification
+                // can tell a node refusal from a LOCAL template-parse error —
+                // both used to collide on the bare substring "seal", and a
+                // parse failure then mutated the seal memory (dropping real
+                // escrow) with no chain disagreement anywhere
+                return Err(format!("{NODE_ERR}{err}"));
             }
             let t = v.get("template").ok_or("missing template key")?;
             let height = t["height"].as_u64().ok_or("template height")?;
@@ -1709,7 +1960,20 @@
             for x in t["seals_echo"].as_array().ok_or("missing seals_echo")? {
                 let hex = x.as_str().ok_or("seals_echo entry")?.to_string();
                 let b = tnet_core::tx::hex_to_bytes(&hex).map_err(|e| format!("seal hex: {e}"))?;
-                seals.push(tnet_core::v03::decode_seal_v03(&b)?);
+                let dec = tnet_core::v03::decode_seal_v03(&b)?;
+                // template-fidelity, typed: the echo must re-encode
+                // byte-for-byte to what the node used for the state root
+                // (this check used to live behind loop-side asserts that
+                // panicked on encoder skew — a crash-restart loop instead
+                // of a typed round skip)
+                let re = tnet_core::v03::encode_seal_v03(&dec)
+                    .map_err(|e| format!("seal re-encode: {e}"))?;
+                if hexs(&re) != hex {
+                    return Err(
+                        "seal echo does not re-encode byte-identically (encoder skew)".into(),
+                    );
+                }
+                seals.push(dec);
                 seals_hex.push(hex);
             }
             // vouches_echo: the verified vouches riding this
@@ -1734,13 +1998,17 @@
         })();
         let got_tpl = match got_tpl {
             Ok(t) => Some(t),
-            // a seal refusal means the node's block_root validation disagrees
-            // with our mined-block memory. Bisect the front candidate instead
-            // of nuking every candidate: one stale entry then costs a few
-            // extra rounds, not the whole batch's escrow. Floor rule first:
-            // entries beyond the burn window are ash already — dropped
-            // outright, loudly.
-            Err(e) if e.contains("seal") => {
+            // a seal refusal FROM THE NODE means the node's block_root
+            // validation disagrees with our mined-block memory. Only
+            // node-origin errors (NODE_ERR prefix) qualify: local parse
+            // failures of the echo fields also used to match the bare
+            // "seal" substring and then bisected/dropped candidates with
+            // no chain disagreement anywhere. Bisect the front candidate
+            // instead of nuking every candidate: one stale entry then
+            // costs a few extra rounds, not the whole batch's escrow.
+            // Floor rule first: entries beyond the burn window are ash
+            // already — dropped outright, loudly.
+            Err(e) if e.starts_with(NODE_ERR) && e.contains("seal") => {
                 let before = mined.len();
                 mined.retain(|(mh, _)| *mh + tnet_core::v03::ESCROW_WINDOW > tip_h);
                 if mined.len() != before {
@@ -1820,10 +2088,10 @@
             }
             Err(_) => None,
         };
-        let (params, body_txs, body_seals, body_vouches, seals_expected_hex, vouches_expected_hex) =
+        let (params, body_txs, body_seals, body_vouches, _seals_hex, _vouches_hex) =
             match got_tpl {
             Some((
-                th, tprev, tbits, tsr, ttxs, tseals, tseals_hex, tvouches, tvouches_hex, tf_base,
+                th, tprev, tbits, tsr, ttxs, tseals, _tseals_hex, tvouches, _tvouches_hex, tf_base,
                 tf_burned,
             )) => {
                 // S2-a pin 1: trusted-face sentinel at the assemble site
@@ -1832,6 +2100,18 @@
                 // path). Protocol domain, not a monotonicity claim: bits 1-3
                 // are legitimate retargeted difficulty and must mine.
                 let tbits = require_template_bits(tbits);
+                // stale-template diagnostic: a template at or BEHIND a tip we
+                // already polled cannot be the node's next height (the other
+                // direction — node ahead of our poll — is a normal race).
+                // Mining it anyway is safe (acceptance arbitrates), but the
+                // silent wasted-GPU-round face used to have no log line.
+                if let Some((pth, _)) = &tip {
+                    if th <= *pth {
+                        eprintln!(
+                            "M8NET template h={th} is at/behind the polled tip h={pth} — stale template; mining it as authoritative (acceptance will arbitrate)"
+                        );
+                    }
+                }
                 // echo the template's fee face verbatim — the
                 // node priced THIS tx set under the same lock, so there is
                 // no tip race and no second computation. Only a pre-fee-face
@@ -1857,10 +2137,21 @@
                         }
                     },
                 };
+                // typed prev decode: node-controlled hex degrades to a loud
+                // round skip (no process exit on the mining path)
+                let tprev_b = match prev32(&tprev) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("M8NET template prev hash malformed ({e}); skipping this round");
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        tip = None; // force a refresh
+                        continue;
+                    }
+                };
                 (
                     tnet_core::v03::AssembleParams {
                         height: th,
-                        prev: prev32(&tprev),
+                        prev: tprev_b,
                         ts: ts_now, // > prev_ts by construction (wall clock ahead of the chain)
                         bits: tbits,
                         miner: miner_addr,
@@ -1871,8 +2162,8 @@
                     ttxs,
                     tseals,
                     tvouches,
-                    tseals_hex,
-                    tvouches_hex,
+                    _tseals_hex,
+                    _tvouches_hex,
                 )
             }
             None => {
@@ -1883,7 +2174,7 @@
                 // constant mines the wrong difficulty, so the round is
                 // refused loudly: no assemble, no submit. h % 50 == 0
                 // additionally needs a state_root feed the interim path
-                // cannot provide (the ruling window is tip < EPOCH2_BLOCKS,
+                // cannot provide (the interim window is tip < EPOCH2_BLOCKS,
                 // strict — h=30 itself needs a template).
                 if !interim_path_allowed(h) {
                     static PAUSED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1936,7 +2227,7 @@
                     pool_step!("set_read_timeout", link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok());
                     pool_step!("send", link.write_all(b"{\"pool\":null}\n").ok());
                     let mut r = std::io::BufReader::new(link);
-                    pool_step!("read", r.read_line(&mut line).ok());
+                    pool_step!("read", read_line_capped(&mut r, &mut line).ok());
                     let v: serde_json::Value = pool_step!("json", serde_json::from_str(line.trim()).ok());
                     let p = pool_step!("pool key", v.get("pool"));
                     let arr = pool_step!("pool txs", p["txs"].as_array()).clone();
@@ -1955,9 +2246,14 @@
                                 // the base charge rides the
                                 // header's base_fee — a tx whose fee cannot
                                 // cover it would reject at acceptance and
-                                // waste the slot; skip it here
-                                let charge = interim_base
-                                    .saturating_mul(tnet_core::v03::tx_weight(&tx).unwrap_or(0));
+                                // waste the slot; skip it here. Unknown
+                                // weight fails CLOSED (MAX/2 charge → skip),
+                                // the same direction body_fee_burned takes —
+                                // the old unwrap_or(0) included fee-less txs
+                                // the header would then overclaim for
+                                let charge = interim_base.saturating_mul(
+                                    tnet_core::v03::tx_weight(&tx).unwrap_or(u64::MAX / 2),
+                                );
                                 if tx.fee < charge {
                                     eprintln!(
                                         "M8NET pool tx skipped: fee {} below base charge {}",
@@ -1973,10 +2269,19 @@
                     Some(out)
                 })()
                 .unwrap_or_default();
+                let prev_b = match prev32(&prev_hex) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("M8NET interim prev hash malformed ({e}); skipping this round");
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        tip = None;
+                        continue;
+                    }
+                };
                 (
                     tnet_core::v03::AssembleParams {
                         height: h,
-                        prev: prev32(&prev_hex),
+                        prev: prev_b,
                         ts: ts_now,
                         bits: tnet_core::START_BITS as u8,
                         miner: miner_addr,
@@ -2002,35 +2307,11 @@
             },
         )
         .expect("assemble v0.3 block skeleton");
-        // template fidelity: the body's seals must be the echo's seals, and
-        // their wire faces must re-encode byte-for-byte to what the node
-        // used for the state root
-        assert_eq!(
-            block.body.seals.len(),
-            seals_expected_hex.len(),
-            "seals_echo mismatch — the template and the block disagree on seals"
-        );
-        for (b, hex) in block.body.seals.iter().zip(&seals_expected_hex) {
-            assert_eq!(
-                hexs(&tnet_core::v03::encode_seal_v03(b).expect("re-encode echo seal")),
-                *hex,
-                "seal wire mismatch vs template echo"
-            );
-        }
-        // vouches_echo fidelity: the body's vouches must be the
-        // echo's vouches, face for face (same contract as the seals above)
-        assert_eq!(
-            block.body.vouches.len(),
-            vouches_expected_hex.len(),
-            "vouches_echo mismatch — the template and the block disagree on vouches"
-        );
-        for (b, hex) in block.body.vouches.iter().zip(&vouches_expected_hex) {
-            assert_eq!(
-                hexs(&tnet_core::v03::encode_vouch_v03(b).expect("re-encode echo vouch")),
-                *hex,
-                "vouch wire mismatch vs template echo"
-            );
-        }
+        // template fidelity is proven TYPED in the fetch closure now (each
+        // echo entry must re-encode byte-for-byte, encoder skew = a loud
+        // round skip); the body here is built from exactly those decoded
+        // entries, so the old loop-side assert_eq!/expect pairs — which
+        // panicked the miner on node-controlled echo data — are retired.
         // (c) one mining attempt (judge loop: header skeleton -> seed -> prompt ->
         // draws -> 5x forward -> digests -> check_target). envelope_hash_v03
         // covers NO unit fields, so the seed derives from the assembled header
@@ -2123,7 +2404,16 @@
                     "miner": miner_pk_hex, "pow_digest": pd_hex,
                     "toks": toks_json, "logits_digest": logits_digest}})
                     .to_string();
-                pool_write_line(pl, &share_line);
+                // a failed share write is a lost settlement credit for this
+                // unit's work — loud, never silent (the write already flipped
+                // the liveness flag; the loop top reconnects and the next
+                // unit reports normally)
+                if !pool_write_line(pl, &share_line) {
+                    eprintln!(
+                        "M8NET pool: share write FAILED h={} (unit lost from settlement window)",
+                        params.height
+                    );
+                }
             }
         }
         if t_win.elapsed().as_secs() >= 60 {
@@ -2166,7 +2456,7 @@
         };
         let my_hash = tnet_core::v03::block_hash_v03(&block).expect("local header hash");
         let bh = hexs(&my_hash);
-        // S2-b §2 (ruling five): pool mode relays the hit THROUGH the pool —
+        // S2-b §2 (wire contract): pool mode relays the hit THROUGH the pool —
         // route_hit forwards it (with the L2 delegation advertisement) to the
         // node and opens the settlement obligation keyed by the block's
         // miner field. The answer comes back on this connection and is
@@ -2185,6 +2475,7 @@
                     nonce - 1,
                     unit_ms,
                     toks.clone(),
+                    hexs(&face),
                     std::time::Instant::now(),
                 ));
                 continue;
@@ -2225,7 +2516,12 @@
                     let quiet: u64 = std::env::var("TN_HIT_REPLY_QUIET_S")
                         .ok()
                         .and_then(|v| v.parse().ok())
-                        .unwrap_or(12);
+                        // 0 → set_read_timeout(ZERO) is Err(InvalidInput) in
+                        // std, which failed EVERY attempt before the request
+                        // was even written; huge values parked the hit (and
+                        // mining) for that long. Sane window: 1..=600s.
+                        .unwrap_or(12)
+                        .clamp(1, 600);
                     let mut last_err = String::new();
                     for attempt in 1..=attempts {
                         if attempt > 1 {
@@ -2292,6 +2588,11 @@ fn require_template_bits(tbits: u8) -> u8 {
     );
     tbits
 }
+
+/// Prefix stamped on node-origin RPC errors so error classifiers can tell a
+/// node refusal from a local parse failure of the same reply (the seal-memory
+/// bisection classifier must only ever react to the former).
+const NODE_ERR: &str = "node: ";
 
 // named aliases for the two wide protocol tuple types (clippy
 // type_complexity; layout and semantics unchanged).
@@ -2469,8 +2770,18 @@ fn pool_connect(
     pool_rx_tx: &std::sync::mpsc::Sender<serde_json::Value>,
     gpu_busy: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<PoolLink, String> {
-    use std::io::{BufRead as _, Write as _};
-    let s = std::net::TcpStream::connect(addr).map_err(|e| format!("connect: {e}"))?;
+    use std::io::Write as _;
+    // bounded connect: the pool dial runs on the main loop — an
+    // OS-default connect against a SYN-dropping endpoint stalls the whole
+    // loop (stop-file probe, verify queue, heartbeat included)
+    let s = {
+        let sa = std::net::ToSocketAddrs::to_socket_addrs(addr)
+            .map_err(|e| format!("resolve: {e}"))?
+            .next()
+            .ok_or_else(|| "resolve: no address".to_string())?;
+        std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_secs(3))
+    }
+    .map_err(|e| format!("connect: {e}"))?;
     s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
     s.set_write_timeout(Some(std::time::Duration::from_secs(10)))
@@ -2505,12 +2816,24 @@ fn pool_connect(
         }
         let mut r = std::io::BufReader::new(&s);
         let mut line = String::new();
-        r.read_line(&mut line).map_err(|e| format!("hello read: {e}"))?;
+        read_line_capped(&mut r, &mut line).map_err(|e| format!("hello read: {e}"))?;
         let v: serde_json::Value = serde_json::from_str(line.trim())
             .map_err(|e| format!("hello decode: {e} (raw={line:?})"))?;
         let h = v.get("hello").ok_or("missing hello key")?;
         if h["ok"].as_bool() == Some(true) {
-            share_bits = h["share_bits"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
+            // share target is REQUIRED and in-domain: a missing/zero value
+            // used to default to 0, which the classify clamp floors at 1
+            // bit — ~half of all units becoming share lines (the flood the
+            // clamp comment claimed could not happen)
+            share_bits = match h["share_bits"].as_u64() {
+                Some(v) if (1..=u32::MAX as u64).contains(&v) => v as u32,
+                _ => {
+                    return Err(
+                        "hello answer missing/invalid share_bits — refusing the session (a zero share target would turn half the units into junk shares)"
+                            .to_string(),
+                    )
+                }
+            };
             committed = h["committed"].as_bool().unwrap_or(false);
             break;
         }
@@ -2541,7 +2864,7 @@ fn pool_connect(
         let mut r = std::io::BufReader::new(rt);
         loop {
             let mut line = String::new();
-            match r.read_line(&mut line) {
+            match read_line_capped(&mut r, &mut line) {
                 Ok(0) => {
                     up2.store(false, std::sync::atomic::Ordering::Relaxed);
                     break;
@@ -2660,12 +2983,17 @@ fn node_tls_face() -> &'static Option<std::sync::Arc<rustls::ClientConfig>> {
 
 /// One node-RPC connection: plain TCP with TLS off, pinned TLS 1.3 with the
 /// face on (handshake refusal = a typed Err, never a plaintext fallback).
-/// `connect_timeout = Some(t)` bounds DNS+SYN the way the tip poll's 
-/// lane does; `None` keeps the OS-default connect semantics.
+/// `connect_timeout = Some(t)` bounds DNS+SYN the way the tip poll's
+/// lane does; `None` now means the shared 3s in-loop default rather than
+/// OS-default connect semantics — a SYN-dropping path stalls the main loop
+/// ~21s on Windows (minutes on Linux) per dial, which starves the stop-file
+/// probe, the verify queue and the heartbeat (the 2026-11-30 stall family;
+/// only the tip poll used to be bounded — now every dial site is).
 fn dial_node(
     node_rpc: &str,
     connect_timeout: Option<std::time::Duration>,
 ) -> Result<NodeLink, String> {
+    let connect_timeout = connect_timeout.or(Some(std::time::Duration::from_secs(3)));
     let sock = match connect_timeout {
         None => std::net::TcpStream::connect(node_rpc),
         Some(t) => {
@@ -2731,32 +3059,36 @@ impl std::io::Write for NodeLink {
 }
 
 fn node_acct_face(node_rpc: &str, addr_hex66: &str) -> Option<(u64, u64)> {
-    use std::io::{BufRead as _, Write as _};
+    use std::io::Write as _;
     let mut link = dial_node(node_rpc, None).ok()?;
     link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
     link.write_all(format!("{{\"acct\":{{\"a\":\"{addr_hex66}\"}}}}\n").as_bytes())
         .ok()?;
     let mut r = std::io::BufReader::new(link);
     let mut line = String::new();
-    r.read_line(&mut line).ok()?;
+    read_line_capped(&mut r, &mut line).ok()?;
     let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
     let a = v.get("acct")?;
-    Some((
-        a["balance"].as_u64().unwrap_or(0),
-        a["nonce"].as_u64().unwrap_or(0),
-    ))
+    // missing / wrong-type balance or nonce = a garbled answer, not a
+    // zero balance: return None (unreachable) like every other face —
+    // zero-defaults used to silently stall forwarding (balance 0) or
+    // feed nonce 0 into tx builds that then strike the forwarder dead
+    match (a["balance"].as_u64(), a["nonce"].as_u64()) {
+        (Some(b), Some(n)) => Some((b, n)),
+        _ => None,
+    }
 }
 
 /// The node's status face (fee schedule) — ONE source for fwd pricing, the
 /// same request the pool's payout batch and the sdk examples use.
 fn node_status_face(node_rpc: &str) -> Option<serde_json::Value> {
-    use std::io::{BufRead as _, Write as _};
+    use std::io::Write as _;
     let mut link = dial_node(node_rpc, None).ok()?;
     link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
     link.write_all(b"{\"status\":null}\n").ok()?;
     let mut r = std::io::BufReader::new(link);
     let mut line = String::new();
-    r.read_line(&mut line).ok()?;
+    read_line_capped(&mut r, &mut line).ok()?;
     serde_json::from_str(line.trim()).ok()
 }
 
@@ -2773,7 +3105,7 @@ fn fwd_build_and_submit(
     coinbase_miner_share: u64,
     acct_nonce: u64,
 ) -> Result<(String, u64), String> {
-    use std::io::{BufRead as _, Write as _};
+    use std::io::Write as _;
     let pool_wallet_hex = std::env::var("TN_POOL_WALLET")
         .ok()
         .filter(|s| !s.is_empty())
@@ -2811,7 +3143,7 @@ fn fwd_build_and_submit(
         .map_err(|e| format!("send: {e}"))?;
     let mut r = std::io::BufReader::new(link);
     let mut line = String::new();
-    r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+    read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
     let v: serde_json::Value =
         serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e}"))?;
     let err = v["err"].as_str().unwrap_or("");
@@ -2856,11 +3188,53 @@ fn vouches_of_template(
                 .ok_or("vouches_echo entry")?
                 .to_string();
             let b = tnet_core::tx::hex_to_bytes(&h).map_err(|e| format!("vouch hex: {e}"))?;
-            vouches.push(tnet_core::v03::decode_vouch_v03(&b)?);
+            let dec = tnet_core::v03::decode_vouch_v03(&b)?;
+            // template-fidelity, typed: the echo must re-encode byte-for-byte
+            // (encoder skew = a typed round skip, not a panic later at the
+            // assemble site)
+            let re = tnet_core::v03::encode_vouch_v03(&dec)
+                .map_err(|e| format!("vouch re-encode: {e}"))?;
+            if hexs(&re) != h {
+                return Err("vouch echo does not re-encode byte-identically (encoder skew)".into());
+            }
+            vouches.push(dec);
             hex.push(h);
         }
     }
     Ok((vouches, hex))
+}
+
+/// Verify-connection cap bookkeeping: the count is incremented at accept and
+/// decremented on handler exit (whatever path it exits by).
+struct ConnGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Wire-line cap: no honest node/pool/verify line is anywhere near 1 MiB;
+/// a peer streaming one giant line without a newline used to grow the
+/// read buffer without bound (remote memory DoS). Oversize = InvalidData;
+/// the caller drops the connection (the buffered remainder dies with it).
+const MAX_WIRE_LINE: usize = 1 << 20;
+fn read_line_capped(
+    r: &mut impl std::io::BufRead,
+    line: &mut String,
+) -> std::io::Result<usize> {
+    use std::io::{BufRead as _, Read as _};
+    // take() consumes the &mut reader (nothing uses it afterwards): reads
+    // are bounded to cap+1 bytes, so a newline-less flood cannot grow the
+    // String past the cap before the check fires
+    let mut limited = r.take((MAX_WIRE_LINE + 1) as u64);
+    let n = limited.read_line(line)?;
+    if n > MAX_WIRE_LINE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "wire line exceeds the 1 MiB cap",
+        ));
+    }
+    Ok(n)
 }
 
 /// One hit submission with the V2-2 heartbeat-aware read loop. Returns the
@@ -2871,19 +3245,35 @@ fn hit_submit_once(
     req: &serde_json::Value,
     quiet_secs: u64,
 ) -> Result<serde_json::Value, String> {
-    use std::io::{BufRead, Write as _};
+    use std::io::Write as _;
     let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
     link.set_read_timeout(Some(std::time::Duration::from_secs(quiet_secs)))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
     link.write_all(format!("{req}\n").as_bytes())
         .map_err(|e| format!("send: {e}"))?;
     let mut r = std::io::BufReader::new(link);
+    // budget on non-answer lines: any received line re-arms the quiet
+    // deadline, so a node streaming endless junk (or hitp forever) used to
+    // hang the hit in flight indefinitely while the liveness face kept
+    // claiming alive — never reaching the capped-resubmit path
+    let mut junk_lines = 0usize;
+    let mut junk_bytes = 0usize;
     loop {
         let mut line = String::new();
-        let n = r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+        let n = match read_line_capped(&mut r, &mut line) {
+            Ok(n) => n,
+            Err(e) => return Err(format!("read: {e}")),
+        };
         if n == 0 {
             return Err(format!(
                 "connection closed without hitr (quiet window {quiet_secs}s class)"
+            ));
+        }
+        junk_lines += 1;
+        junk_bytes += n;
+        if junk_lines > 64 || junk_bytes > 256 * 1024 {
+            return Err(format!(
+                "hit reply stream produced no hitr answer in {junk_lines} lines / {junk_bytes} bytes — treating as transport failure"
             ));
         }
         let v: serde_json::Value = match serde_json::from_str(line.trim()) {
@@ -2908,14 +3298,14 @@ fn hit_submit_once(
 /// detection after a resubmit race; any probe error reads as false).
 fn tip_hash_is(node_rpc: &str, hash_hex: &str) -> bool {
     (|| -> Result<bool, String> {
-        use std::io::{BufRead, Write as _};
+        use std::io::Write as _;
         let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
         link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .map_err(|e| e.to_string())?;
         link.write_all(b"{\"tip\":null}\n").map_err(|e| e.to_string())?;
         let mut r = std::io::BufReader::new(link);
         let mut line = String::new();
-        r.read_line(&mut line).map_err(|e| e.to_string())?;
+        read_line_capped(&mut r, &mut line).map_err(|e| e.to_string())?;
         let v: serde_json::Value = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
         Ok(v["tip"]["hash"]
             .as_str()
@@ -2925,36 +3315,35 @@ fn tip_hash_is(node_rpc: &str, hash_hex: &str) -> bool {
     .unwrap_or(false)
 }
 
-// (ruling #10): the tip hash is NODE-CONTROLLED input — a malformed
+// (typed-decode contract): the tip hash is NODE-CONTROLLED input — a malformed
 // (odd-length, non-hex, wrong-size) answer used to panic the miner at three
 // points below (slice, radix decode, copy_from_slice). All three now die
-// typed and loud instead; the honest path is byte-identical.
-fn prev_hex_bytes(s: &str) -> Vec<u8> {
+// typed instead — and the decode returns a Result rather than exiting the
+// process: the same decoder sits on the verify-RPC and pool-spotcheck faces,
+// where network-reachable input must degrade (a typed refusal to one peer)
+// and never kill the whole miner (full-repo audit 2026-12-12).
+fn prev_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
     if !s.len().is_multiple_of(2) {
-        eprintln!("M8NET FATAL: tip hash hex has odd length {}", s.len());
-        std::process::exit(1);
+        return Err(format!("hex has odd length {}", s.len()));
     }
     (0..s.len())
         .step_by(2)
         .map(|i| {
-            u8::from_str_radix(&s[i..i + 2], 16).unwrap_or_else(|e| {
-                eprintln!("M8NET FATAL: tip hash hex decode failed at byte {i}: {e}");
-                std::process::exit(1);
-            })
+            u8::from_str_radix(&s[i..i + 2], 16)
+                .map_err(|e| format!("hex decode failed at byte {i}: {e}"))
         })
         .collect()
 }
 
 /// Tip-hash hex -> the 32B prev a v0.3 header carries.
-fn prev32(s: &str) -> [u8; 32] {
-    let v = prev_hex_bytes(s);
+fn prev32(s: &str) -> Result<[u8; 32], String> {
+    let v = prev_hex_bytes(s)?;
     let mut a = [0u8; 32];
     if v.len() != 32 {
-        eprintln!("M8NET FATAL: tip hash hex is {} bytes, want 32", v.len());
-        std::process::exit(1);
+        return Err(format!("hash hex is {} bytes, want 32", v.len()));
     }
     a.copy_from_slice(&v);
-    a
+    Ok(a)
 }
 
 // ---- C3/C4: mined-block memory (seal candidates) -------------------------
@@ -2967,27 +3356,75 @@ fn prev32(s: &str) -> [u8; 32] {
 // authority: a refusal means our memory disagrees with the chain, and the
 // memory is cleared and rebuilt honestly.
 
+/// A well-formed 32-byte hash hex — the only shape a mined-log or
+/// chain-pair hash may take. Anything else is disk/node corruption and is
+/// skipped loudly at the entry points, never sliced by the seal builder
+/// (a short or non-hex string used to panic the slice or exit(7) the
+/// whole miner at the next seal trigger).
+fn is_hash64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn load_mined_log(path: &std::path::Path) -> Vec<(u64, String)> {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(_) => return Vec::new(),
     };
     let mut out = Vec::new();
+    let mut skipped = 0usize;
     for (i, line) in content.lines().enumerate() {
         let l = line.trim();
         if l.is_empty() {
             continue;
         }
-        let v: serde_json::Value = serde_json::from_str(l)
-            .unwrap_or_else(|e| panic!("mined log {} line {} corrupt: {e} — refusing to mine on damaged seal memory", path.display(), i + 1));
-        let h = v["h"].as_u64().unwrap_or_else(|| panic!("mined log {} line {} missing h", path.display(), i + 1));
-        let hash = v["hash"].as_str().unwrap_or_else(|| panic!("mined log {} line {} missing hash", path.display(), i + 1)).to_string();
-        if v["sealed"].as_bool().unwrap_or(false) {
-            continue; // covered by a landed seal: not a candidate any more
+        // Corrupt / torn lines (a crash mid-append leaves a truncated final
+        // line) are SKIPPED loudly, not fatal: the seal-memory doctrine is
+        // that an honest under-count costs escrow but never slashes, and a
+        // boot panic used to park the miner until a human repaired the file
+        // by hand. A large skip count still shows up verbatim in the log.
+        let parsed = serde_json::from_str::<serde_json::Value>(l).ok().and_then(|v| {
+            let h = v["h"].as_u64()?;
+            let hash = v["hash"].as_str()?;
+            if !is_hash64(hash) {
+                return None;
+            }
+            Some((h, hash.to_string()))
+        });
+        match parsed {
+            Some((h, hash)) => {
+                if v_sealed_is_true(l) {
+                    continue; // covered by a landed seal: not a candidate any more
+                }
+                out.push((h, hash));
+            }
+            None => {
+                skipped += 1;
+                eprintln!(
+                    "mined log {} line {}: corrupt/torn/invalid entry skipped (under-count, safe direction)",
+                    path.display(),
+                    i + 1
+                );
+            }
         }
-        out.push((h, hash));
+    }
+    if skipped > 0 {
+        eprintln!(
+            "mined log {} : {} damaged line(s) skipped on load — seal candidates restored: {}",
+            path.display(),
+            skipped,
+            out.len()
+        );
     }
     out
+}
+
+/// the sealed flag, re-parsed from the raw line (kept beside the skip logic
+/// so a damaged line never reaches the sealed check at all)
+fn v_sealed_is_true(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| v["sealed"].as_bool())
+        .unwrap_or(false)
 }
 
 fn append_mined_log(path: &std::path::Path, h: u64, hash_hex: &str) {
@@ -3024,7 +3461,28 @@ fn rewrite_mined_log(path: &std::path::Path, mined: &[(u64, String)]) {
     f.write_all(out.as_bytes()).expect("mined log tmp rewrite");
     f.sync_all().expect("mined log tmp rewrite fsync");
     drop(f);
-    std::fs::rename(&tmp, path).expect("mined log tmp rename");
+    // the rename is the atomic-replace commit point; on Windows a reader
+    // (tail/log shipper) holding the target open without FILE_SHARE_DELETE
+    // makes it fail — retry, and on final failure keep the tmp (full new
+    // content preserved for recovery) instead of panicking the miner at the
+    // frontier-advance moment
+    for attempt in 1..=3 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return,
+            Err(e) if attempt < 3 => {
+                eprintln!(
+                    "mined log rename failed (attempt {attempt}): {e}; retrying"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            Err(e) => {
+                eprintln!(
+                    "mined log rename failed after retries: {e} — new content preserved at {} (the in-memory frontier stays authoritative)",
+                    tmp.display()
+                );
+            }
+        }
+    }
 }
 
 /// Build the seal hex for the oldest unsealed run (cap SEAL_RUN_MAX per
@@ -3064,6 +3522,11 @@ fn build_seal_hex_range(
             );
             actual_last = prev_mh;
             break;
+        }
+        if !is_hash64(hash_hex) {
+            return Err(format!(
+                "mined hash for h={mh} is not 64 hex chars (entries are validated at load/merge — this is an internal invariant break)"
+            ));
         }
         let mut hb = [0u8; 32];
         for i in 0..32 {
@@ -3116,6 +3579,15 @@ fn merge_chain_pairs(
     for p in pairs {
         let h = p[0].as_u64().ok_or("pair: no height")?;
         let hash = p[1].as_str().ok_or("pair: no hash")?.to_string();
+        // a malformed hash must never correct a workset entry (it would
+        // poison the seal builder); skip it loudly instead
+        if !is_hash64(&hash) {
+            eprintln!(
+                "M8NET seal memory reconcile: chain pair h={h} carries a malformed hash (len {}), skipped",
+                hash.len()
+            );
+            continue;
+        }
         match mined.binary_search_by(|(mh, _)| mh.cmp(&h)) {
             Ok(i) => {
                 if mined[i].1 != hash {
@@ -3152,7 +3624,7 @@ fn rebuild_mined_from_chain(
     mined: &mut Vec<(u64, String)>,
 ) -> Result<(usize, usize, usize), String> {
     let q = |msg: &str| -> Result<serde_json::Value, String> {
-        use std::io::{BufRead as _, Write as _};
+        use std::io::Write as _;
         let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
         link.set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .map_err(|e| format!("set_read_timeout: {e}"))?;
@@ -3160,19 +3632,39 @@ fn rebuild_mined_from_chain(
             .map_err(|e| format!("send: {e}"))?;
         let mut r = std::io::BufReader::new(link);
         let mut line = String::new();
-        r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+        read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
         serde_json::from_str::<serde_json::Value>(line.trim())
             .map_err(|e| format!("decode: {e} (raw={line:?})"))
     };
     let tip = q("{\"tip\":null}")?["tip"]["height"]
         .as_u64()
         .ok_or("tip: no height")?;
+    // sanity bound on the node-reported tip: the walk is page-sequential
+    // and a confused/hostile tip used to make it effectively unbounded and
+    // silent (thousands of RPCs, no output, no stop probe). 10M heights is
+    // ~40k pages — far beyond any chain this binary will ever point at;
+    // beyond it the cache stands alone (the documented safe failure).
+    if tip > 10_000_000 {
+        return Err(format!(
+            "reconcile: node reports tip h={tip} — outside the sane domain; the jsonl cache stands alone this boot"
+        ));
+    }
     mined.sort_by_key(|(mh, _)| *mh);
     let mut corrected = 0usize;
     let mut excluded = 0usize;
     let mut confirmed: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
     let mut from = 1u64;
+    let mut pages = 0usize;
     while from <= tip {
+        // stop-file probe at every page boundary: the walk can take a
+        // while on a long chain and a graceful stop must not wait for it
+        if stop_file_set() {
+            return Err("reconcile interrupted by the stop file".into());
+        }
+        pages += 1;
+        if pages % 16 == 0 {
+            eprintln!("M8NET seal memory reconcile: paged through h={from}..");
+        }
         let to = (from + 255).min(tip);
         let req = serde_json::json!({"mine": {"miner": hexs(miner_addr), "from": from, "to": to}});
         let resp = q(&req.to_string())?;
@@ -3201,7 +3693,7 @@ fn rebuild_mined_from_chain(
     Ok((excluded, corrected, pruned))
 }
 
-fn hexb_v(s: &str) -> Vec<u8> {
+fn hexb_v(s: &str) -> Result<Vec<u8>, String> {
     prev_hex_bytes(s)
 }
 
@@ -3458,7 +3950,7 @@ mod bits_fix_tests {
     }
 
     // S2-a pin 8: the interim window is tip < EPOCH2_BLOCKS minus the
-    // state_root heights (h % 50 == 0); h=30 itself — the ruling's strict
+    // state_root heights (h % 50 == 0); h=30 itself — the strict
     // bound — and every %50 height refuse.
     #[test]
     fn interim_window_is_epoch1_strict() {
@@ -3637,7 +4129,7 @@ mod pool_client_pins {
 #[cfg(test)]
 mod node_dial_tls_tests {
     use super::*;
-    use std::io::{BufRead as _, Write as _};
+    use std::io::Write as _;
 
     /// E6 RPC TLS (C4): the miner's node-RPC dial face proven
     /// end-to-end — a real rustls server (the transport module's own
@@ -3671,8 +4163,7 @@ mod node_dial_tls_tests {
             let (sock, _) = listener.accept().expect("tls: accept");
             let mut s = tls::server_handshake(sock, &server_cfg).expect("tls: server handshake");
             let mut line = String::new();
-            std::io::BufReader::new(&mut s)
-                .read_line(&mut line)
+            read_line_capped(&mut std::io::BufReader::new(&mut s), &mut line)
                 .expect("tls: server read");
             assert!(
                 line.contains("\"tip\""),
@@ -3689,7 +4180,7 @@ mod node_dial_tls_tests {
         link.write_all(b"{\"tip\":null}\n").expect("tls: send");
         let mut r = std::io::BufReader::new(link);
         let mut line = String::new();
-        r.read_line(&mut line).expect("tls: read");
+        read_line_capped(&mut r, &mut line).expect("tls: read");
         assert!(
             line.contains("\"height\":7"),
             "tip answer must roundtrip through the pinned link: {line:?}"

@@ -43,7 +43,7 @@
 #   ssh <221-host> -- miner-ctl stop --preset 221 --stop-file <stop-file-path>
 set -euo pipefail
 
-# platform default image name (P24 lesson: Linux runs the no-suffix real name)
+# platform default image name (lesson from the field: Linux runs the no-suffix real name)
 case "$(uname -s)" in Linux) DEFAULT_EXE="mine_8b_net";; *) DEFAULT_EXE="mine_8b_net.exe";; esac
 EXE_NAME="$DEFAULT_EXE"      # anchored process face (exact image name); --exe overrides
 PRESET=""                    # 4090 | 221
@@ -210,6 +210,11 @@ case "$CMD" in
     ( cd "$WORKDIR"
       set -a
       while IFS= read -r line; do
+        # trim leading whitespace FIRST: an indented comment or blank line
+        # used to fall through as an invalid identifier and abort the launch
+        # subshell under set -e (the dry-run preview already excluded these
+        # via grep, so the two faces disagreed)
+        line="${line#"${line%%[![:space:]]*}"}"
         case "$line" in ''|\#*) continue;; esac
         k=${line%%=*}
         [ -n "$k" ] || continue

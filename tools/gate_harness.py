@@ -151,7 +151,7 @@ def main():
             if not chunk:
                 break
             buf += chunk
-            vrbs += buf.count(b'"vrb"')
+            vrbs += chunk.count(b'"vrb"')  # count the CHUNK: buf.count re-counted every earlier chunk on each recv (3 chunks of 1 = 6)
             if b'"vr"' in buf:
                 break
         reply_ts.append((i, now(), buf[:60], buf, vrbs))
@@ -212,13 +212,18 @@ def main():
     print(f"[{a.label}] rc={rc} exit_at+{t_exit-t_touch:.1f}s fatal={fatal[:2]}")
     print(f"[{a.label}] detect={'%.2f' % delta + 's' if delta else 'NOT DETECTED'} "
           f"(STOP->log line)")
-    print(f"[{a.label}] GATE {'PASS' if delta is not None and delta < 5.0 else 'FAIL'} (<5s)")
+    # the gate is the whole docstring contract: stop detection <5s AND a
+    # clean process exit (rc=0, not a wedge past the deadline) AND zero
+    # FATAL/panic lines. Exit code follows the verdict so pipelines and the
+    # project's exit-code gate discipline read the truth.
+    gate_pass = delta is not None and delta < 5.0 and rc == 0 and not fatal
+    print(f"[{a.label}] GATE {'PASS' if gate_pass else 'FAIL'} (<5s stop detect, rc=0 clean exit, no FATAL/panic)")
     for i, t, d, buf, vrbs in reply_ts:
         print(f"[{a.label}] reply job{i} +{t-t_touch:+.2f}s vrbs={vrbs} {d!r}")
     if a.heartbeat:
         tot = sum(v for _, _, _, _, v in reply_ts)
         print(f"[{a.label}] HEARTBEAT total vrb lines: {tot} "
-              f"({'ON-face PASS' if tot > 0 else 'OFF-face (0 expected)' if not a.heartbeat else 'FAIL'}")
+              f"({'ON-face PASS' if tot > 0 else 'OFF-face (0 expected)' if not a.heartbeat else 'FAIL'})")
     if a.save_replies:
         with open(a.save_replies, "w", encoding="utf-8") as rf:
             for i, t, d, buf, vrbs in reply_ts:
@@ -226,6 +231,8 @@ def main():
                     "utf-8", errors="replace").strip()}) + "\n")
         print(f"[{a.label}] replies -> {a.save_replies}")
     log.close()
+    if not gate_pass:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

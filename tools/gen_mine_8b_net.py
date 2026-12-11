@@ -17,25 +17,28 @@ Tail input   = mine_8b_net_tail.rs (this directory; a fragment by design —
 Output       = ../crates/vidi-mine/src/bin/mine_8b_net.rs (testnet miner bin).
 
 Assembly rules:
-  [header] + mine_8b.rs lines 2..=1417 (judge loop verbatim: WGSL / kernels /
-  pipeline primitives / pow_seed / chacha20 / draws_bytes / SMP1 sampler
-  family) + main() opening clone segment (manifest / gains / embed constants /
-  fx constants gate / device / pipelines / buffers / stage wrappers,
-  fixture-only lines excluded) + tail (network loop + forward closure +
-  domain-string substitution notes).
+  [header] + mine_8b.rs from the doc tail through the judge loop verbatim
+  (WGSL / kernels / pipeline primitives / pow_seed / chacha20 / draws_bytes /
+  SMP1 sampler family) + main() opening clone segment (manifest / gains /
+  embed constants / fx constants gate / device / pipelines / buffers / stage
+  wrappers, fixture-only segments excluded) + tail (network loop + forward
+  closure + domain-string substitution notes).
 
-Excluded lines (fixture-only, not needed by the network loop):
-  1446-1458  fixture_ids / exp_tape / exp_logits_full (U4 anchors, skips the
-             471MB logits.bin read)
-  1465       prompts.bin read (net prompts all come from pow2)
-  1484-1494  M8_OUT / units load / units print
+Excluded segments (fixture-only, not needed by the network loop; located by
+their content anchors, never by line numbers):
+  fixture_ids / exp_tape / exp_logits_full  (U4 anchors, skip the 471MB
+                                            logits.bin read)
+  prompts.bin read                          (net prompts all come from pow2)
+  M8_OUT / units load / units print
 
 Rewritten lines (only 2, path configuration):
-  1419  pack dir      -> TN_PACK_DIR env (fallback points into vidi-kernels
-                         vectors via a monorepo-relative path)
-  1461  fixtures dir  -> TN_U4DIR env (same scheme)
+  pack dir      -> TN_PACK_DIR env (fallback points into vidi-kernels
+                   vectors via a monorepo-relative path)
+  fixtures dir  -> TN_U4DIR env (same scheme)
 
-Boundary asserts guard against judge-loop line drift before cloning.
+Boundary asserts guard against judge-loop drift before cloning: every anchor
+is asserted to occur EXACTLY ONCE and the anchor chain must be strictly
+ordered, so drift breaks the generator loudly instead of mis-slicing.
 """
 from pathlib import Path
 import re
@@ -55,9 +58,10 @@ HEADER = """\
 //!
 //! [mine_8b_net — testnet v0 miner (programmatic clone of mine_8b.rs + network loop);
 //! clone discipline: this file is assembled mechanically by tools/gen_mine_8b_net.py from
-//! the frozen judge-loop base mine_8b.rs (vidi-kernels repo) — lines 2..=1417 verbatim +
-//! selected clones from the opening of main(), domain-string substitutions annotated case
-//! by case in the tail segment, the frozen base itself unmodified. Environment variables:
+//! the frozen judge-loop base mine_8b.rs (vidi-kernels repo) — anchor-delimited verbatim
+//! segments + selected clones from the opening of main(), domain-string substitutions
+//! annotated case by case in the tail segment, the frozen base itself unmodified.
+//! Environment variables:
 //! TN_PACK_DIR / TN_U4DIR / TN_NODE_RPC / TN_MINER_RPC / TN_MINER_ID / TN_KEY /
 //! TN_STOP_FILE. The node-RPC dial face is TLS-capable: TN_NODE_TLS=1 +
 //! TN_NODE_PIN (comma-separated cert fingerprints) dial the node through the
@@ -88,26 +92,38 @@ def main() -> None:
     # anchors are located by CONTENT, not by hardcoded line numbers —
     # the judge-loop base legitimately drifts (typed-death lanes add lines),
     # and a content anchor re-asserts structure where a line number could
-    # only silently mis-slice. Every anchor must occur exactly once.
-    def find_first(pred, what: str, start: int = 0) -> int:
+    # only silently mis-slice. Each anchor asserts EXACTLY ONE occurrence
+    # WITHIN ITS SEARCH WINDOW (the same window find-first uses): a bare
+    # first-hit search could silently anchor on a wrong occurrence (a doc
+    # comment naming pow_seed, a future `log2e_bias` identifier shadowing
+    # the `log2e_b` needle) and truncate the cloned segment. Windowing is
+    # load-bearing: substring needles legitimately appear in doc comments
+    # earlier in the file, so uniqueness is claimed per window, not globally.
+    def anchor(pred, what: str, start: int = 0) -> int:
+        n = sum(1 for l in lines[start:] if pred(l))
+        assert n == 1, (
+            f"anchor {what}: {n} occurrences at/after line {start + 1}, want exactly 1"
+        )
         for i in range(start, len(lines)):
             if pred(lines[i]):
-                return i  # 0-based index of the FIRST hit
+                return i  # 0-based index of the window's unique hit
         raise AssertionError(f"anchor {what}: no hit at/after line {start + 1}")
 
-    i_main = find_first(lambda l: l.startswith("fn main()"), "fn main()")
-    i_pow_seed = find_first(lambda l: l.startswith("fn pow_seed"), "fn pow_seed")
-    i_sampler = find_first(lambda l: l.startswith("fn sampler"), "fn sampler")
-    i_dir = find_first(lambda l: "let dir = PathBuf" in l, "let dir = PathBuf", i_main)
-    i_fixture = find_first(lambda l: "let fixture_ids" in l, "fixture_ids", i_dir)
-    i_u4dir = find_first(lambda l: "let u4dir = PathBuf" in l, "let u4dir = PathBuf", i_fixture)
-    i_prompts = find_first(lambda l: "prompts_bin = read" in l, "prompts_bin = read", i_u4dir)
-    i_out_path = find_first(lambda l: "let out_path" in l, "out_path", i_prompts)
-    i_const = find_first(lambda l: l.strip().startswith("// ---- constants"), "// ---- constants", i_out_path)
-    i_x0 = find_first(lambda l: "let mut x0_bytes" in l, "let mut x0_bytes", i_const)
-    i_log2e = find_first(lambda l: "log2e_b" in l, "log2e_b", i_x0)
+    i_main = anchor(lambda l: l.startswith("fn main()"), "fn main()")
+    i_pow_seed = anchor(lambda l: l.startswith("fn pow_seed"), "fn pow_seed")
+    i_sampler = anchor(lambda l: l.startswith("fn sampler"), "fn sampler")
+    i_dir = anchor(lambda l: "let dir = PathBuf" in l, "let dir = PathBuf", i_main)
+    i_fixture = anchor(lambda l: "let fixture_ids" in l, "fixture_ids", i_dir)
+    i_u4dir = anchor(lambda l: "let u4dir = PathBuf" in l, "let u4dir = PathBuf", i_fixture)
+    i_prompts = anchor(lambda l: "prompts_bin = read" in l, "prompts_bin = read", i_u4dir)
+    i_out_path = anchor(lambda l: "let out_path" in l, "out_path", i_prompts)
+    i_const = anchor(lambda l: l.strip().startswith("// ---- constants"), "// ---- constants", i_out_path)
+    i_x0 = anchor(lambda l: "let mut x0_bytes" in l, "let mut x0_bytes", i_const)
+    i_log2e = anchor(lambda l: "let log2e_b" in l, "let log2e_b", i_x0)
     # structural sanity: the anchor CHAIN must be strictly ordered (each
-    # segment slice is derived from its neighbours, so order is the invariant)
+    # segment slice is derived from its neighbours, so order is the invariant),
+    # and main() must sit deep enough for the two-lines-back look below
+    assert i_main >= 2, "fn main() too close to the file head for the sampler-closing check"
     chain = [i_pow_seed, i_sampler, i_main, i_dir, i_fixture, i_u4dir,
              i_prompts, i_out_path, i_const, i_x0, i_log2e]
     assert all(a < b for a, b in zip(chain, chain[1:])), f"anchor chain out of order: {chain}"
@@ -147,13 +163,13 @@ def main() -> None:
     # print-pk injection below).
     assert out.count("fn main() {\n") == 1, "tls mod injection anchor must be unique"
     out = out.replace("fn main() {\n", TLS_MOD_BLOCK + "fn main() {\n", 1)
-    # Source-of-truth back-port (dispatcher ruling 2026-11-28):
-    # the --print-pk ops face was hand-added to the PRODUCT
-    # (commit 0300390) and the generator was never updated, so re-running the
+    # Source-of-truth back-port (2026-11-28):
+    # the --print-pk ops face was hand-added to the PRODUCT source
+    # directly and the generator was never updated, so re-running the
     # generator silently dropped it. It lives in the cloned main() opening
     # region (between the judge loop and the main body), which the tail cannot
     # express - so it is injected here, the same post-assembly mechanism as the
-    # 221 rewrite below. The anchor must occur exactly once: a kernels change
+    # no-ReBAR rewrite below. The anchor must occur exactly once: a kernels change
     # that moves "fn main() {" trips this assert (it is the sentinel).
     PRINT_PK_BLOCK = """    // --print-pk ops face — load TN_KEY, print the ML-DSA-87 public
     // key hex + address, exit 0. Runs BEFORE any pack/model initialization
@@ -240,9 +256,9 @@ def main() -> None:
     out = out.replace(
         "fn main() {\n", "fn main() {\n" + PRINT_PK_BLOCK + BACKEND_ARGS_BLOCK, 1
     )
-    # 221 no-ReBAR compatibility rewrite (net clone only; frozen base untouched):
-    # mapped_at_creation on huge buffers needs resizable-BAR headroom (221 = BAR
-    # 256MB), so staging is driven with explicit MAP_WRITE staging + queue writes;
+    # no-ReBAR compatibility rewrite (net clone only; frozen base untouched):
+    # mapped_at_creation on huge buffers needs resizable-BAR headroom (a
+    # 256MB-BAR card is the constrained case), so staging is driven with explicit MAP_WRITE staging + queue writes;
     # the bytes entering VRAM stay bit-identical, forward semantics unchanged.
     STORAGE_BUF_OLD = """    fn storage_buf(device: &wgpu::Device, bytes: &[u8], extra: wgpu::BufferUsages) -> wgpu::Buffer {
         let b = device.create_buffer(&wgpu::BufferDescriptor {
@@ -257,13 +273,23 @@ def main() -> None:
         b.unmap();
         b
     }"""
-    STORAGE_BUF_NEW = """    // [221 no-ReBAR compatibility rewrite v5 (net clone only)] write_buffer's internal staging
+    STORAGE_BUF_NEW = """    // [no-ReBAR compatibility rewrite v5 (net clone only)] write_buffer's internal staging
     // lands in BAR1 by gpu-alloc preference (256MB total / ~29MB free; under dwm churn even 4MB
     // can be momentarily short -> unrecoverable hard panic). Switch to explicit MAP staging: a
     // 4MB MAP_WRITE buffer with map_async + memcpy + unmap + copy_buffer_to_buffer + a Wait
     // submit; map failure is recoverable inside the callback (5 retries). The bytes entering
     // VRAM stay bit-identical; forward semantics unchanged.
     let bar1_write = |device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::Buffer, offset: u64, chunk: &[u8]| {
+        // this staging path requires 4-byte alignment (wgpu
+        // COPY_BUFFER_ALIGNMENT) — a precondition the mapped_at_creation
+        // path it replaced did not have. All current call sites pass
+        // to_le_bytes-shaped buffers (8/4-byte elements), so the assert
+        // documents the invariant instead of discovering it as a runtime
+        // validation error on a future unaligned tensor.
+        assert!(
+            chunk.len() % 4 == 0 && offset % 4 == 0,
+            "BAR1 staging requires 4-byte alignment (COPY_BUFFER_ALIGNMENT)"
+        );
         let st = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: chunk.len() as u64,
@@ -332,7 +358,7 @@ def main() -> None:
         rb.unmap();
         out
     }"""
-    READBACK_NEW = """    // [221 no-ReBAR compatibility rewrite v7 (net clone only)] adaptive chunked readback:
+    READBACK_NEW = """    // [no-ReBAR compatibility rewrite v7 (net clone only)] adaptive chunked readback:
     // starts at 32MB (fewer chunks, lower overhead on fast machines); on MAP rejection (BAR1
     // constrained) drop cand and rebuild halved (no map state carried across attempts), floor
     // 4MB. One Wait per round (map request -> copy -> submit -> poll complete in a single pass).
@@ -411,7 +437,7 @@ def main() -> None:
         rb.unmap();
         out
     }"""
-    READBACK_R_NEW = """    // [221 no-ReBAR compatibility rewrite (net clone only)] fixed-offset readback = alias of readback_at
+    READBACK_R_NEW = """    // [no-ReBAR compatibility rewrite (net clone only)] fixed-offset readback = alias of readback_at
     fn readback_range(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, offset: u64, size: u64) -> Vec<u8> {
         readback_at(device, queue, b, offset, size)
     }"""
@@ -443,27 +469,46 @@ def main() -> None:
         assert probe in out, f"clone integrity: {probe} missing"
     # frozen norma domain strings must not appear in the new network-loop segment
     tail_pos = out.find("Network loop (mine_8b_net new segment")
+    # the sentinel itself is part of the contract: without this assert a
+    # reworded tail banner makes find() return -1 and the leak scan becomes
+    # vacuously green (searching from the last character finds nothing,
+    # always)
+    assert tail_pos != -1, "tail segment sentinel missing — the norma-leak scan would be vacuous"
     assert out.find('update(b"norma', tail_pos) == -1, "norma domain update leaked into new segment"
     # hygiene: no private archive paths anywhere in the generated product.
     # Structural form: the product is English/ASCII-only Rust source, so ANY
-    # CJK / fullwidth code point is a leak by construction — stronger than
+    # CJK-family code point is a leak by construction — stronger than
     # banning specific directory names, and this generator file (public tree
-    # itself) carries no literal or escaped internal names to do it.
+    # itself) carries no literal or escaped internal names to do it. The
+    # scan covers the whole CJK family plus Cyrillic (kana U+3040-30FF,
+    # hangul U+AC00-D7AF, ext-A U+3400-4DBF, compat ideographs U+F900-FAFF);
+    # Greek stays allowed (Σ and friends are legitimate in the source).
     for ch in out:
         o = ord(ch)
-        if 0x3000 <= o <= 0x303F or 0x4E00 <= o <= 0x9FFF or 0xFF00 <= o <= 0xFFEF:
+        if (0x3000 <= o <= 0x303F or 0x3040 <= o <= 0x30FF
+                or 0x3400 <= o <= 0x4DBF or 0x4E00 <= o <= 0x9FFF
+                or 0xAC00 <= o <= 0xD7AF or 0xF900 <= o <= 0xFAFF
+                or 0x0400 <= o <= 0x04FF or 0xFF00 <= o <= 0xFFEF):
             raise AssertionError(
                 "non-ASCII/CJK (internal path or note) leaked into generated product")
     for banned in ["." + "local/", "E:\\git" "hub_project", "git" "hub_project"]:
         assert banned not in out, f"internal path leaked: {banned}"
-    # hygiene: no absolute machine paths (Windows drive letters, POSIX homes)
-    assert not re.search(r"[A-Za-z]:[\\/]{1,2}[A-Za-z0-9_]", out), \
+    # hygiene: no absolute machine paths (Windows drive letters, POSIX homes).
+    # URL schemes are masked first — "https://" contains "s://" which the
+    # bare drive-letter pattern misreads as a machine path and the first
+    # documented URL would brick the generator with a wrong diagnosis.
+    out_paths = out.replace("://", "/SLASH/")
+    assert not re.search(r"[A-Za-z]:[\\/]{1,2}[A-Za-z0-9_]", out_paths), \
         "absolute machine path leaked into generated product"
     assert "/home/" not in out and "/Users/" not in out, \
         "absolute machine path leaked into generated product"
 
-    # all gates green — only now does the product land on disk
-    OUT.write_text(out, encoding="utf-8")
+    # all gates green — only now does the product land on disk. Bytes, not
+    # text: write_text translated line endings per platform (CRLF on Windows,
+    # LF elsewhere), so the same inputs produced different product bytes per
+    # OS and a cross-machine regeneration diff was meaningless. LF is pinned.
+    out = out.replace("\r\n", "\n")
+    OUT.write_bytes(out.encode("utf-8"))
     print(f"mine_8b_net.rs generated: {len(out.splitlines())} lines")
     print("clone integrity: all probes in place; domain substitution + hygiene checks passed")
 

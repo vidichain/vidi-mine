@@ -81,12 +81,15 @@ if jobs:
 else:
     print("bit-exact cross-state: no replies captured (candidates missing)")
 
-# criteria verdict
+# criteria verdict; gate_ok drives the exit code so a driver cannot end
+# green on a red run (the old test — "MISMATCH" not in repr(bad) — was
+# vacuous: repr of a list of ints never contains that word)
+gate_ok = False
 try:
     m_leg = statistics.median([d for _, d in allt["legacy"]])
     m_str = statistics.median([d for _, d in allt["stream"]])
     m_i32 = statistics.median([d for _, d in allt["stm_i32"]])
-    exact = "MISMATCH" not in repr(bad) if jobs else False
+    exact = (len(bad) == 0) if jobs else False
     g_str = (m_leg - m_str) / m_leg * 100 if m_leg else 0
     g_i32 = (m_str - m_i32) / m_str * 100 if m_str else 0
     print(f"deltas: stream {g_str:+.1f}% vs legacy; stm_i32 {g_i32:+.1f}% vs stream")
@@ -97,3 +100,7 @@ try:
           + f" (bit-exact={'OK' if exact else 'FAIL'})")
 except Exception as e:
     print(f"verdict: insufficient data ({e})")
+    gate_ok = False
+# a red gate is a red exit — the driver and any pipeline consumer read this
+if not gate_ok:
+    raise SystemExit(1)
