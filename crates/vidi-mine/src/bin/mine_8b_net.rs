@@ -1,0 +1,5866 @@
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
+//!
+//! [mine_8b_net — testnet v0 miner (programmatic clone of mine_8b.rs + network loop);
+//! clone discipline: this file is assembled mechanically by tools/gen_mine_8b_net.py from
+//! the frozen judge-loop base mine_8b.rs (vidi-kernels repo) — lines 2..=1417 verbatim +
+//! selected clones from the opening of main(), domain-string substitutions annotated case
+//! by case in the tail segment, the frozen base itself unmodified. Environment variables:
+//! TN_PACK_DIR / TN_U4DIR / TN_NODE_RPC / TN_MINER_RPC / TN_MINER_ID / TN_KEY /
+//! TN_STOP_FILE. The node-RPC dial face is TLS-capable: TN_NODE_TLS=1 +
+//! TN_NODE_PIN (comma-separated cert fingerprints) dial the node through the
+//! node's own transport module (path-included before main); unset = plaintext.]
+//! Cloned from mine_14b.rs; WGSL shader constants preserved byte-for-byte, mine_14b.rs/decode_14b.rs themselves untouched.
+//! Changed surface = harness orchestration layer: MAX_N=388 buffers / n_run parameterized per forward / tape only for anchor unit F step 0 /
+//! last-row + full logits readback / sampler (SMP1 port) + draws (DRAW1 port) + digest (DIG1 convention) + verdict chain.
+//! kernels-wgsl — W2 C6 P1: WGSL/wgpu prototype (Vulkan) — 0.6B prefill end-to-end
+//! =========================================================================
+//! Semantic anchor: W2 kernel semantic spec v0.1.2 §3-§8 + oracle/P0 bit-exact reconciliation.
+//! P1a (embed) already PASS; this file = full pipeline: norm/q16/gemm (4 modes)/rope/scores/softmax/
+//! wsum/silu, 28-layer loop + tape/logits reconciliation.
+//! naga 0.20 constraints: no enable/64-bit literals; u64 shift amounts must be u32; uniform takes no f64 → all storage.
+
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+// ---------------------------------------------------------------- WGSL source
+
+const COMMON: &str = r#"
+// ---- round-half-to-even f64: u64 bitfield decomposition (naga f64 add emulation loses precision, no magic-number tricks)
+fn rne_f64(x: f64) -> f64 {
+    let b: u64 = bitcast<u64>(x);
+    let NEG0: u64 = u64(0x80000000u) << 32u;
+    let FRAC: u64 = (u64(1) << 52u) - 1;
+    let IMPL: u64 = u64(1) << 52u;
+    let e: u32 = u32((b >> 52u) & u64(0x7ff));
+    if (e == 0x7ffu) { return x; }
+    if (e == 0u) { return bitcast<f64>(b & NEG0); }
+    if (e >= 1075u) { return x; }                        // |x| ≥ 2^52: integer range (u32 underflow guard)
+    let shift: u32 = 1075u - e;
+    if (shift >= 64u) { return bitcast<f64>(b & NEG0); } // shift ≥ width: naga wraps → explicit zero (|x| < 2^−2 range)
+    let intpart: u64 = (b & FRAC) | IMPL;
+    let q: u64 = intpart >> shift;
+    let r: u64 = intpart - (q << shift);
+    let half: u64 = u64(1) << (shift - 1u);
+    let up: bool = (r > half) | ((r == half) & ((q & u64(1)) == u64(1)));
+    var m2: u64 = q;
+    if (up) { m2 = m2 + 1; }
+    if (m2 == 0) { return bitcast<f64>(b & NEG0); }
+    var mm: u64 = m2;
+    var k: u32 = 0u;
+    while (mm < IMPL) { mm = mm << 1u; k = k + 1u; }
+    let new_bits: u64 = (b & NEG0) | (u64(1075u - k) << 52u) | (mm & FRAC);
+    return bitcast<f64>(new_bits);
+}
+
+// ---- IEEE correctly-rounded f32 division (Vulkan FDiv tolerance ~2.5ulp is non-conformant; measured q32 off by 1ulp → tie flips)
+// Bitfield implementation: u64 integer division of significands + guard/sticky half-to-even. Domain: b positive normal, a nonzero normal or 0.
+fn div_f32(a: f32, b: f32) -> f32 {
+    let ba: u32 = bitcast<u32>(a);
+    let bb: u32 = bitcast<u32>(b);
+    let sign: u32 = (ba ^ bb) & 0x80000000u;
+    let ea: i32 = i32((ba >> 23u) & 0xffu);
+    let eb: i32 = i32((bb >> 23u) & 0xffu);
+    let ma: u32 = ba & 0x7fffffu;
+    let mb: u32 = bb & 0x7fffffu;
+    if (ea == 0) { return bitcast<f32>(sign); }            // a == ±0 → ±0
+    if (ea == 0xff || eb == 0xff || eb == 0) { return a; } // out of domain: pass through (q16 range never hits this)
+    let anum: i64 = i64(ma | 0x800000u) << 24u;               // i64 arithmetic (u64 division/multiplication dubious in naga)
+    let bden: i64 = i64(mb | 0x800000u);
+    let qv: i64 = anum / bden;                                    // exact integer division (positive values; i64 division verified)
+    let rrem: i64 = anum - qv * bden;
+    var qh: u32 = 0u;
+    var eadj: i32 = 0;
+    if (qv >= 16777216) {
+        // 25-bit quotient: drop guard=qv&1, sticky=rrem≠0, half-to-even → 24-bit significand; E=ea-eb+127
+        qh = u32(qv >> 1u);
+        eadj = ea - eb + 127;
+        let g: u32 = u32(qv & 1);
+        let st: bool = rrem != 0;
+        let up: bool = (g == 1u) & (st | ((qh & 1u) == 1u));
+        if (up) { qh = qh + 1u; }
+    } else {
+        // 24-bit quotient: significand = round(qv + rrem/bden) (2R≥B half-to-even); E=ea-eb+126
+        qh = u32(qv);
+        eadj = ea - eb + 126;
+        let twoR: i64 = rrem << 1u;
+        let ge: bool = twoR >= bden;
+        let gt: bool = twoR > bden;
+        let up: bool = ge & (gt | ((qh & 1u) == 1u));
+        if (up) { qh = qh + 1u; }
+    }
+    if (qh == 2147483648u) { qh = 1073741824u; eadj = eadj + 1i; }  // rounding carry normalization
+    return bitcast<f32>(sign | (u32(eadj) << 23u) | (qh & 0x7fffffu));
+}
+
+// ---- f64→f32 correctly-rounded conversion (naga builtin f64→f32 truncates; measured step32 off by 1ulp → tie flips)
+// IEEE round-to-nearest-even: guard/sticky/LSB rules, pure bit operations
+fn cvt_f64_f32(x: f64) -> f32 {
+    let b: u64 = bitcast<u64>(x);
+    let sign: u32 = u32((b >> 32u) & u64(0x80000000u));
+    let e64: i32 = i32((b >> 52u) & u64(0x7ff));
+    let m64: u64 = b & 0x000fffffffffffff;
+    if (e64 == 0x7ff) { return bitcast<f32>(sign | u32(0x7f800000u)); }  // inf/nan: out of domain
+    if (e64 == 0) { return bitcast<f32>(sign); }           // subnormal → ±0
+    var E32: i32 = e64 - 1023 + 127;
+    if (E32 >= 255) { return bitcast<f32>(sign | u32(0x7f800000u)); }  // overflow → ±inf
+    if (E32 <= 0) { return bitcast<f32>(sign); }           // underflow → ±0 (outside q16 range)
+    let guard: u32 = u32((b >> 28u) & u64(1));
+    let round_bits: u64 = b & ((u64(1) << 28u) - 1);
+    let sticky: u32 = select(0u, 1u, round_bits != 0);
+    var m32: u32 = u32((b & 0x000fffffffffffff) >> 29u);   // 23-bit mantissa (right-shift after mask)
+    let up: bool = (guard == 1u) & ((sticky == 1u) | ((m32 & 1u) == 1u));
+    if (up) {
+        m32 = m32 + 1u;
+        if (m32 == 0x800000u) { m32 = 0u; E32 = E32 + 1; }
+    }
+    return bitcast<f32>(sign | (u32(E32) << 23u) | m32);
+}
+
+// ---- round-half-to-even f32: u32 bitfield decomposition (q16 fp32 trap path)
+fn rne_f32(x: f32) -> f32 {
+    let b: u32 = bitcast<u32>(x);
+    let sign: u32 = b & 0x80000000u;
+    let e: u32 = (b >> 23u) & 0xffu;
+    if (e == 0xffu) { return x; }
+    if (e == 0u) { return bitcast<f32>(sign); }
+    if (e >= 150u) { return x; }                         // |x| ≥ 2^23 guard
+    let shift: u32 = 150u - e;
+    if (shift >= 32u) { return bitcast<f32>(sign); }     // shift ≥ width: |x| < 2^−9 → integer rounds to 0
+    let intpart: u32 = (b & 0x7fffffu) | 0x800000u;
+    let q: u32 = intpart >> shift;
+    let r: u32 = intpart - (q << shift);
+    let half: u32 = 1u << (shift - 1u);
+    let up: bool = (r > half) | ((r == half) & ((q & 1u) == 1u));
+    var m2: u32 = q;
+    if (up) { m2 = m2 + 1u; }
+    if (m2 == 0u) { return bitcast<f32>(sign); }
+    var mm: u32 = m2;
+    var k: u32 = 0u;
+    while (mm < 0x800000u) { mm = mm << 1u; k = k + 1u; }
+    let new_bits: u32 = sign | ((150u - k) << 23u) | (mm & 0x7fffffu);
+    return bitcast<f32>(new_bits);
+}
+
+// ---- i64 integer primitives (verbatim from norma_fx; floor division for b>0)
+fn fdiv(a: i64, b: i64) -> i64 {
+    // floor division — no % (naga i64 % negative semantics dubious); build the remainder via truncating division
+    let q0 = a / b;
+    let r = a - q0 * b;
+    var q = q0;
+    if (r < 0) { q = q - 1; }
+    return q;
+}
+fn rne_div(a: i64, b: i64) -> i64 {
+    let q = fdiv(a, b);
+    let r = a - q * b;
+    let twice = r * 2;
+    let up = (twice > b) | ((twice == b) & ((q & 1) == 1));
+    return q + select(i64(0), i64(1), up);
+}
+fn ashr(x: i64, sh: u32) -> i64 {
+    // arithmetic right shift (floor) — naga i64 >> is suspected logical shift; implemented via explicit division
+    let p = i64(1) << sh;
+    if (x >= 0) { return x / p; }
+    return -((-x + p - i64(1)) / p);
+}
+fn rne_shift(x: i64, sh: u32) -> i64 {
+    if (sh == 0u) { return x; }
+    let q = ashr(x, sh);
+    let r = x - (q << sh);
+    let half = i64(1) << (sh - 1u);
+    let up = (r > half) | ((r == half) & ((q & 1) == 1));
+    return q + select(i64(0), i64(1), up);
+}
+fn isqrt(n: i64) -> i64 {
+    var res: i64 = 0;
+    var bit: i64 = 1073741824; // 2^30
+    loop {
+        if (bit <= 0) { break; }
+        let t = res + bit;
+        if ((t * t) <= n) { res = t; }
+        bit = bit >> 1u;
+    }
+    return res;
+}
+
+// ---- fx_exp2_neg (Q=30 fixed; chain of 30 values = build-time isqrt recurrence, baked on host and uploaded) — group 1
+@group(1) @binding(0) var<storage, read> CHAIN: array<i64>;
+fn exp2_neg(xq: i64) -> i64 {
+    let n: i64 = min(max(xq >> 30u, i64(0)), i64(62));
+    let frac = xq - (n << 30u);
+    var out: i64 = (i64(1) << 30u) >> u32(n);
+    var kk: u32 = 0u;
+    loop {
+        if (kk >= 30u) { break; }
+        let bit = ((frac >> u32(29 - i32(kk))) & 1) == 1;
+        if (bit) { out = rne_shift(out * CHAIN[kk], 30u); }
+        kk = kk + 1u;
+    }
+    return max(out, i64(0));
+}
+fn sigmoid(x: i64, LOG2E: i64) -> i64 {
+    let neg = x < 0;
+    let a = abs(x);
+    let t = rne_shift(a * LOG2E, 12u);
+    let tc = min(max(t, i64(0)), i64(62) << 30u);
+    let ee = exp2_neg(tc);
+    let spos = rne_div(i64(1) << 42u, (i64(1) << 30u) + ee);
+    return select(spos, (i64(1) << 12u) - spos, neg);
+}
+fn silu(x: i64, LOG2E: i64) -> i64 {
+    return rne_shift(x * sigmoid(x, LOG2E), 12u);
+}
+
+// ---- CORDIC (Q=30) — group 1
+@group(1) @binding(1) var<storage, read> ATAN: array<i32>;
+fn cordic(theta: i64, PI: i64, TWO_PI: i64, CGAIN: i64) -> vec2<i64> {
+    var th = theta % TWO_PI;
+    if (th > PI) { th = th - TWO_PI; }
+    let flip = abs(th) > (PI / 2);
+    if (flip) { th = PI * select(i64(-1), i64(1), th >= 0) - th; }
+    var x: i64 = CGAIN;
+    var y: i64 = 0;
+    var z: i64 = th;
+    var kk: u32 = 0u;
+    loop {
+        if (kk >= 32u) { break; }
+        let d: i64 = select(i64(-1), i64(1), z >= 0);
+        let xn = x - d * (y >> kk);
+        let yn = y + d * (x >> kk);
+        z = z - d * i64(ATAN[kk]);
+        x = xn;
+        y = yn;
+        kk = kk + 1u;
+    }
+    let c = select(x, -x, flip);
+    return vec2<i64>(y, c);
+}
+"#;
+
+const SHADERS: &str = r#"
+// ================= norm: per-row RMSNorm (input i64 residual or i32 intermediate; gain shared or per-head)
+struct NParams { T: u32, N: u32, IN_I64: u32, SHARED: u32 }
+@group(0) @binding(0) var<storage, read> nin32: array<i32>;
+@group(0) @binding(1) var<storage, read> nin64: array<i64>;
+@group(0) @binding(2) var<storage, read> gain: array<i64>;
+@group(0) @binding(3) var<storage, read_write> nout: array<i32>;
+@group(0) @binding(4) var<storage, read> nprm: array<u32>;   // [T, N, IN_I64, SHARED]
+
+@compute @workgroup_size(64)
+fn norm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    let T = nprm[0]; let N = nprm[1]; let IN_I64 = nprm[2]; let SHARED = nprm[3];
+    if (row >= T) { return; }
+    let base = row * N;
+    var ss: i64 = 0;
+    for (var j: u32 = 0u; j < N; j++) {
+        let v = select(i64(nin32[base + j]), nin64[base + j], IN_I64 == 1u);
+        ss = ss + v * v;
+    }
+    let mean = rne_div(ss, i64(N));
+    let rms: i64 = max(isqrt(max(mean, i64(1))), i64(1));
+    for (var j: u32 = 0u; j < N; j++) {
+        let v = select(i64(nin32[base + j]), nin64[base + j], IN_I64 == 1u);
+        let t = rne_div(v << 12u, rms);
+        let g = select(gain[j], gain[base + j], SHARED == 0u);
+        let y = rne_shift(t * g, 12u);
+        nout[base + j] = i32(min(max(y, i64(-2147483648)), i64(2147483647)));
+    }
+}
+
+// ================= q16 two-phase: whole-tensor amax (atomicMax) → f32 detour quantization (spec §3)
+// oracle semantics: step is a single whole-tensor scalar (not per-row!) — hence the two-phase implementation
+@group(0) @binding(0) var<storage, read> qin: array<i32>;
+@group(0) @binding(1) var<storage, read_write> qamax: atomic<u32>;
+@group(0) @binding(2) var<storage, read> qprm: array<u32>;   // [T, K]
+
+@compute @workgroup_size(64)
+fn q16amax(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    let T = qprm[0]; let K = qprm[1];
+    if (row >= T) { return; }
+    let base = row * K;
+    var amax: u32 = 0u;
+    for (var j: u32 = 0u; j < K; j++) {
+        // K-2: magnitude in the u32 domain. abs(i32) returns the
+        // negative at INT_MIN and the compare then skips it; the unsigned
+        // two's-complement negation keeps |INT_MIN| = 2^31 exactly.
+        let x = qin[base + j];
+        let ux = bitcast<u32>(x);
+        let m = select(ux, 0u - ux, x < 0);
+        if (m > amax) { amax = m; }
+    }
+    atomicMax(&qamax, amax);
+}
+
+@group(0) @binding(0) var<storage, read> qqin: array<i32>;
+@group(0) @binding(1) var<storage, read> qamax2: array<u32>;
+@group(0) @binding(2) var<storage, read_write> qout: array<i32>;
+@group(0) @binding(3) var<storage, read_write> qstep: array<f64>;
+@group(0) @binding(4) var<storage, read> qprm2: array<u32>;  // [NELEM]
+@group(0) @binding(5) var<storage, read_write> qdbg: array<u32>; // diagnostics
+
+@compute @workgroup_size(256)
+fn q16quant(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let NE = qprm2[0];
+    if (idx >= NE) { return; }
+    // K-2: qamax2 carries the u32 magnitude now; sign-extension via
+    // bitcast<i32> would turn |INT_MIN| into a negative step.
+    let step: f64 = max(f64(qamax2[0]) / 32767.0, f64(1e-12));
+    if (idx == 0u) { qstep[0] = step; }
+    let step32 = cvt_f64_f32(step);   // builtin f64→f32 truncates; must use the correctly-rounded conversion (trap-1 patch)
+    let q32 = div_f32(f32(qqin[idx]), step32);   // IEEE-exact division (double trap: trap-1 + Vulkan FDiv tolerance)
+    // diagnostic tap (idx 3446), non-consensus: writes a fixed element to the
+    // debug buffer only; no consensus output depends on it.
+    if (idx == 3446u) { qdbg[0] = bitcast<u32>(q32); qdbg[1] = bitcast<u32>(rne_f32(q32)); qdbg[2] = bitcast<u32>(step32); qdbg[3] = bitcast<u32>(f32(qqin[idx])); }
+    let a32 = clamp(rne_f32(q32), f32(-32767.0), f32(32767.0));
+    qout[idx] = i32(a32);
+}
+
+// ================= gemm: 512-block int32 accumulation (out-of-range rejected) + 4-mode rescaling
+struct GParams { T: u32, K: u32, ROWS: u32, MODE: u32, IN_I64: u32, VS: f64, GAINF: f64, PAD: u32 }
+@group(0) @binding(0) var<storage, read> ga32: array<i32>;
+@group(0) @binding(1) var<storage, read> ga64: array<i64>;
+@group(0) @binding(2) var<storage, read> gw8: array<i32>;
+@group(0) @binding(3) var<storage, read> gs: array<f64>;
+@group(0) @binding(4) var<storage, read_write> gout32: array<i32>;
+@group(0) @binding(5) var<storage, read_write> gout64: array<i64>;
+@group(0) @binding(6) var<storage, read_write> gerr: atomic<u32>;
+@group(0) @binding(7) var<storage, read> gprm: array<u32>;    // [T,K,ROWS,MODE,IN_I64,pad,pad,pad]
+@group(0) @binding(8) var<storage, read> gsc0: array<f64>;    // [VS]
+@group(0) @binding(9) var<storage, read> gsc1: array<f64>;    // [GAINF]
+@group(0) @binding(10) var<storage, read> gsc2: array<f64>;   // [STEPA]
+@group(0) @binding(11) var<storage, read_write> gdbg: array<f64>;  // diagnostics: v bit patterns
+
+@compute @workgroup_size(256)
+fn gemm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let T = gprm[0]; let K = gprm[1]; let ROWS = gprm[2];
+    let MODE = gprm[3]; let IN_I64 = gprm[4];
+    let NE = T * ROWS;
+    let STRIDE = gprm[5];
+    let vs = gsc0[0];
+    let gainf = gsc1[0];
+    let stepa = gsc2[0];
+    var idx = gid.x;
+    loop {
+        if (idx >= NE) { break; }
+        let t = idx / ROWS;
+        let r = idx % ROWS;
+        var total: i64 = 0;
+        var k0: u32 = 0u;
+        loop {
+            if (k0 >= K) { break; }
+            var blk: i64 = 0;
+            let k1 = min(k0 + 512u, K);
+            for (var k = k0; k < k1; k++) {
+                let av = select(i64(ga32[t * K + k]), ga64[t * K + k], IN_I64 == 1u);
+                blk = blk + av * i64(gw8[r * K + k]);
+            }
+            // C5 block-bound guard: i32-scale block |blk| ≤ 2^31-1; out of range → set error and reject
+            if ((IN_I64 == 0u) && ((blk > 2147483647) || (blk < -2147483648))) {
+                atomicStore(&gerr, 1u);
+            }
+            total = total + blk;
+            k0 = k1;
+        }
+        if (MODE == 0u) {
+            // q/k/v/gate/up: round((S·step)·s)
+            let v = (f64(total) * stepa) * gs[r];
+            // (mode0 debug removed)
+            gout32[idx] = i32(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0)));
+        } else if (MODE == 1u) {
+            // o_proj: round((S·vs)·s/GAIN) — trap-2, single /GAIN
+            let v = ((f64(total) * vs) * gs[r]) / gainf;
+            gout64[idx] = i64(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0)));
+            if (idx == 180467u) {
+                let dbg_on: bool = gprm[6] == 10u;
+                if (dbg_on) { gdbg[0] = f64(total); gdbg[1] = vs; gdbg[2] = gs[r]; gdbg[3] = v; }
+            }
+        } else if (MODE == 2u) {
+            // down: round(S·s) — trap-2, no division
+            let v = f64(total) * gs[r];
+            gout64[idx] = i64(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0)));
+        } else {
+            // lm: round(S·s/GAIN) → int64 (spec §8, no clamp)
+            let v = (f64(total) * gs[r]) / gainf;
+            gout64[idx] = i64(rne_f64(v));
+        }
+        idx = idx + STRIDE;
+    }
+}
+
+// ================= gemm2: production-optimized main kernel (W2 first target, 2026-11-12) =================
+// Semantic basis: spec §4.1 equivalence clause "integer-exact within block bounds → bit-identical accumulation for any block length / any order".
+// Three optimizations (math path bit-identical to v1):
+//   (1) weight layout: v1 row-major i32 widening (r*K+k; warp-level 32x sector amplification + 4x byte amplification)
+//      → k-major 4x i8 packed u32 (word[k*ROWSP4 + r>>2], byte j = row 4q+j, LE);
+//   (2) multiply-add domain: v1 all-i64 mul-add (GPU-emulated) → i32 mul-add inside the contract domain + i64 window flush:
+//      mode 0 (q16 activations, domain |a|≤32767): full 512-block i32 accumulation, in-block |Σ|≤512·32767·127<2^31
+//        zero overflow (§4.1 block-bound proof), single flush, C5 guard semantics unchanged;
+//      mode 3 (h_fx all-i32 domain): WIN=8 window + amax gate (the placeholder q16 before pipeline lm already computed amax_b,
+//        zero extra cost): max|h|≤2^31/(WIN·127)=2,113,664 takes the window (in-window Σ|p|≤8·2,113,664·127
+//        =2,147,482,624<2^31), else fall back to pure i64 — each path exact, union = full spec domain, zero semantic boundary;
+//      mode 1/2 (i64 fx activations, domain ≤2^31): products stay i64, only the layout win is taken;
+//   (3) grid mapping: rb-major / t-minor (tile=rb*T+t) — in the lm scenario the same r-block shares weight words across t
+//      (L2 reuse); activations stream per epoch (594 epochs × 1.5MB);
+// Block-bound guard: same form as v1 (blk i64 out of range → atomicStore err), block length always 512.
+struct G2Params { T: u32, K: u32, ROWS: u32, MODE: u32, IN_I64: u32, D: u32, RB: u32, ROWSP4: u32, WIN: u32, GATE: u32 }
+@group(0) @binding(0) var<storage, read> h_a32: array<i32>;
+@group(0) @binding(1) var<storage, read> h_a64: array<i64>;
+@group(0) @binding(2) var<storage, read> h_wt: array<u32>;
+@group(0) @binding(3) var<storage, read> h_amax: array<u32>;   // q16amax bitcast convention (|max|, direct u32 comparison)
+@group(0) @binding(4) var<storage, read> h_s: array<f64>;
+@group(0) @binding(5) var<storage, read_write> h_out32: array<i32>;
+@group(0) @binding(6) var<storage, read_write> h_out64: array<i64>;
+@group(0) @binding(7) var<storage, read_write> h_err: atomic<u32>;
+@group(0) @binding(8) var<storage, read> h_prm: array<u32>;    // [T,K,ROWS,MODE,IN_I64,D,RB,ROWSP4,WIN,GATE]
+@group(0) @binding(9) var<storage, read> h_sc0: array<f64>;    // [VS]
+@group(0) @binding(10) var<storage, read> h_sc1: array<f64>;   // [GAINF]
+@group(0) @binding(11) var<storage, read> h_sc2: array<f64>;   // [STEPA]
+@group(0) @binding(12) var<storage, read_write> h_dbg: array<f64>;
+
+@compute @workgroup_size(256)
+fn gemm2(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let T = h_prm[0]; let K = h_prm[1]; let ROWS = h_prm[2];
+    let MODE = h_prm[3]; let IN_I64 = h_prm[4];
+    let D = h_prm[5]; let RB = h_prm[6]; let ROWSP4 = h_prm[7];
+    let WIN = h_prm[8]; let GATE = h_prm[9];
+    let lane = lid.x;
+    let vs = h_sc0[0];
+    let gainf = h_sc1[0];
+    let stepa = h_sc2[0];
+    let ntile = T * RB;
+    // i32-path switch: IN_I64==0 and (mode 0 always true = contract domain; mode 3 consults the amax gate)
+    let use32 = (IN_I64 == 0u) && ((MODE != 3u) || (h_amax[0] <= GATE));
+    // m0 4-t batching: host flag h_prm[10] (P1_M0T4=0 falls back to the old path) + contract domain + full-block window + T%4==0
+    // KR-14 tail-row guard: the 4-wide store block assumes ROWS is a multiple
+    // of 4; a non-aligned ROWS falls back to the old path (default-off flag).
+    let fast4t = (IN_I64 == 0u) && (MODE == 0u) && (WIN == 512u) && ((T & 3u) == 0u) && ((ROWS & 3u) == 0u) && (h_prm[10] == 1u);
+    var tile = wid.x;
+    loop {
+        if (tile >= ntile) { break; }
+        if (fast4t) {
+            // ---- m0 4-t batching (2026-11-13): tile = rb*(T/4) + tb; each workgroup covers the same rb's
+            // 4 consecutive t — weight words load once per k and serve 4 t (L2 rereads ÷4: in the v0 path the same rb block is
+            // reread 384x by each of the T=384 workgroups); 16 outputs/lane (4t×4j) i32 contract-domain full-block acc + end-of-block
+            // flush to i64 tot (mode 0 §4.1 contract-domain zero overflow unchanged, per-acc block-bound guard kept).
+            // When T%4!=0 the guard falls back to the old path (fast4t includes (T&3)==0).
+            let T4 = T / 4u;
+            let rb = tile / T4;
+            let tb = tile % T4;
+            let t0 = tb * 4u;
+            let r0 = rb * 1024u + lane * 4u;
+            let wcol = rb * 256u + lane;
+            var acc: array<i32, 16>;
+            var tot: array<i64, 16>;
+            acc[0] = 0; acc[1] = 0; acc[2] = 0; acc[3] = 0;
+            acc[4] = 0; acc[5] = 0; acc[6] = 0; acc[7] = 0;
+            acc[8] = 0; acc[9] = 0; acc[10] = 0; acc[11] = 0;
+            acc[12] = 0; acc[13] = 0; acc[14] = 0; acc[15] = 0;
+            tot[0] = i64(0); tot[1] = i64(0); tot[2] = i64(0); tot[3] = i64(0);
+            tot[4] = i64(0); tot[5] = i64(0); tot[6] = i64(0); tot[7] = i64(0);
+            tot[8] = i64(0); tot[9] = i64(0); tot[10] = i64(0); tot[11] = i64(0);
+            tot[12] = i64(0); tot[13] = i64(0); tot[14] = i64(0); tot[15] = i64(0);
+            var k0: u32 = 0u;
+            loop {
+                if (k0 >= K) { break; }
+                let k1 = min(k0 + 512u, K);
+                if (wcol < ROWSP4) {
+                    for (var k = k0; k < k1; k++) {
+                        let w = bitcast<i32>(h_wt[k * ROWSP4 + wcol]);
+                        let b0 = (w << 24u) >> 24u;
+                        let b1 = (w << 16u) >> 24u;
+                        let b2 = (w << 8u) >> 24u;
+                        let b3 = w >> 24u;
+                        let a0 = h_a32[t0 * K + k];
+                        let a1 = h_a32[(t0 + 1u) * K + k];
+                        let a2 = h_a32[(t0 + 2u) * K + k];
+                        let a3 = h_a32[(t0 + 3u) * K + k];
+                        acc[0] = acc[0] + b0 * a0;   acc[4] = acc[4] + b0 * a1;
+                        acc[8] = acc[8] + b0 * a2;   acc[12] = acc[12] + b0 * a3;
+                        acc[1] = acc[1] + b1 * a0;   acc[5] = acc[5] + b1 * a1;
+                        acc[9] = acc[9] + b1 * a2;   acc[13] = acc[13] + b1 * a3;
+                        acc[2] = acc[2] + b2 * a0;   acc[6] = acc[6] + b2 * a1;
+                        acc[10] = acc[10] + b2 * a2; acc[14] = acc[14] + b2 * a3;
+                        acc[3] = acc[3] + b3 * a0;   acc[7] = acc[7] + b3 * a1;
+                        acc[11] = acc[11] + b3 * a2; acc[15] = acc[15] + b3 * a3;
+                    }
+                }
+                // block-bound guard + flush (all-constant index unrolling — dynamic indexing makes naga demote arrays to function memory)
+                if ((acc[0] > 2147483647) || (acc[0] < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((acc[1] > 2147483647) || (acc[1] < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((acc[2] > 2147483647) || (acc[2] < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((acc[3] > 2147483647) || (acc[3] < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((acc[4] > 2147483647) || (acc[4] < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((acc[5] > 2147483647) || (acc[5] < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((acc[6] > 2147483647) || (acc[6] < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((acc[7] > 2147483647) || (acc[7] < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((acc[8] > 2147483647) || (acc[8] < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((acc[9] > 2147483647) || (acc[9] < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((acc[10] > 2147483647) || (acc[10] < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((acc[11] > 2147483647) || (acc[11] < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((acc[12] > 2147483647) || (acc[12] < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((acc[13] > 2147483647) || (acc[13] < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((acc[14] > 2147483647) || (acc[14] < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((acc[15] > 2147483647) || (acc[15] < -2147483648)) { atomicStore(&h_err, 1u); }
+                tot[0] = tot[0] + i64(acc[0]);  tot[1] = tot[1] + i64(acc[1]);
+                tot[2] = tot[2] + i64(acc[2]);  tot[3] = tot[3] + i64(acc[3]);
+                tot[4] = tot[4] + i64(acc[4]);  tot[5] = tot[5] + i64(acc[5]);
+                tot[6] = tot[6] + i64(acc[6]);  tot[7] = tot[7] + i64(acc[7]);
+                tot[8] = tot[8] + i64(acc[8]);  tot[9] = tot[9] + i64(acc[9]);
+                tot[10] = tot[10] + i64(acc[10]); tot[11] = tot[11] + i64(acc[11]);
+                tot[12] = tot[12] + i64(acc[12]); tot[13] = tot[13] + i64(acc[13]);
+                tot[14] = tot[14] + i64(acc[14]); tot[15] = tot[15] + i64(acc[15]);
+                acc[0] = 0; acc[1] = 0; acc[2] = 0; acc[3] = 0;
+                acc[4] = 0; acc[5] = 0; acc[6] = 0; acc[7] = 0;
+                acc[8] = 0; acc[9] = 0; acc[10] = 0; acc[11] = 0;
+                acc[12] = 0; acc[13] = 0; acc[14] = 0; acc[15] = 0;
+                k0 = k1;
+            }
+            // outputs (all-constant indices): q = tt*4 + j ↔ t0+tt, r0+j
+            if (r0 + 0u < ROWS) {
+                let v0 = (f64(tot[0]) * stepa) * h_s[r0];      let v1 = (f64(tot[1]) * stepa) * h_s[r0 + 1u];
+                let v2 = (f64(tot[2]) * stepa) * h_s[r0 + 2u]; let v3 = (f64(tot[3]) * stepa) * h_s[r0 + 3u];
+                h_out32[t0 * ROWS + r0] = i32(min(max(rne_f64(v0), f64(-2147483648.0)), f64(2147483647.0)));
+                h_out32[t0 * ROWS + r0 + 1u] = i32(min(max(rne_f64(v1), f64(-2147483648.0)), f64(2147483647.0)));
+                h_out32[t0 * ROWS + r0 + 2u] = i32(min(max(rne_f64(v2), f64(-2147483648.0)), f64(2147483647.0)));
+                h_out32[t0 * ROWS + r0 + 3u] = i32(min(max(rne_f64(v3), f64(-2147483648.0)), f64(2147483647.0)));
+            }
+            if (r0 + 0u < ROWS) {
+                let v0 = (f64(tot[4]) * stepa) * h_s[r0];      let v1 = (f64(tot[5]) * stepa) * h_s[r0 + 1u];
+                let v2 = (f64(tot[6]) * stepa) * h_s[r0 + 2u]; let v3 = (f64(tot[7]) * stepa) * h_s[r0 + 3u];
+                h_out32[(t0 + 1u) * ROWS + r0] = i32(min(max(rne_f64(v0), f64(-2147483648.0)), f64(2147483647.0)));
+                h_out32[(t0 + 1u) * ROWS + r0 + 1u] = i32(min(max(rne_f64(v1), f64(-2147483648.0)), f64(2147483647.0)));
+                h_out32[(t0 + 1u) * ROWS + r0 + 2u] = i32(min(max(rne_f64(v2), f64(-2147483648.0)), f64(2147483647.0)));
+                h_out32[(t0 + 1u) * ROWS + r0 + 3u] = i32(min(max(rne_f64(v3), f64(-2147483648.0)), f64(2147483647.0)));
+            }
+            if (r0 + 0u < ROWS) {
+                let v0 = (f64(tot[8]) * stepa) * h_s[r0];      let v1 = (f64(tot[9]) * stepa) * h_s[r0 + 1u];
+                let v2 = (f64(tot[10]) * stepa) * h_s[r0 + 2u]; let v3 = (f64(tot[11]) * stepa) * h_s[r0 + 3u];
+                h_out32[(t0 + 2u) * ROWS + r0] = i32(min(max(rne_f64(v0), f64(-2147483648.0)), f64(2147483647.0)));
+                h_out32[(t0 + 2u) * ROWS + r0 + 1u] = i32(min(max(rne_f64(v1), f64(-2147483648.0)), f64(2147483647.0)));
+                h_out32[(t0 + 2u) * ROWS + r0 + 2u] = i32(min(max(rne_f64(v2), f64(-2147483648.0)), f64(2147483647.0)));
+                h_out32[(t0 + 2u) * ROWS + r0 + 3u] = i32(min(max(rne_f64(v3), f64(-2147483648.0)), f64(2147483647.0)));
+            }
+            if (r0 + 0u < ROWS) {
+                let v0 = (f64(tot[12]) * stepa) * h_s[r0];     let v1 = (f64(tot[13]) * stepa) * h_s[r0 + 1u];
+                let v2 = (f64(tot[14]) * stepa) * h_s[r0 + 2u]; let v3 = (f64(tot[15]) * stepa) * h_s[r0 + 3u];
+                h_out32[(t0 + 3u) * ROWS + r0] = i32(min(max(rne_f64(v0), f64(-2147483648.0)), f64(2147483647.0)));
+                h_out32[(t0 + 3u) * ROWS + r0 + 1u] = i32(min(max(rne_f64(v1), f64(-2147483648.0)), f64(2147483647.0)));
+                h_out32[(t0 + 3u) * ROWS + r0 + 2u] = i32(min(max(rne_f64(v2), f64(-2147483648.0)), f64(2147483647.0)));
+                h_out32[(t0 + 3u) * ROWS + r0 + 3u] = i32(min(max(rne_f64(v3), f64(-2147483648.0)), f64(2147483647.0)));
+            }
+        } else {
+        let rb = tile / T;
+        let t = tile % T;
+        if (use32) {
+            // ---- v3: 4 outputs/lane (r = rb*1024 + lane*4 + j), weight word owned per lane, warp loads
+            // 128B contiguous; mode 0 single flush of full-block acc (§4.1 block-bound zero overflow); mode 3 no counter-unrolled window
+            // (8 products per fixed block + tail loop; window bound 8·32767·127<2^31 / 8·GATE·127<2^31)
+            let r0 = rb * 1024u + lane * 4u;
+            let wcol = rb * 256u + lane;
+            let s0 = 24u; let s1 = 16u; let s2 = 8u; let s3 = 0u;
+            var acc0: i32 = 0; var acc1: i32 = 0; var acc2: i32 = 0; var acc3: i32 = 0;
+            var blk0: i64 = 0; var blk1: i64 = 0; var blk2: i64 = 0; var blk3: i64 = 0;
+            var tot0: i64 = 0; var tot1: i64 = 0; var tot2: i64 = 0; var tot3: i64 = 0;
+            var k0: u32 = 0u;
+            loop {
+                if (k0 >= K) { break; }
+                let k1 = min(k0 + 512u, K);
+                if (wcol < ROWSP4) {
+                    if (WIN == 512u) {
+                        for (var k = k0; k < k1; k++) {
+                            let w = bitcast<i32>(h_wt[k * ROWSP4 + wcol]);
+                            let av = h_a32[t * K + k];
+                            acc0 = acc0 + ((w << s0) >> 24u) * av;
+                            acc1 = acc1 + ((w << s1) >> 24u) * av;
+                            acc2 = acc2 + ((w << s2) >> 24u) * av;
+                            acc3 = acc3 + ((w << s3) >> 24u) * av;
+                        }
+                        blk0 = i64(acc0); blk1 = i64(acc1); blk2 = i64(acc2); blk3 = i64(acc3);
+                    } else {
+                        // no counter-unrolled window: flush every 8 products (mode 3; block length always 512 → no tail in the main loop)
+                        var kk: u32 = k0;
+                        loop {
+                            if (kk + 8u > k1) { break; }
+                            let w0 = bitcast<i32>(h_wt[(kk + 0u) * ROWSP4 + wcol]);
+                            let w1 = bitcast<i32>(h_wt[(kk + 1u) * ROWSP4 + wcol]);
+                            let w2 = bitcast<i32>(h_wt[(kk + 2u) * ROWSP4 + wcol]);
+                            let w3 = bitcast<i32>(h_wt[(kk + 3u) * ROWSP4 + wcol]);
+                            let w4 = bitcast<i32>(h_wt[(kk + 4u) * ROWSP4 + wcol]);
+                            let w5 = bitcast<i32>(h_wt[(kk + 5u) * ROWSP4 + wcol]);
+                            let w6 = bitcast<i32>(h_wt[(kk + 6u) * ROWSP4 + wcol]);
+                            let w7 = bitcast<i32>(h_wt[(kk + 7u) * ROWSP4 + wcol]);
+                            acc0 = acc0 + ((w0 << s0) >> 24u) * h_a32[t * K + kk + 0u];
+                            acc1 = acc1 + ((w0 << s1) >> 24u) * h_a32[t * K + kk + 0u];
+                            acc2 = acc2 + ((w0 << s2) >> 24u) * h_a32[t * K + kk + 0u];
+                            acc3 = acc3 + ((w0 << s3) >> 24u) * h_a32[t * K + kk + 0u];
+                            acc0 = acc0 + ((w1 << s0) >> 24u) * h_a32[t * K + kk + 1u];
+                            acc1 = acc1 + ((w1 << s1) >> 24u) * h_a32[t * K + kk + 1u];
+                            acc2 = acc2 + ((w1 << s2) >> 24u) * h_a32[t * K + kk + 1u];
+                            acc3 = acc3 + ((w1 << s3) >> 24u) * h_a32[t * K + kk + 1u];
+                            acc0 = acc0 + ((w2 << s0) >> 24u) * h_a32[t * K + kk + 2u];
+                            acc1 = acc1 + ((w2 << s1) >> 24u) * h_a32[t * K + kk + 2u];
+                            acc2 = acc2 + ((w2 << s2) >> 24u) * h_a32[t * K + kk + 2u];
+                            acc3 = acc3 + ((w2 << s3) >> 24u) * h_a32[t * K + kk + 2u];
+                            acc0 = acc0 + ((w3 << s0) >> 24u) * h_a32[t * K + kk + 3u];
+                            acc1 = acc1 + ((w3 << s1) >> 24u) * h_a32[t * K + kk + 3u];
+                            acc2 = acc2 + ((w3 << s2) >> 24u) * h_a32[t * K + kk + 3u];
+                            acc3 = acc3 + ((w3 << s3) >> 24u) * h_a32[t * K + kk + 3u];
+                            acc0 = acc0 + ((w4 << s0) >> 24u) * h_a32[t * K + kk + 4u];
+                            acc1 = acc1 + ((w4 << s1) >> 24u) * h_a32[t * K + kk + 4u];
+                            acc2 = acc2 + ((w4 << s2) >> 24u) * h_a32[t * K + kk + 4u];
+                            acc3 = acc3 + ((w4 << s3) >> 24u) * h_a32[t * K + kk + 4u];
+                            acc0 = acc0 + ((w5 << s0) >> 24u) * h_a32[t * K + kk + 5u];
+                            acc1 = acc1 + ((w5 << s1) >> 24u) * h_a32[t * K + kk + 5u];
+                            acc2 = acc2 + ((w5 << s2) >> 24u) * h_a32[t * K + kk + 5u];
+                            acc3 = acc3 + ((w5 << s3) >> 24u) * h_a32[t * K + kk + 5u];
+                            acc0 = acc0 + ((w6 << s0) >> 24u) * h_a32[t * K + kk + 6u];
+                            acc1 = acc1 + ((w6 << s1) >> 24u) * h_a32[t * K + kk + 6u];
+                            acc2 = acc2 + ((w6 << s2) >> 24u) * h_a32[t * K + kk + 6u];
+                            acc3 = acc3 + ((w6 << s3) >> 24u) * h_a32[t * K + kk + 6u];
+                            acc0 = acc0 + ((w7 << s0) >> 24u) * h_a32[t * K + kk + 7u];
+                            acc1 = acc1 + ((w7 << s1) >> 24u) * h_a32[t * K + kk + 7u];
+                            acc2 = acc2 + ((w7 << s2) >> 24u) * h_a32[t * K + kk + 7u];
+                            acc3 = acc3 + ((w7 << s3) >> 24u) * h_a32[t * K + kk + 7u];
+                            blk0 = blk0 + i64(acc0); blk1 = blk1 + i64(acc1);
+                            blk2 = blk2 + i64(acc2); blk3 = blk3 + i64(acc3);
+                            acc0 = 0; acc1 = 0; acc2 = 0; acc3 = 0;
+                            kk = kk + 8u;
+                        }
+                        // scalar tail (models with K not a multiple of 8)
+                        loop {
+                            if (kk >= k1) { break; }
+                            let w = bitcast<i32>(h_wt[kk * ROWSP4 + wcol]);
+                            let av = h_a32[t * K + kk];
+                            acc0 = acc0 + ((w << s0) >> 24u) * av;
+                            acc1 = acc1 + ((w << s1) >> 24u) * av;
+                            acc2 = acc2 + ((w << s2) >> 24u) * av;
+                            acc3 = acc3 + ((w << s3) >> 24u) * av;
+                            kk = kk + 1u;
+                        }
+                        if ((kk - k0) % 8u != 0u) {
+                            blk0 = blk0 + i64(acc0); blk1 = blk1 + i64(acc1);
+                            blk2 = blk2 + i64(acc2); blk3 = blk3 + i64(acc3);
+                            acc0 = 0; acc1 = 0; acc2 = 0; acc3 = 0;
+                        }
+                    }
+                }
+                if ((blk0 > 2147483647) || (blk0 < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((blk1 > 2147483647) || (blk1 < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((blk2 > 2147483647) || (blk2 < -2147483648)) { atomicStore(&h_err, 1u); }
+                if ((blk3 > 2147483647) || (blk3 < -2147483648)) { atomicStore(&h_err, 1u); }
+                tot0 = tot0 + blk0; tot1 = tot1 + blk1; tot2 = tot2 + blk2; tot3 = tot3 + blk3;
+                blk0 = i64(0); blk1 = i64(0); blk2 = i64(0); blk3 = i64(0);
+                acc0 = 0; acc1 = 0; acc2 = 0; acc3 = 0;
+                k0 = k1;
+            }
+            if (MODE == 0u) {
+                if (r0 + 0u < ROWS) { let v = (f64(tot0) * stepa) * h_s[r0 + 0u]; h_out32[t * ROWS + r0 + 0u] = i32(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0))); }
+                if (r0 + 1u < ROWS) { let v = (f64(tot1) * stepa) * h_s[r0 + 1u]; h_out32[t * ROWS + r0 + 1u] = i32(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0))); }
+                if (r0 + 2u < ROWS) { let v = (f64(tot2) * stepa) * h_s[r0 + 2u]; h_out32[t * ROWS + r0 + 2u] = i32(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0))); }
+                if (r0 + 3u < ROWS) { let v = (f64(tot3) * stepa) * h_s[r0 + 3u]; h_out32[t * ROWS + r0 + 3u] = i32(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0))); }
+            } else {
+                // mode 3 (i32 gated path)
+                if (r0 + 0u < ROWS) { let v = (f64(tot0) * h_s[r0 + 0u]) / gainf; h_out64[t * ROWS + r0 + 0u] = i64(rne_f64(v)); }
+                if (r0 + 1u < ROWS) { let v = (f64(tot1) * h_s[r0 + 1u]) / gainf; h_out64[t * ROWS + r0 + 1u] = i64(rne_f64(v)); }
+                if (r0 + 2u < ROWS) { let v = (f64(tot2) * h_s[r0 + 2u]) / gainf; h_out64[t * ROWS + r0 + 2u] = i64(rne_f64(v)); }
+                if (r0 + 3u < ROWS) { let v = (f64(tot3) * h_s[r0 + 3u]) / gainf; h_out64[t * ROWS + r0 + 3u] = i64(rne_f64(v)); }
+            }
+        } else {
+            // ---- i64 path (mode 3 gate fallback only): 1 output/lane × 4 sub-blocks (low registers, keeps lm occupancy;
+            // modes 1/2 use the separate gemm2i entry — register allocation is isolated per entry)
+            for (var q = 0u; q < 4u; q++) {
+                let r = rb * 1024u + q * 256u + lane;
+                if (r < ROWS) {
+                    var total: i64 = 0;
+                    var k0: u32 = 0u;
+                    loop {
+                        if (k0 >= K) { break; }
+                        let k1 = min(k0 + 512u, K);
+                        var blk: i64 = 0;
+                        for (var k = k0; k < k1; k++) {
+                            let wd = bitcast<i32>(h_wt[k * ROWSP4 + (r >> 2u)]);
+                            let wb8 = (wd << (24u - (r & 3u) * 8u)) >> 24u;
+                            let av = select(i64(h_a32[t * K + k]), h_a64[t * K + k], IN_I64 == 1u);
+                            blk = blk + av * i64(wb8);
+                        }
+                        if ((IN_I64 == 0u) && ((blk > 2147483647) || (blk < -2147483648))) {
+                            atomicStore(&h_err, 1u);
+                        }
+                        total = total + blk;
+                        k0 = k1;
+                    }
+                    if (MODE == 1u) {
+                        let v = ((f64(total) * vs) * h_s[r]) / gainf;
+                        h_out64[t * ROWS + r] = i64(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0)));
+                    } else if (MODE == 2u) {
+                        let v = f64(total) * h_s[r];
+                        h_out64[t * ROWS + r] = i64(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0)));
+                    } else {
+                        let v = (f64(total) * h_s[r]) / gainf;
+                        h_out64[t * ROWS + r] = i64(rne_f64(v));
+                    }
+                }
+            }
+        }
+        }
+        tile = tile + D;
+    }
+}
+
+// ================= gemm2i: dedicated entry for modes 1/2 (i64 fx activations) — 4 outputs/lane, products i64 =================
+// Separate entry from gemm2: register allocation isolated per entry (the re-register pressure of 4-out i64 does not spill into lm's
+// i32 path). IN_I64 always 1 (host picks the entry by mode); no amax gate/window.
+@compute @workgroup_size(256)
+fn gemm2i(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let T = h_prm[0]; let K = h_prm[1]; let ROWS = h_prm[2];
+    let MODE = h_prm[3];
+    let D = h_prm[5]; let RB = h_prm[6]; let ROWSP4 = h_prm[7];
+    let lane = lid.x;
+    let vs = h_sc0[0];
+    let gainf = h_sc1[0];
+    let ntile = T * RB;
+    var tile = wid.x;
+    loop {
+        if (tile >= ntile) { break; }
+        let rb = tile / T;
+        let t = tile % T;
+        let r0 = rb * 1024u + lane * 4u;
+        let wcol = rb * 256u + lane;
+        if (wcol < ROWSP4) {
+            var tot0: i64 = 0; var tot1: i64 = 0; var tot2: i64 = 0; var tot3: i64 = 0;
+            var k0: u32 = 0u;
+            loop {
+                if (k0 >= K) { break; }
+                let k1 = min(k0 + 512u, K);
+                var blk0: i64 = 0; var blk1: i64 = 0; var blk2: i64 = 0; var blk3: i64 = 0;
+                for (var k = k0; k < k1; k++) {
+                    let w = bitcast<i32>(h_wt[k * ROWSP4 + wcol]);
+                    let av = h_a64[t * K + k];
+                    blk0 = blk0 + av * i64((w << 24u) >> 24u);
+                    blk1 = blk1 + av * i64((w << 16u) >> 24u);
+                    blk2 = blk2 + av * i64((w << 8u) >> 24u);
+                    blk3 = blk3 + av * i64(w >> 24u);
+                }
+                tot0 = tot0 + blk0; tot1 = tot1 + blk1; tot2 = tot2 + blk2; tot3 = tot3 + blk3;
+                k0 = k1;
+            }
+            if (MODE == 1u) {
+                if (r0 + 0u < ROWS) { let v = ((f64(tot0) * vs) * h_s[r0 + 0u]) / gainf; h_out64[t * ROWS + r0 + 0u] = i64(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0))); }
+                if (r0 + 1u < ROWS) { let v = ((f64(tot1) * vs) * h_s[r0 + 1u]) / gainf; h_out64[t * ROWS + r0 + 1u] = i64(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0))); }
+                if (r0 + 2u < ROWS) { let v = ((f64(tot2) * vs) * h_s[r0 + 2u]) / gainf; h_out64[t * ROWS + r0 + 2u] = i64(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0))); }
+                if (r0 + 3u < ROWS) { let v = ((f64(tot3) * vs) * h_s[r0 + 3u]) / gainf; h_out64[t * ROWS + r0 + 3u] = i64(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0))); }
+            } else {
+                if (r0 + 0u < ROWS) { let v = f64(tot0) * h_s[r0 + 0u]; h_out64[t * ROWS + r0 + 0u] = i64(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0))); }
+                if (r0 + 1u < ROWS) { let v = f64(tot1) * h_s[r0 + 1u]; h_out64[t * ROWS + r0 + 1u] = i64(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0))); }
+                if (r0 + 2u < ROWS) { let v = f64(tot2) * h_s[r0 + 2u]; h_out64[t * ROWS + r0 + 2u] = i64(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0))); }
+                if (r0 + 3u < ROWS) { let v = f64(tot3) * h_s[r0 + 3u]; h_out64[t * ROWS + r0 + 3u] = i64(min(max(rne_f64(v), f64(-2147483648.0)), f64(2147483647.0))); }
+            }
+        }
+        tile = tile + D;
+    }
+}
+
+// ================= rope: post-QK-norm input → CORDIC rotation → GQA output-head mapping
+struct RParams { T: u32, HEADS_SRC: u32, HD: u32, REP: u32, PI: i64, TWO_PI: i64, CGAIN: i64, PAD: u32 }
+@group(0) @binding(0) var<storage, read> rsrc: array<i32>;
+@group(0) @binding(1) var<storage, read_write> rout: array<i32>;
+@group(0) @binding(2) var<storage, read> rfreqs: array<i64>;
+@group(0) @binding(3) var<storage, read> rpos: array<i32>;
+@group(0) @binding(4) var<storage, read> rprm: array<u32>;    // [T, HEADS_SRC, HD, REP]
+@group(0) @binding(5) var<storage, read> rcst: array<i64>;    // [PI, TWO_PI, CGAIN]
+
+@compute @workgroup_size(256)
+fn rope(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let T = rprm[0]; let HS = rprm[1]; let HD = rprm[2]; let REP = rprm[3];
+    let half = HD / 2u;
+    let OH = HS * REP;
+    if (idx >= T * OH * half) { return; }
+    let t = idx / (OH * half);
+    let oh = (idx / half) % OH;
+    let j = idx % half;
+    let sh = oh / REP;
+    let ang = i64(rpos[t]) * rfreqs[j];
+    let sc = cordic(ang, rcst[0], rcst[1], rcst[2]);
+    let s_ = sc.x;
+    let c = sc.y;
+    let sbase = (t * HS + sh) * HD;
+    let obase = (t * OH + oh) * HD;
+    let a = i64(rsrc[sbase + j]);
+    let bb = i64(rsrc[sbase + half + j]);
+    let o0 = rne_shift(a * c - bb * s_, 30u);
+    let o1 = rne_shift(bb * c + a * s_, 30u);
+    rout[obase + j] = i32(min(max(o0, i64(-2147483648)), i64(2147483647)));
+    rout[obase + half + j] = i32(min(max(o1, i64(-2147483648)), i64(2147483647)));
+}
+
+// ================= scores: per-head int64 acc → f64 formula → mask → sc32
+@group(0) @binding(0) var<storage, read> sqa: array<i32>;
+@group(0) @binding(1) var<storage, read> ska: array<i32>;
+@group(0) @binding(2) var<storage, read> sqs: array<f64>;
+@group(0) @binding(3) var<storage, read> sks: array<f64>;
+@group(0) @binding(4) var<storage, read_write> ssc: array<i32>;
+@group(0) @binding(5) var<storage, read> sprm: array<u32>;    // [T, NH, HD]
+@group(0) @binding(6) var<storage, read> scst: array<f64>;    // [SQRT_HD, GAINF]
+
+@compute @workgroup_size(256)
+fn scores(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let T = sprm[0]; let NH = sprm[1]; let HD = sprm[2];
+    if (idx >= T * NH * T) { return; }
+    let qi = idx / (NH * T);
+    let rem = idx % (NH * T);
+    let hh = rem / T;
+    let ki = rem % T;
+    let KVH = sprm[3];
+    _ = KVH;
+    var acc: i64 = 0;
+    let qbase = (qi * NH + hh) * HD;
+    let kbase = (ki * NH + hh) * HD;   // ka is in the NH layout already replicated by rope
+    // scores2 (W2 second target): i32 mul-add inside the contract domain + two-product window flushed to i64 — single product 32767²
+    // =1,073,676,289 < 2^31; in-window Σ≤2×32767²=2,147,352,578 < 2^31−1 (qa/ka are both q16
+    // outputs, contract |·|≤32767; models with odd HD use a tail flush). Product path i64 multiply → i32 multiply.
+    var p32: i32 = 0;
+    var nw: u32 = 0u;
+    for (var d: u32 = 0u; d < HD; d++) {
+        p32 = p32 + sqa[qbase + d] * ska[kbase + d];
+        nw = nw + 1u;
+        if (nw == 2u) { acc = acc + i64(p32); p32 = 0; nw = 0u; }
+    }
+    if (nw > 0u) { acc = acc + i64(p32); }
+    let sqrt_hd = scst[0];
+    let gainf = scst[1];
+    var sc = ((f64(acc) * sqs[0]) * sks[0]) / 16777216.0 / sqrt_hd;
+    if (ki > qi) { sc = f64(-1e30); }
+    let v = rne_f64(sc * gainf);
+    ssc[idx] = i32(min(max(v, f64(-2147483648.0)), f64(2147483647.0)));
+}
+
+// ================= scores2: 16x16 tile/workgroup shared-memory tiling (W2 2026-11-12) =================
+// Pathology: v1 computes the whole dot product per thread (HD=128 serial); each warp load instruction touches 32 different qa/ka rows = 32-way
+// sector replay. v2: 16qi×16ki tile per workgroup, cooperative load of qa/ka into shared memory (row stride 129 words:
+// 33 mod 32 =1 → for fixed d, tx 0..15 hit all-distinct banks, zero conflicts); dot product reads shared memory with zero replay + 4-way ILP
+// chunked sums (chunk i64; acc bound 32767²·128=1.37e14 < 2^63 → tree order bit-identical to serial order within the value range,
+// same class of boundary as gemm2). HD==128 hard contract (host-side guard; otherwise falls back to v1).
+var<workgroup> sq_sh: array<i32, 2064>;   // 16 × 129
+var<workgroup> sk_sh: array<i32, 2064>;
+
+@compute @workgroup_size(256)
+fn scores2(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let T = sprm[0]; let NH = sprm[1]; let HD = sprm[2];
+    let D = sprm[3]; let QB = sprm[4];
+    let ntile = NH * QB * QB;
+    let sqrt_hd = scst[0];
+    let gainf = scst[1];
+    let tx = lid.x / 16u;
+    let ty = lid.x % 16u;
+    var tile = wid.x;
+    loop {
+        if (tile >= ntile) { break; }
+        let hh = tile % NH;
+        let tt = tile / NH;
+        let qblk = tt / QB;
+        let kblk = tt % QB;
+        let qi0 = qblk * 16u;
+        let ki0 = kblk * 16u;
+        // cooperative load: 2×8 contiguous elements per thread (one for qa, one for ka); 8×16 threads per row = 128 ✓
+        let lr = tx;
+        let lo = ty * 8u;
+        let qbase = ((qi0 + lr) * NH + hh) * HD;
+        let kbase = ((ki0 + lr) * NH + hh) * HD;
+        for (var j = 0u; j < 8u; j++) {
+            let d = lo + j;
+            if ((qi0 + lr < T) && (d < HD)) { sq_sh[lr * 129u + d] = sqa[qbase + d]; } else { sq_sh[lr * 129u + d] = 0; }
+            if ((ki0 + lr < T) && (d < HD)) { sk_sh[lr * 129u + d] = ska[kbase + d]; } else { sk_sh[lr * 129u + d] = 0; }
+        }
+        workgroupBarrier();
+        let qi = qi0 + tx;
+        let ki = ki0 + ty;
+        if (qi < T && ki < T) {
+            var c0: i64 = 0; var c1: i64 = 0; var c2: i64 = 0; var c3: i64 = 0;
+            var p: i32 = 0; var nw: u32 = 0u;
+            for (var d = 0u; d < 32u; d++) { p = p + sq_sh[tx * 129u + d] * sk_sh[ty * 129u + d]; nw = nw + 1u; if (nw == 2u) { c0 = c0 + i64(p); p = 0; nw = 0u; } }
+            if (nw > 0u) { c0 = c0 + i64(p); p = 0; nw = 0u; }
+            for (var d = 32u; d < 64u; d++) { p = p + sq_sh[tx * 129u + d] * sk_sh[ty * 129u + d]; nw = nw + 1u; if (nw == 2u) { c1 = c1 + i64(p); p = 0; nw = 0u; } }
+            if (nw > 0u) { c1 = c1 + i64(p); p = 0; nw = 0u; }
+            for (var d = 64u; d < 96u; d++) { p = p + sq_sh[tx * 129u + d] * sk_sh[ty * 129u + d]; nw = nw + 1u; if (nw == 2u) { c2 = c2 + i64(p); p = 0; nw = 0u; } }
+            if (nw > 0u) { c2 = c2 + i64(p); p = 0; nw = 0u; }
+            for (var d = 96u; d < 128u; d++) { p = p + sq_sh[tx * 129u + d] * sk_sh[ty * 129u + d]; nw = nw + 1u; if (nw == 2u) { c3 = c3 + i64(p); p = 0; nw = 0u; } }
+            if (nw > 0u) { c3 = c3 + i64(p); }
+            let acc = ((c0 + c1) + c2) + c3;
+            var sc = ((f64(acc) * sqs[0]) * sks[0]) / 16777216.0 / sqrt_hd;
+            if (ki > qi) { sc = f64(-1e30); }
+            let v = rne_f64(sc * gainf);
+            ssc[(qi * NH + hh) * T + ki] = i32(min(max(v, f64(-2147483648.0)), f64(2147483647.0)));
+        }
+        tile = tile + D;
+        workgroupBarrier();   // required sync before the next tile overwrites shared memory
+    }
+}
+
+// ================= softmax: per-row (qi,hh) integer softmax (Q=12 output fx)
+@group(0) @binding(0) var<storage, read> sin32: array<i32>;
+@group(0) @binding(1) var<storage, read_write> sprobs: array<i64>;
+@group(0) @binding(2) var<storage, read> sxprm: array<u32>;   // [T, NH, LOG2E_lo, LOG2E_hi]
+@group(0) @binding(3) var<storage, read> slog2e: array<i64>;
+
+@compute @workgroup_size(64)
+fn softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    let T = sxprm[0]; let NH = sxprm[1];
+    if (row >= T * NH) { return; }
+    let base = row * T;
+    let LOG2E = slog2e[0];
+    var m: i64 = i64(-2147483648);
+    for (var j: u32 = 0u; j < T; j++) {
+        let v = i64(sin32[base + j]);
+        if (v > m) { m = v; }
+    }
+    var s: i64 = 0;
+    for (var j: u32 = 0u; j < T; j++) {
+        let d = i64(sin32[base + j]) - m;
+        let t = rne_shift(d * LOG2E, 12u);
+        let x = min(max(-t, i64(0)), i64(62) << 30u);
+        let ev = exp2_neg(x);
+        s = s + ev;
+        sprobs[base + j] = ev;
+    }
+    s = max(s, i64(1));
+    for (var j: u32 = 0u; j < T; j++) {
+        sprobs[base + j] = rne_div(sprobs[base + j] << 12u, s);
+    }
+}
+
+// ================= norm2 / softmax2 / q16amax2: workgroup-parallel versions (W2 second target, 2026-11-12) =================
+// Pathology: v1 walks the entire row serially per thread (norm: 1024-element i64 mul/div chain; softmax: 384-step exp2 chain + rne_div;
+// q16amax: 1024 serial max steps) — a latency bottleneck, not bandwidth. v2 = one row per workgroup (256-lane stride) +
+// workgroup tree reduction; serial depth ÷~100.
+// Bit-exactness basis: max/atomicMax are associative and order-independent (zero boundary).
+// CANONICAL (owner ruling 2026-12-14): the production default is the norm2 workgroup tree
+// order — that i64 add order IS the consensus face. The env-selected scalar norm path is a
+// comparison face, never a consensus path. The tree order does not wrap within the real
+// value range (Σev≤2^38.3); out-of-range wrap semantics stay as specified, with the
+// defense-in-depth guards living at the engine/ref layer.
+var<workgroup> n2red: array<i64, 256>;
+@compute @workgroup_size(256)
+fn norm2(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wid.x;
+    let T = nprm[0]; let N = nprm[1]; let IN_I64 = nprm[2]; let SHARED = nprm[3];
+    if (row >= T) { return; }
+    let base = row * N;
+    var ss: i64 = 0;
+    for (var j = lid.x; j < N; j += 256u) {
+        let v = select(i64(nin32[base + j]), nin64[base + j], IN_I64 == 1u);
+        ss = ss + v * v;
+    }
+    n2red[lid.x] = ss;
+    workgroupBarrier();
+    var stride: u32 = 128u;
+    loop {
+        if (stride == 0u) { break; }
+        if (lid.x < stride) { n2red[lid.x] = n2red[lid.x] + n2red[lid.x + stride]; }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lid.x == 0u) {
+        let mean = rne_div(n2red[0], i64(N));
+        n2red[0] = max(isqrt(max(mean, i64(1))), i64(1));
+    }
+    workgroupBarrier();
+    let rms = n2red[0];
+    for (var j = lid.x; j < N; j += 256u) {
+        let v = select(i64(nin32[base + j]), nin64[base + j], IN_I64 == 1u);
+        let t = rne_div(v << 12u, rms);
+        let g = select(gain[j], gain[base + j], SHARED == 0u);
+        let y = rne_shift(t * g, 12u);
+        nout[base + j] = i32(min(max(y, i64(-2147483648)), i64(2147483647)));
+    }
+}
+
+var<workgroup> s2m: array<i32, 256>;
+var<workgroup> s2s: array<i64, 256>;
+@compute @workgroup_size(256)
+fn softmax2(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wid.x;
+    let T = sxprm[0]; let NH = sxprm[1];
+    if (row >= T * NH) { return; }
+    let base = row * T;
+    let LOG2E = slog2e[0];
+    // pass A: max (i32 comparison; order-independent zero boundary)
+    var m: i32 = -2147483648;
+    for (var j = lid.x; j < T; j += 256u) {
+        let v = sin32[base + j];
+        if (v > m) { m = v; }
+    }
+    s2m[lid.x] = m;
+    workgroupBarrier();
+    var stride: u32 = 128u;
+    loop {
+        if (stride == 0u) { break; }
+        if (lid.x < stride) { s2m[lid.x] = max(s2m[lid.x], s2m[lid.x + stride]); }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    let mx = i64(s2m[0]);
+    workgroupBarrier();
+    // pass B: 1-2 exp2 per lane (serial depth ÷128) + partial Σev sums
+    var s: i64 = 0;
+    for (var j = lid.x; j < T; j += 256u) {
+        let d = i64(sin32[base + j]) - mx;
+        let t = rne_shift(d * LOG2E, 12u);
+        let x = min(max(-t, i64(0)), i64(62) << 30u);
+        let ev = exp2_neg(x);
+        s = s + ev;
+        sprobs[base + j] = ev;
+    }
+    s2s[lid.x] = s;
+    workgroupBarrier();
+    stride = 128u;
+    loop {
+        if (stride == 0u) { break; }
+        if (lid.x < stride) { s2s[lid.x] = s2s[lid.x] + s2s[lid.x + stride]; }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lid.x == 0u) { s2s[0] = max(s2s[0], i64(1)); }
+    workgroupBarrier();
+    let den = s2s[0];
+    // pass C: normalization (1-2 rne_div per lane)
+    for (var j = lid.x; j < T; j += 256u) {
+        sprobs[base + j] = rne_div(sprobs[base + j] << 12u, den);
+    }
+}
+
+var<workgroup> q2red: array<u32, 256>;
+@compute @workgroup_size(256)
+fn q16amax2(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wid.x;
+    let T = qprm[0]; let K = qprm[1];
+    if (row >= T) { return; }
+    let base = row * K;
+    var amax: u32 = 0u;
+    for (var j = lid.x; j < K; j += 256u) {
+        // K-2: same u32 sign-magnitude rule as q16amax — see there.
+        let x = qin[base + j];
+        let ux = bitcast<u32>(x);
+        let m = select(ux, 0u - ux, x < 0);
+        if (m > amax) { amax = m; }
+    }
+    q2red[lid.x] = amax;
+    workgroupBarrier();
+    var stride: u32 = 128u;
+    loop {
+        if (stride == 0u) { break; }
+        if (lid.x < stride) { q2red[lid.x] = max(q2red[lid.x], q2red[lid.x + stride]); }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lid.x == 0u) { atomicMax(&qamax, q2red[0]); }
+}
+
+// ================= wsum: T = Σ probs·v16 (int64 exact; GQA head mapping)
+@group(0) @binding(0) var<storage, read> wprobs: array<i64>;
+@group(0) @binding(1) var<storage, read> wv16: array<i32>;
+@group(0) @binding(2) var<storage, read_write> wout: array<i64>;
+@group(0) @binding(3) var<storage, read> wprm: array<u32>;    // [T, NH, KVH, HD]
+
+@compute @workgroup_size(256)
+fn wsum(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let T = wprm[0]; let NH = wprm[1]; let KVH = wprm[2]; let HD = wprm[3];
+    if (idx >= T * NH * HD) { return; }
+    let qi = idx / (NH * HD);
+    let rem = idx % (NH * HD);
+    let hh = rem / HD;
+    let dd = rem % HD;
+    let kh = hh / (NH / KVH);
+    var acc: i64 = 0;
+    for (var ki: u32 = 0u; ki < T; ki++) {
+        let pv = wprobs[(qi * NH + hh) * T + ki];
+        if (pv != 0) {
+            acc = acc + pv * i64(wv16[(ki * KVH + kh) * HD + dd]);
+        }
+    }
+    wout[idx] = acc;
+}
+
+// ================= wsum2: W2 small item (2026-11-13) — i32 contract-domain mul-add + window flush + 4-way ILP =================
+// Pathology (v1): per-thread serial i64 mul-add over the whole T — i64 multiplication emulated on GPU (multiple i32 ops) is the throughput
+// bottleneck, dependency-chain ILP=0, and per-product pv!=0 branches diverge across rows (same illness as the m3 counter).
+// v2 (same value-range discipline as gemm2 m0/scores2): mul-add moves into the i32 contract domain — probs are the softmax fx outputs,
+// |p|≤GAIN=4096, |v16|≤32767 → single product ≤ 4096·32767 = 1.34e8 < 2^31; the 8-product window
+// has Σ|·| ≤ 8·4096·32767 = 1,073,725,776 < 2^31−1 (2x headroom); window tails flush into the i64 chain
+// (total acc ≤ 4096·32767·384 = 5.2e10 ≪ 2^63, same formula as the manifest wsum acc_bound; no
+// wrap anywhere → integer-exact, any grouping bit-identical = bit-identical to v1). 4-way ILP (ki interleave) hides latency;
+// zero products are exactly zero → removing the branch has zero semantic difference.
+@group(0) @binding(0) var<storage, read> w2probs: array<i64>;
+@group(0) @binding(1) var<storage, read> w2v16: array<i32>;
+@group(0) @binding(2) var<storage, read_write> w2out: array<i64>;
+@group(0) @binding(3) var<storage, read> w2prm: array<u32>;    // [T, NH, KVH, HD]
+
+@compute @workgroup_size(256)
+fn wsum2(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let T = w2prm[0]; let NH = w2prm[1]; let KVH = w2prm[2]; let HD = w2prm[3];
+    if (idx >= T * NH * HD) { return; }
+    let qi = idx / (NH * HD);
+    let rem = idx % (NH * HD);
+    let hh = rem / HD;
+    let dd = rem % HD;
+    let kh = hh / (NH / KVH);
+    let pbase = (qi * NH + hh) * T;
+    let vbase = kh * HD + dd;
+    var c0: i32 = 0; var c1: i32 = 0; var c2: i32 = 0; var c3: i32 = 0;
+    var acc0: i64 = 0; var acc1: i64 = 0; var acc2: i64 = 0; var acc3: i64 = 0;
+    var n8: u32 = 0u;
+    var ki: u32 = 0u;
+    let t4 = T & ~3u;
+    loop {
+        if (ki >= t4) { break; }
+        let p0 = i32(w2probs[pbase + ki]);
+        let p1 = i32(w2probs[pbase + ki + 1u]);
+        let p2 = i32(w2probs[pbase + ki + 2u]);
+        let p3 = i32(w2probs[pbase + ki + 3u]);
+        c0 = c0 + p0 * w2v16[(ki * KVH) * HD + vbase];
+        c1 = c1 + p1 * w2v16[((ki + 1u) * KVH) * HD + vbase];
+        c2 = c2 + p2 * w2v16[((ki + 2u) * KVH) * HD + vbase];
+        c3 = c3 + p3 * w2v16[((ki + 3u) * KVH) * HD + vbase];
+        n8 = n8 + 1u;
+        if (n8 == 8u) {
+            acc0 = acc0 + i64(c0); acc1 = acc1 + i64(c1);
+            acc2 = acc2 + i64(c2); acc3 = acc3 + i64(c3);
+            c0 = 0; c1 = 0; c2 = 0; c3 = 0;
+            n8 = 0u;
+        }
+        ki = ki + 4u;
+    }
+    loop {
+        if (ki >= T) { break; }
+        let p = i32(w2probs[pbase + ki]);
+        c0 = c0 + p * w2v16[(ki * KVH) * HD + vbase];
+        n8 = n8 + 1u;
+        ki = ki + 1u;
+    }
+    if (n8 > 0u) {
+        acc0 = acc0 + i64(c0); acc1 = acc1 + i64(c1);
+        acc2 = acc2 + i64(c2); acc3 = acc3 + i64(c3);
+    }
+    w2out[idx] = ((acc0 + acc1) + acc2) + acc3;
+}
+
+// ================= silu_mul: act = clamp(rne_shift(silu(g)·u, 12))
+@group(0) @binding(0) var<storage, read> sg: array<i32>;
+@group(0) @binding(1) var<storage, read> su: array<i32>;
+@group(0) @binding(2) var<storage, read_write> sact: array<i64>;
+@group(0) @binding(3) var<storage, read> ssprm: array<u32>;   // [N]
+@group(0) @binding(4) var<storage, read> sslog: array<i64>;   // [LOG2E]
+
+@compute @workgroup_size(256)
+fn silumul(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let N = ssprm[0];
+    if (idx >= N) { return; }
+    let LOG2E = sslog[0];
+    let v = rne_shift(silu(i64(sg[idx]), LOG2E) * i64(su[idx]), 12u);
+    sact[idx] = min(max(v, i64(-2147483648)), i64(2147483647));
+}
+
+// ================= embed
+@group(0) @binding(0) var<storage, read> ew8: array<i32>;
+@group(0) @binding(1) var<storage, read> es: array<f64>;
+@group(0) @binding(2) var<storage, read> eids: array<i32>;
+@group(0) @binding(3) var<storage, read_write> ex: array<i64>;
+@group(0) @binding(4) var<storage, read> eprm: array<u32>;    // [H, N, pad, pad]
+@group(0) @binding(5) var<storage, read> egain: array<f64>;   // [GAINF]
+
+@compute @workgroup_size(64)
+fn embed(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let H = eprm[0]; let N = eprm[1];
+    if (idx >= N * H) { return; }
+    let tok = idx / H;
+    let j = idx % H;
+    let row = u32(eids[tok]);
+    // KR-3: an out-of-range token id must not index other memory; the host
+    // also validates ids and rejects (typed) before dispatch.
+    if (((row + 1u) * H) > arrayLength(&ew8)) { return; }
+    let v = (f64(ew8[row * H + j]) * es[row]) * egain[0];
+    ex[idx] = i64(rne_f64(v));
+}
+
+// ================= addres: residual add x[i] += d[i] (i64)
+@group(0) @binding(0) var<storage, read> ax: array<i64>;
+@group(0) @binding(1) var<storage, read> ad: array<i64>;
+@group(0) @binding(2) var<storage, read_write> aout: array<i64>;
+@group(0) @binding(3) var<storage, read> aprm: array<u32>;    // [N]
+
+@compute @workgroup_size(256)
+fn addres(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= aprm[0]) { return; }
+    aout[idx] = ax[idx] + ad[idx];
+}
+"#;
+
+// ---------------------------------------------------------------- host
+
+#[allow(dead_code)] // net variant: fixture-face judge-loop helper, no caller on this face
+fn sha16(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())[..16].to_string()
+}
+
+fn read(p: &PathBuf) -> Vec<u8> {
+    std::fs::read(p).unwrap_or_else(|e| { eprintln!("mine_8b: read {:?}: {e}", p); std::process::exit(1); })
+}
+
+fn isqrt_host(n: i64) -> i64 {
+    let mut res = 0i64;
+    let mut bit = 1i64 << 30;
+    while bit > 0 {
+        let t = res + bit;
+        if t * t <= n {
+            res = t;
+        }
+        bit >>= 1;
+    }
+    res
+}
+
+fn sqrt_chain_host() -> Vec<i64> {
+    let mut v = 1i64 << 29; // 0.5 in Q30
+    let mut chain = Vec::new();
+    for _ in 0..30 {
+        v = isqrt_host(v << 30);
+        chain.push(v);
+    }
+    chain
+}
+
+struct Gpu<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    pipelines: HashMap<&'static str, wgpu::ComputePipeline>,
+}
+
+fn u32p(vals: &[u32]) -> Vec<u8> {
+    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+// =========================================================================
+// U4 ported section (each function copied verbatim from the verified probes; smp1_rne_* renamed to avoid collisions with same-named host fns in this file,
+// function bodies byte-identical to the SMP1 probes; fingerprints recorded in the ledger)
+// =========================================================================
+
+/// POW1 reconciled formula (mining.py::pow_seed).
+#[allow(dead_code)] // net variant: fixture-face judge-loop helper, no caller on this face
+fn pow_seed(prev: &[u8], miner: &[u8], nonce: u64, height: u64, tx_root: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"norma/pow/seed/v1");
+    h.update(prev);
+    h.update(miner);
+    h.update(nonce.to_le_bytes());
+    h.update(tx_root);
+    h.update(height.to_le_bytes());
+    h.finalize().into()
+}
+
+/// DRAW1 reconciled (draw1_rust chacha20_block + draws_bytes copied verbatim).
+fn chacha20_block(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u8; 64] {
+    const C: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
+    let mut st = [0u32; 16];
+    st[0..4].copy_from_slice(&C);
+    for i in 0..8 {
+        st[4 + i] = u32::from_le_bytes([key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]]);
+    }
+    st[12] = counter;
+    for i in 0..3 {
+        st[13 + i] = u32::from_le_bytes([nonce[4 * i], nonce[4 * i + 1], nonce[4 * i + 2], nonce[4 * i + 3]]);
+    }
+    let mut x = st;
+    macro_rules! qr {
+        ($a:expr, $b:expr, $c:expr, $d:expr) => {
+            x[$a] = x[$a].wrapping_add(x[$b]);
+            x[$d] = (x[$d] ^ x[$a]).rotate_left(16);
+            x[$c] = x[$c].wrapping_add(x[$d]);
+            x[$b] = (x[$b] ^ x[$c]).rotate_left(12);
+            x[$a] = x[$a].wrapping_add(x[$b]);
+            x[$d] = (x[$d] ^ x[$a]).rotate_left(8);
+            x[$c] = x[$c].wrapping_add(x[$d]);
+            x[$b] = (x[$b] ^ x[$c]).rotate_left(7);
+        };
+    }
+    for _ in 0..10 {
+        qr!(0, 4, 8, 12);
+        qr!(1, 5, 9, 13);
+        qr!(2, 6, 10, 14);
+        qr!(3, 7, 11, 15);
+        qr!(0, 5, 10, 15);
+        qr!(1, 6, 11, 12);
+        qr!(2, 7, 8, 13);
+        qr!(3, 4, 9, 14);
+    }
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        out[4 * i..4 * i + 4].copy_from_slice(&x[i].wrapping_add(st[i]).to_le_bytes());
+    }
+    out
+}
+
+fn draws_bytes(seed: &[u8], n: usize, domain: &[u8]) -> Vec<u8> {
+    let mut h = Sha256::new();
+    h.update(domain);
+    h.update(b"|key|");
+    h.update(seed);
+    let k: [u8; 32] = h.finalize().into();
+    let mut h = Sha256::new();
+    h.update(domain);
+    h.update(b"|nonce|");
+    h.update(seed);
+    let nz_full = h.finalize();
+    let mut nz = [0u8; 12];
+    nz.copy_from_slice(&nz_full[..12]);
+    let mut buf = Vec::with_capacity(n * 8);
+    let mut ctr: u32 = 0;
+    while buf.len() < n * 8 {
+        buf.extend_from_slice(&chacha20_block(&k, &nz, ctr));
+        ctr += 1;
+    }
+    buf.truncate(n * 8);
+    buf
+}
+
+// ---- SMP1 reconciled (smp1_rust 4896/4896; rne_* renamed to avoid host name collisions) ----
+fn smp1_rne_shift(x: i64, shift: i32) -> i64 {
+    if shift == 0 { return x; }
+    if shift < 0 { return x << (-shift); }
+    let q = x >> shift;
+    let r = x - (q << shift);
+    let half = 1i64 << (shift - 1);
+    let up = (r > half) | ((r == half) & ((q & 1) == 1));
+    q + up as i64
+}
+
+fn smp1_rne_div(a: i64, b: i64) -> i64 {
+    let q = a.div_euclid(b);
+    let r = a - q * b;
+    let twice = r * 2;
+    let up = (twice > b) | ((twice == b) & ((q & 1) == 1));
+    q + up as i64
+}
+
+#[allow(dead_code)] // scalar bit-exact reference kept verbatim from the verified probe
+fn smp1_isqrt_scalar(n: i64) -> i64 {
+    if n <= 0 { return 0; }
+    let mut x = 0i64;
+    let mut bit = 1i64 << 62;
+    while bit > n { bit >>= 2; }
+    let mut rem = n;
+    while bit != 0 {
+        let t = x + bit;
+        if rem >= t {
+            rem -= t;
+            x = (x >> 1) + bit;
+        } else {
+            x >>= 1;
+        }
+        bit >>= 2;
+    }
+    x
+}
+
+fn fx_exp2_neg(x_q: &[i64], q_in: i32, q_out: i32, chain: &[i64]) -> Vec<i64> {
+    x_q.iter().map(|&xq| {
+        let n = (xq >> q_in).clamp(0, 62);
+        let frac = xq - (n << q_in);
+        let mut out = (1i64 << q_out) >> n;
+        #[allow(clippy::needless_range_loop)]
+        for k in 0..q_in as usize {
+            let bit = (frac >> (q_in - 1 - k as i32)) & 1;
+            if bit == 1 {
+                out = smp1_rne_shift(out * chain[k], q_out);
+            }
+        }
+        out.max(0)
+    }).collect()
+}
+
+fn softmax_fx(v: &[i64], q: i32, big_q: i32, log2e: i64, chain: &[i64]) -> Vec<i64> {
+    let m = *v.iter().max().unwrap();
+    let t: Vec<i64> = v.iter().map(|&x| smp1_rne_shift((x - m) * log2e, q)).collect();
+    let x: Vec<i64> = t.iter().map(|&ti| (-ti).clamp(0, 62 << big_q)).collect();
+    let e = fx_exp2_neg(&x, big_q, big_q, chain);
+    let s = e.iter().sum::<i64>().max(1);
+    e.iter().map(|&ei| smp1_rne_div(ei << q, s)).collect()
+}
+
+/// Descending by value, ascending by index on ties (= numpy lexsort((idx, -v))).
+fn order_desc_tie(v: &[i64]) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..v.len()).collect();
+    idx.sort_by(|&a, &b| v[b].cmp(&v[a]).then(a.cmp(&b)));
+    idx
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sampler(logits: &[i64], draw: u64, mul: Option<i64>, shift: Option<i32>,
+           top_k: Option<usize>, top_p_q: Option<i64>, q: i32,
+           big_q: i32, log2e: i64, chain: &[i64]) -> usize {
+    if mul.is_none() {
+        let (best, _) = logits.iter().enumerate()
+            .max_by(|(i, a), (j, b)| a.cmp(b).then(j.cmp(i))).unwrap();
+        return best;
+    }
+    let (mu, sh) = (mul.unwrap(), shift.unwrap());
+    let mut v: Vec<i64> = logits.iter().map(|&x| smp1_rne_shift(x * mu, sh)).collect();
+    let mut idx: Vec<usize> = (0..v.len()).collect();
+    if let Some(k) = top_k {
+        if 0 < k && k < v.len() {
+            let order = order_desc_tie(&v);
+            let keep = &order[..k];
+            v = keep.iter().map(|&i| v[i]).collect();
+            idx = keep.to_vec();
+        }
+    }
+    let p = softmax_fx(&v, q, big_q, log2e, chain);
+    if let Some(tp) = top_p_q {
+        let order = order_desc_tie(&p);
+        let mut cs = 0i64;
+        let cumsum: Vec<i64> = order.iter().map(|&i| { cs += p[i]; cs }).collect();
+        let cut = (cumsum.partition_point(|&c| c < tp) + 1).min(p.len());
+        let sel = &order[..cut];
+        let psel: Vec<i64> = sel.iter().map(|&i| p[i]).collect();
+        let isel: Vec<usize> = sel.iter().map(|&i| idx[i]).collect();
+        return consume(&psel, &isel, draw, q);
+    }
+    consume(&p, &idx, draw, q)
+}
+
+fn consume(p: &[i64], idx: &[usize], draw: u64, q: i32) -> usize {
+    let tot: i64 = p.iter().sum();
+    if tot <= 0 { return idx[0]; }
+    let u = (draw & ((1u64 << q) - 1)) as i64;
+    let mut cs = 0i64;
+    let cumsum: Vec<i64> = p.iter().map(|&x| { cs += x; cs }).collect();
+    let pick = cumsum.partition_point(|&c| c <= u).min(p.len() - 1);
+    idx[pick]
+}
+// E6 RPC TLS: the node-RPC dial face reuses the node's own transport module
+// (path-included; the miner uses the client faces only, hence the allow).
+#[allow(dead_code)]
+#[path = "../../../../../vidi-node/crates/tnet-node/src/transport_tls.rs"]
+mod tls;
+
+fn main() {
+    // --print-pk ops face — load TN_KEY, print the ML-DSA-87 public
+    // key hex + address, exit 0. Runs BEFORE any pack/model initialization
+    // (key derivation needs none of it). The verify-map upgrade
+    // (addr=pk=host:port) needs the pk hex; the key file itself never
+    // travels — only its public half prints.
+    if std::env::args().nth(1).as_deref() == Some("--print-pk") {
+        let key_path = std::path::PathBuf::from(
+            std::env::var("TN_KEY").unwrap_or_else(|_| "miner.key".into()),
+        );
+        if let Err(e) = tnet_core::keys::sk_permissions_ok(&key_path) {
+            eprintln!("M8NET FATAL: {e}");
+            std::process::exit(4);
+        }
+        let sk = tnet_core::keys::sk_load(&key_path).expect("failed to load miner key");
+        let (_addr_v1, pk) = tnet_core::keys::addr_of_sk(&sk).expect("failed to parse private key");
+        let addr33 = tnet_core::v03::addr_bytes_of_pk(&pk);
+        println!(
+            "pk={}",
+            pk.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        println!(
+            "addr={}",
+            addr33.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        println!("addr_v1={_addr_v1}");
+        std::process::exit(0);
+    }
+    // argument parsing is hoisted BEFORE pack/model/GPU-stack
+    // initialization — an unknown argument is judged in milliseconds, not
+    // after the manifest, the gains and the whole wgpu pipeline have been
+    // brought up. Same faces, same exit code (2), same --backend/TN_BACKEND
+    // semantics; only the timing moved.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Backend { Wgsl, Cuda, Auto }
+    let flag_backend: Option<Backend> = {
+        let mut it = std::env::args().skip(1);
+        let mut picked: Option<Backend> = None;
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--backend" => {
+                    let v = it.next().unwrap_or_default();
+                    picked = Some(match v.as_str() {
+                        "wgsl" => Backend::Wgsl,
+                        "cuda" => Backend::Cuda,
+                        "auto" => Backend::Auto,
+                        other => {
+                            eprintln!("M8NET FATAL: --backend expects wgsl|cuda|auto, got {other:?}");
+                            std::process::exit(2);
+                        }
+                    });
+                }
+                x => {
+                    eprintln!("M8NET FATAL: unknown argument {x} (supported: --backend wgsl|cuda|auto)");
+                    std::process::exit(2);
+                }
+            }
+        }
+        if picked.is_none() {
+            if let Ok(v) = std::env::var("TN_BACKEND") {
+                picked = Some(match v.as_str() {
+                    "wgsl" => Backend::Wgsl,
+                    "cuda" => Backend::Cuda,
+                    "auto" => Backend::Auto,
+                    other => {
+                        eprintln!("M8NET FATAL: TN_BACKEND expects wgsl|cuda|auto, got {other:?}");
+                        std::process::exit(2);
+                    }
+                });
+            }
+        }
+        picked
+    };
+    let dir = PathBuf::from(std::env::var("TN_PACK_DIR")
+        .unwrap_or_else(|_| format!("{}/../../../vidi-kernels/vectors/p0-8b", env!("CARGO_MANIFEST_DIR"))));
+    let man: serde_json::Value =
+        serde_json::from_str(&String::from_utf8(read(&dir.join("manifest.json"))).unwrap_or_else(|e| { eprintln!("mine_8b: input read: {e}"); std::process::exit(1); }))
+            .unwrap_or_else(|e| {
+                    eprintln!("mine_8b: manifest: {e}"); std::process::exit(1);
+                });
+    let h_dim = man["config"]["h"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: h: missing or wrong type"); std::process::exit(1); }) as usize;
+    let layers = man["config"]["l"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: l: missing or wrong type"); std::process::exit(1); }) as usize;
+    let nh = man["config"]["nh"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: nh: missing or wrong type"); std::process::exit(1); }) as usize;
+    let kvh = man["config"]["kvh"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: kvh: missing or wrong type"); std::process::exit(1); }) as usize;
+    let hd = man["config"]["hd"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: hd: missing or wrong type"); std::process::exit(1); }) as usize;
+    let rep = man["config"]["rep"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: rep: missing or wrong type"); std::process::exit(1); }) as usize;
+    let vocab = man["config"]["vocab"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: vocab: missing or wrong type"); std::process::exit(1); }) as usize;
+    let inter = man["config"]["inter"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: inter: missing or wrong type"); std::process::exit(1); }) as usize;
+    let n_man = man["n_tokens"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: n_tokens: missing or wrong type"); std::process::exit(1); }) as usize; // 384-fixture convention (for anchoring/expected comparison)
+    let qdim = nh * hd;
+    let kvdim = kvh * hd;
+
+    // ---- side-load: all expected-pack tensors + gains + ids
+    let index = man["weights"]["index"].as_object().unwrap_or_else(|| { eprintln!("mine_8b: json: index: missing or wrong type"); std::process::exit(1); });
+    let mut gains_host: HashMap<String, Vec<u8>> = HashMap::new();
+    for (name, ent) in index {
+        if ent["shape"].as_array().unwrap_or_else(|| { eprintln!("mine_8b: json: shape: missing or wrong type"); std::process::exit(1); }).len() == 1 {
+            let sani = name.replace('/', "__");
+            gains_host.insert(name.clone(), read(&dir.join(format!("expected/gains/{sani}.bin"))));
+        }
+    }
+    let w8_i8 = read(&dir.join("expected/pack/model.embed_tokens.weight.w8.bin"));
+    let s_bytes = read(&dir.join("expected/pack/model.embed_tokens.weight.s.bin"));
+    // ---- U4 mining fixtures (pre-registered readout thresholds §1)
+    let u4dir = PathBuf::from(std::env::var("TN_U4DIR")
+        .unwrap_or_else(|_| format!("{}/../../../vidi-kernels/vectors/u4-mining", env!("CARGO_MANIFEST_DIR"))));
+    let mfix: serde_json::Value =
+        serde_json::from_str(&String::from_utf8(read(&u4dir.join("fixtures.json"))).unwrap_or_else(|e| { eprintln!("mine_8b: input read: {e}"); std::process::exit(1); }))
+            .unwrap_or_else(|e| {
+                    eprintln!("mine_8b: u4 fixtures: {e}"); std::process::exit(1);
+                });
+    let seq_len = mfix["global"]["seq"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: seq: missing or wrong type"); std::process::exit(1); }) as usize;      // 384
+    let n_new = mfix["global"]["n_new"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: n_new: missing or wrong type"); std::process::exit(1); }) as usize;      // 4
+    let top_k = mfix["global"]["top_k"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: top_k: missing or wrong type"); std::process::exit(1); }) as usize;
+    let target_bits = mfix["global"]["target_bits"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: target_bits: missing or wrong type"); std::process::exit(1); }) as usize;
+    let height_v = mfix["global"]["height"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: height: missing or wrong type"); std::process::exit(1); });
+    let t_mul = mfix["global"]["temperature_ms"][0].as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: temperature_ms: missing or wrong type"); std::process::exit(1); });
+    let t_shift = mfix["global"]["temperature_ms"][1].as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: temperature_ms: missing or wrong type"); std::process::exit(1); }) as i32;
+    let act_q = mfix["constants"]["ACT_Q"].as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: ACT_Q: missing or wrong type"); std::process::exit(1); }) as i32;
+    let big_q = mfix["constants"]["Q"].as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: Q: missing or wrong type"); std::process::exit(1); }) as i32;
+    let log2e_v = mfix["constants"]["LOG2E"].as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: LOG2E: missing or wrong type"); std::process::exit(1); });
+    let chain_fx: Vec<i64> = mfix["sqrt_chain_Q30"].as_array().unwrap_or_else(|| { eprintln!("mine_8b: json: sqrt_chain_Q30: missing or wrong type"); std::process::exit(1); })
+        .iter().map(|x| x.as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: sqrt_chain_Q30: missing or wrong type"); std::process::exit(1); })).collect();
+    let hexb = |s: &str| -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or_else(|e| { eprintln!("mine_8b: json: {e}"); std::process::exit(1); })).collect()
+    };
+    let miner_b: Vec<u8> = hexb(mfix["global"]["miner_hex"].as_str().unwrap_or_else(|| { eprintln!("mine_8b: json: miner_hex: missing or wrong type"); std::process::exit(1); }));
+    let tx_root_b: Vec<u8> = hexb(mfix["global"]["tx_root_hex"].as_str().unwrap_or_else(|| { eprintln!("mine_8b: json: tx_root_hex: missing or wrong type"); std::process::exit(1); }));
+    let max_n = seq_len + n_new; // 388
+    // ---- constants
+    let freqs: Vec<i64> = man["freqs_q"]
+        .as_array()
+        .unwrap_or_else(|| {
+                eprintln!("mine_8b: json: freqs_q: missing or wrong type"); std::process::exit(1);
+            })
+        .iter()
+        .map(|v| v.as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: freqs_q: missing or wrong type"); std::process::exit(1); }))
+        .collect();
+    // KR-14: the rope frequency table length is bounded by hd/2 (negative-mod
+    // and out-of-range indexing are refused before any dispatch).
+    if freqs.len() != hd / 2 {
+        eprintln!("mine_8b: freqs_q length {} != hd/2 {}", freqs.len(), hd / 2);
+        std::process::exit(1);
+    }
+    let chain = sqrt_chain_host();
+    // K-1: every non-linear table constant comes from the ONE source
+    // (vidi-kernels-ref/tables.rs); verify_tables below fingerprints them
+    // fail-closed before any of them is uploaded to the device.
+    let atan: [i32; 32] =
+        std::array::from_fn(|i| vidi_kernels_ref::tables::CORDIC_ATAN[i] as i32);
+    let pi: i64 = vidi_kernels_ref::tables::PI;
+    let two_pi: i64 = vidi_kernels_ref::tables::TWO_PI;
+    let cgain: i64 = vidi_kernels_ref::tables::CORDIC_GAIN;
+    let log2e: i64 = vidi_kernels_ref::tables::LOG2E;
+    let sqrt_hd = f64::from_bits(u64::from_le_bytes(
+        (0..8)
+            .map(|i| u8::from_str_radix(&man["sqrt_hd_bits"].as_str().unwrap_or_else(|| { eprintln!("mine_8b: json: sqrt_hd_bits: missing or wrong type"); std::process::exit(1); })[i * 2..i * 2 + 2], 16).unwrap_or_else(|e| { eprintln!("mine_8b: hex parse: {e}"); std::process::exit(1); }))
+            .collect::<Vec<u8>>()
+            .try_into()
+            .unwrap(),
+    ));
+
+    // ---- G1 constants gate: sqrt_chain recomputed in Rust == official export (same shape as SMP1 G1)
+    // K-1: the table fingerprint is checked FIRST; a mismatch refuses
+    // to start instead of mining wrong numbers.
+    if let Err(e) = vidi_kernels_ref::tables::verify_tables() {
+        println!("M8-FAIL G1 fx_tables: {e}");
+        std::process::exit(1);
+    }
+    if chain != chain_fx {
+        println!("M8-FAIL G1 sqrt_chain != fixture official export");
+        std::process::exit(1);
+    }
+    // K-1: the fixture's LOG2E and the table source must agree. Before
+    // the fix this line printed both values but never compared them, so the
+    // GPU softmax (table literal) and the host sampler (fixture value) could
+    // silently diverge inside one run.
+    if log2e_v != log2e {
+        println!("M8-FAIL G1 LOG2E fixture {log2e_v} != tables {log2e}");
+        std::process::exit(1);
+    }
+    println!("M8-G1 constants ACT_Q={act_q} Q={big_q} LOG2E={log2e_v} sqrt_chain==official: true");
+
+    // ---- device
+    // (wgpu 30): headless InstanceDescriptor (Default removed at v28)
+    // and the DX12 shader compiler pinned to Fxc - same shader codegen as
+    // the 0.20 era; Auto would introduce a DXC/FXC fallback face (dispatch
+    // ruling 2026-12-03: bit-exactness variable held fixed).
+    let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    instance_desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+    let instance = wgpu::Instance::new(instance_desc); // wgpu 30 takes InstanceDescriptor by value
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false, // real adapter limits (0.20 behavior), no bucketing
+    }))
+    .unwrap_or_else(|e| {
+            eprintln!("mine_8b: no adapter: {e}"); std::process::exit(1);
+        });
+    let feats = adapter.features();
+    assert!(
+        feats.contains(wgpu::Features::SHADER_F64 | wgpu::Features::SHADER_INT64),
+        "fail-closed: missing SHADER_F64/SHADER_INT64"
+    );
+    let al = adapter.limits();
+    let limits = wgpu::Limits {
+        max_buffer_size: al.max_buffer_size,
+        max_storage_buffer_binding_size: al.max_storage_buffer_binding_size,
+        max_storage_buffers_per_shader_stage: al.max_storage_buffers_per_shader_stage,
+        ..Default::default()
+    };
+    let profiling_env = std::env::var("P1_PROFILE").is_ok();
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("p1"),
+            required_features: wgpu::Features::SHADER_F64
+                | wgpu::Features::SHADER_INT64
+                | if profiling_env { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
+            required_limits: limits,
+        
+            ..Default::default() // experimental_features/memory_hints/trace at wgpu 30 defaults
+        }
+    ))
+    .unwrap_or_else(|e| {
+            eprintln!("mine_8b: request_device: {e}"); std::process::exit(1);
+        });
+
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("p1"),
+        source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Owned(format!("{COMMON}{SHADERS}"))),
+    });
+    let mk_pipe = |device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &'static str| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: None,
+            module,
+            entry_point: Some(entry), // Option<&str> at wgpu 23+
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None, // wgpu 22+ pipeline cache field
+        })
+    };
+    let mut pipelines = HashMap::new();
+    // KR-14-6: "embed" is registered but undispatched on this path (host-side embed_x0); kept for parity with the golden face, not a live path.
+    for e in ["norm", "norm2", "q16amax", "q16amax2", "q16quant", "gemm", "gemm2", "gemm2i", "rope", "scores", "scores2", "softmax", "softmax2", "wsum", "wsum2", "silumul", "embed", "addres"] {
+        pipelines.insert(e, mk_pipe(&device, &module, e));
+    }
+    // P1_PROFILE splits gemm2/gemm2i profiling names by mode (multiple keys registered per entry; profiling-only, zero semantic change)
+    for m in 0..4u32 {
+        let key: &'static str = Box::leak(format!("gemm2_m{m}").into_boxed_str());
+        pipelines.insert(key, mk_pipe(&device, &module, "gemm2"));
+        let key2: &'static str = Box::leak(format!("gemm2i_m{m}").into_boxed_str());
+        pipelines.insert(key2, mk_pipe(&device, &module, "gemm2i"));
+    }
+    // m0 deep-dive forensic keys: registered by site shape (q=nh·hd / k·v=kvh·hd / gate·up=inter)
+    for r in [nh * hd, kvh * hd, inter] {
+        let key: &'static str = Box::leak(format!("gemm2_m0_r{r}").into_boxed_str());
+        pipelines.insert(key, mk_pipe(&device, &module, "gemm2"));
+    }
+    let gpu = Gpu { device: &device, queue: &queue, pipelines };
+
+    // buffer helpers
+    // [221 no-ReBAR compatibility rewrite v5 (net clone only)] write_buffer's internal staging
+    // lands in BAR1 by gpu-alloc preference (256MB total / ~29MB free; under dwm churn even 4MB
+    // can be momentarily short -> unrecoverable hard panic). Switch to explicit MAP staging: a
+    // 4MB MAP_WRITE buffer with map_async + memcpy + unmap + copy_buffer_to_buffer + a Wait
+    // submit; map failure is recoverable inside the callback (5 retries). The bytes entering
+    // VRAM stay bit-identical; forward semantics unchanged.
+    let bar1_write = |device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::Buffer, offset: u64, chunk: &[u8]| {
+        let st = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: chunk.len() as u64,
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let mut mapped = false;
+        for _ in 0..5 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let s = st.slice(..chunk.len() as u64);
+            s.map_async(wgpu::MapMode::Write, move |r| {
+                tx.send(r).unwrap();
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            if rx.recv().unwrap().is_ok() {
+                s.get_mapped_range_mut().expect("buffer map").copy_from_slice(chunk); // view covers exactly the mapped sub-range
+                drop(s.get_mapped_range_mut().expect("buffer map"));
+                st.unmap();
+                mapped = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert!(mapped, "BAR1 map retries exhausted");
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        enc.copy_buffer_to_buffer(&st, 0, target, offset, chunk.len() as u64);
+        queue.submit(Some(enc.finish()));
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        drop(st);
+    };
+    let storage_buf = |device: &wgpu::Device, bytes: &[u8], extra: wgpu::BufferUsages| -> wgpu::Buffer {
+        let b = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (bytes.len() as u64).max(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
+            mapped_at_creation: false,
+        });
+        const CHUNK: usize = 4 * 1024 * 1024;
+        for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
+            bar1_write(device, &queue, &b, (i * CHUNK) as u64, chunk);
+        }
+        b
+    };
+    fn empty_buf(device: &wgpu::Device, size: u64, _extra: wgpu::BufferUsages) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    }
+    let dev = &device;
+    // [221 no-ReBAR compatibility rewrite v7 (net clone only)] adaptive chunked readback:
+    // starts at 32MB (fewer chunks, lower overhead on fast machines); on MAP rejection (BAR1
+    // constrained) drop cand and rebuild halved (no map state carried across attempts), floor
+    // 4MB. One Wait per round (map request -> copy -> submit -> poll complete in a single pass).
+    // Bytes bit-identical.
+    fn readback_at(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, src: u64, size: u64) -> Vec<u8> {
+        let mut chunk_size: u64 = 32 * 1024 * 1024;
+        let mut out = Vec::with_capacity(size as usize);
+        let mut off: u64 = 0;
+        while off < size {
+            let mut len = chunk_size.min(size - off);
+            let rb;
+            loop {
+                let cand = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: None,
+                    size: chunk_size,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                enc.copy_buffer_to_buffer(b, src + off, &cand, 0, len);
+                queue.submit(Some(enc.finish()));
+                let s = cand.slice(..len);
+                let (t, r) = std::sync::mpsc::channel();
+                s.map_async(wgpu::MapMode::Read, move |res| {
+                    t.send(res).unwrap();
+                });
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                if r.recv().unwrap().is_ok() {
+                    rb = cand;
+                    break;
+                }
+                // MAP rejected (BAR1 headroom insufficient) -> cand dropped whole with its stale map state, rebuilt halved
+                drop(cand);
+                if chunk_size > 4 * 1024 * 1024 {
+                    chunk_size /= 2;
+                    len = chunk_size.min(size - off);
+                    continue;
+                }
+                panic!("BAR1 read map retries exhausted");
+            }
+            let s = rb.slice(..len);
+            out.extend_from_slice(&s.get_mapped_range().expect("buffer map")[..len as usize]);
+            drop(s.get_mapped_range().expect("buffer map"));
+            rb.unmap();
+            drop(rb);
+            off += len;
+        }
+        out
+    }
+    fn readback(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, size: u64) -> Vec<u8> {
+        readback_at(device, queue, b, 0, size)
+    }
+
+    // [221 no-ReBAR compatibility rewrite (net clone only)] fixed-offset readback = alias of readback_at
+    fn readback_range(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, offset: u64, size: u64) -> Vec<u8> {
+        readback_at(device, queue, b, offset, size)
+    }
+    let _ = &dev;
+
+    // ---- P1_PROFILE: per-dispatch device-clock timing (compute-pass-level timestamps; each dispatch = one pass).
+    // Only relative shares are consumed (optimization priority); absolute values depend on clock state — same convention as the CUDA-side P3_PROFILE.
+    struct Prof {
+        qs: wgpu::QuerySet,
+        counter: std::cell::Cell<u32>,
+        names: std::cell::RefCell<Vec<&'static str>>,
+    }
+    const PROF_SLOTS: u32 = 2048; // 1024 pairs; a single pass has 513 dispatches (512 slots would silently swallow the final lm gemm2_m3)
+    let profiling = profiling_env;
+    // The QuerySet needs the TIMESTAMP_QUERY feature (requested only when profiling) — None when not profiling,
+    // guaranteeing the non-profiling path stays byte-identical to historical behavior
+    let prof = if profiling_env {
+        Some(Prof {
+            qs: gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("p1-prof"),
+                ty: wgpu::QueryType::Timestamp,
+                count: PROF_SLOTS,
+            }),
+            counter: std::cell::Cell::new(0),
+            names: std::cell::RefCell::new(Vec::new()),
+        })
+    } else {
+        None
+    };
+
+    let dispatch = |gpu: &Gpu,
+        entry: &'static str,
+        bufids: &[&wgpu::Buffer],
+        threads: usize,
+        wg: usize,
+        group: u32| {
+        let pipeline = gpu.pipelines.get(entry).unwrap();
+        let layout = pipeline.get_bind_group_layout(group);
+        let entries: Vec<wgpu::BindGroupEntry> = bufids
+            .iter()
+            .enumerate()
+            .map(|(i, b)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: b.as_entire_binding(),
+            })
+            .collect();
+        let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(entry),
+            layout: &layout,
+            entries: &entries,
+        });
+        let tw = if let Some(p) = &prof {
+            if p.counter.get() + 2 <= PROF_SLOTS {
+                let i = p.counter.get();
+                p.counter.set(i + 2);
+                p.names.borrow_mut().push(entry);
+                Some(wgpu::ComputePassTimestampWrites {
+                    query_set: &p.qs,
+                    beginning_of_pass_write_index: Some(i),
+                    end_of_pass_write_index: Some(i + 1),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: tw,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(group, &bg, &[]);
+            pass.dispatch_workgroups((threads as u32).div_ceil(wg as u32), 1, 1);
+        }
+        gpu.queue.submit(Some(enc.finish()));
+    };
+
+    let dispatch2 = |gpu: &Gpu,
+        entry: &'static str,
+        groups: &[(u32, Vec<(u32, &wgpu::Buffer)>)],
+        threads: usize,
+        wg: usize| {
+        let pipeline = gpu.pipelines.get(entry).unwrap();
+        let mut bgs = Vec::new();
+        for (gi, bufs) in groups {
+            let layout = pipeline.get_bind_group_layout(*gi);
+            let entries: Vec<wgpu::BindGroupEntry> = bufs
+                .iter()
+                .map(|(bi, b)| wgpu::BindGroupEntry {
+                    binding: *bi,
+                    resource: b.as_entire_binding(),
+                })
+                .collect();
+            bgs.push((
+                *gi,
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(entry),
+                    layout: &layout,
+                    entries: &entries,
+                }),
+            ));
+        }
+        let tw = if let Some(p) = &prof {
+            if p.counter.get() + 2 <= PROF_SLOTS {
+                let i = p.counter.get();
+                p.counter.set(i + 2);
+                p.names.borrow_mut().push(entry);
+                Some(wgpu::ComputePassTimestampWrites {
+                    query_set: &p.qs,
+                    beginning_of_pass_write_index: Some(i),
+                    end_of_pass_write_index: Some(i + 1),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: tw,
+            });
+            pass.set_pipeline(pipeline);
+            for (gi, bg) in &bgs {
+                pass.set_bind_group(*gi, bg, &[]);
+            }
+            pass.dispatch_workgroups((threads as u32).div_ceil(wg as u32), 1, 1);
+        }
+        gpu.queue.submit(Some(enc.finish()));
+    };
+
+    let trace = std::env::var("P1_TRACE").is_ok();
+    let dbg_layer_now: std::cell::Cell<u32> = std::cell::Cell::new(u32::MAX);
+
+    // ---- upload constants and packs
+    let freqs_b = storage_buf(&device, &freqs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
+    let chain_b = storage_buf(&device, &chain.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
+    let atan_b = storage_buf(&device, &atan.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
+    let pos_b = storage_buf(&device, &(0..max_n as i64).collect::<Vec<_>>().iter().map(|v| *v as i32).collect::<Vec<_>>().iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
+    let _emb_sb = storage_buf(&device, &s_bytes, wgpu::BufferUsages::empty());
+    // KR-14-6: registered-but-undispatched surface — kept for parity with the golden face; not a live path
+    let idsb = storage_buf(&device, &vec![0u8; max_n * 4], wgpu::BufferUsages::empty());
+
+    // per-layer tensor buffers (w8 i32 widening + s f64 + gains i64)
+    // fastgemm: rebuilt as the k-major 4x i8 packed transposed layout (used by gemm2; bytes = 1/4 of the i32 widening);
+    // the two layouts upload exclusively; v1/v2 kernels each can run (P1_GEMM2=0 falls back to the v1 baseline)
+    let fastgemm = std::env::var("P1_GEMM2").map(|v| v != "0").unwrap_or(true);
+    // m0 4-t batching switch (default OFF — measured ~1.4x slower than v0: 16 acc registers squeeze occupancy,
+    // weight LSU amortization does not pay; code kept as a mined-out record, P1_M0T4=1 to retest)
+    let m0t4 = std::env::var("P1_M0T4").map(|v| v != "0").unwrap_or(false);
+    let mut tb_w8: HashMap<String, wgpu::Buffer> = HashMap::new();
+    let mut tb_wt: HashMap<String, wgpu::Buffer> = HashMap::new();
+    let mut tb_s: HashMap<String, wgpu::Buffer> = HashMap::new();
+    let mut tcount = 0;
+    for name in index.keys() {
+        let sani = name.replace('/', "__");
+        if name.ends_with("q_norm.weight") || name.ends_with("k_norm.weight")
+            || name.ends_with("input_layernorm.weight") || name.ends_with("post_attention_layernorm.weight")
+            || name == "model.norm.weight"
+        {
+            continue; // gains
+        }
+        let wb = read(&dir.join(format!("expected/pack/{sani}.w8.bin")));
+        let sb = read(&dir.join(format!("expected/pack/{sani}.s.bin")));
+        if fastgemm {
+            // k-major packing: word[k*ROWSP4 + (r>>2)], byte j = the int8 of row 4q+j (LE)
+            let shp = index.get(name).unwrap()["shape"].as_array().unwrap_or_else(|| { eprintln!("mine_8b: json: shape: missing or wrong type"); std::process::exit(1); }).clone();
+            let rows = shp[0].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: shape: missing or wrong type"); std::process::exit(1); }) as usize;
+            let kk = shp[1].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: shape: missing or wrong type"); std::process::exit(1); }) as usize;
+            assert_eq!(wb.len(), rows * kk, "pack w8 size does not match manifest shape: {name}");
+            let r4 = rows.div_ceil(4);
+            let mut wt = vec![0u32; kk * r4];
+            for ki in 0..kk {
+                for q in 0..r4 {
+                    let mut w = 0u32;
+                    for j in 0..4 {
+                        let rr = q * 4 + j;
+                        if rr < rows {
+                            w |= (wb[rr * kk + ki] as u32) << (8 * j);
+                        }
+                    }
+                    wt[ki * r4 + q] = w;
+                }
+            }
+            let bytes: Vec<u8> = wt.iter().flat_map(|v| v.to_le_bytes()).collect();
+            tb_wt.insert(name.clone(), storage_buf(&device, &bytes, wgpu::BufferUsages::empty()));
+        } else {
+            let mut w32 = Vec::with_capacity(wb.len() * 4);
+            for &b in &wb {
+                w32.extend_from_slice(&(b as i8 as i32).to_le_bytes());
+            }
+            tb_w8.insert(name.clone(), storage_buf(&device, &w32, wgpu::BufferUsages::empty()));
+        }
+        tb_s.insert(name.clone(), storage_buf(&device, &sb, wgpu::BufferUsages::empty()));
+        tcount += 1;
+    }
+    let mut gain_bufs: HashMap<String, wgpu::Buffer> = HashMap::new();
+    for (name, bytes) in &gains_host {
+        gain_bufs.insert(name.clone(), storage_buf(&device, bytes, wgpu::BufferUsages::empty()));
+    }
+    println!("tensors uploaded: {tcount}");
+
+    // workspace buffers (all readback-able) — U4: sized by max_n=seq+n_new, used per forward with n_run
+    // x0 replicates the embed kernel bit-exactly on host (8B embed i32 widening 2.49GB > 2GB binding limit →
+    // host computes: x = rne(f64(w8[i8]) * s[row]) * gain, multiply order matches the kernel; rne=half-to-even)
+    let w8_i8: Vec<i8> = w8_i8.iter().map(|&b| b as i8).collect();
+    let s_emb: Vec<f64> = s_bytes.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)).collect();
+    let gain_emb = 4096.0f64;
+    let mut x0_bytes: Vec<u8> = Vec::with_capacity(max_n * h_dim * 8);
+    let embed_x0 = |seq_ids: &[i64], out: &mut Vec<u8>| {
+        out.clear();
+        // p0-8b embed = per-tensor quantization: s.bin is a single scalar; 0.6B per-row would be a per-row table
+        for &sid in seq_ids.iter() {
+            if sid < 0 || (sid as usize) >= w8_i8.len() / h_dim {
+                eprintln!("mine_8b: token id {sid} out of embed range (rows {})", w8_i8.len() / h_dim);
+                std::process::exit(1);
+            }
+            let row = sid as usize;
+            let s_row = if s_emb.len() == 1 { s_emb[0] } else { s_emb[row] };
+            for j in 0..h_dim {
+                let v = (w8_i8[row * h_dim + j] as f64 * s_row) * gain_emb;
+                let f = v.floor();
+                let diff = v - f;
+                let r: i64 = if diff > 0.5 { f as i64 + 1 }
+                    else if diff < 0.5 || (f as i64) % 2 == 0 { f as i64 } else { f as i64 + 1 };
+                out.extend_from_slice(&r.to_le_bytes());
+            }
+        }
+    };
+    let mut x_b = empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
+    let mut x2_b = empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
+    let h_b = empty_buf(&device, (max_n * h_dim * 4) as u64, wgpu::BufferUsages::empty());
+    let a_b = empty_buf(&device, (max_n * h_dim * 4) as u64, wgpu::BufferUsages::empty());
+    let step_b = empty_buf(&device, 8, wgpu::BufferUsages::empty());      // q16 output step scalar
+    let amax_b = empty_buf(&device, 4, wgpu::BufferUsages::empty());      // atomicMax workspace
+    let q_raw_b = empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let k_raw_b = empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
+    let v_b = empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
+    let qn_b = empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let kn_b = empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
+    let q_fx_b = empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let k_fx_b = empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let qa_b = empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let ka_b = empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let qs_b = empty_buf(&device, 8, wgpu::BufferUsages::empty());
+    let ks_b = empty_buf(&device, 8, wgpu::BufferUsages::empty());
+    let va_b = empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
+    let vs_b = empty_buf(&device, 8, wgpu::BufferUsages::empty());
+    let sc_b = empty_buf(&device, (max_n * nh * max_n * 4) as u64, wgpu::BufferUsages::empty());
+    let probs_b = empty_buf(&device, (max_n * nh * max_n * 8) as u64, wgpu::BufferUsages::empty());
+    let attn_b = empty_buf(&device, (max_n * qdim * 8) as u64, wgpu::BufferUsages::empty());
+    let o_out_b = empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
+    let act_b = empty_buf(&device, (max_n * inter * 8) as u64, wgpu::BufferUsages::empty());
+    let g_rawb = empty_buf(&device, (max_n * inter * 4) as u64, wgpu::BufferUsages::empty());
+    let u_rawb = empty_buf(&device, (max_n * inter * 4) as u64, wgpu::BufferUsages::empty());
+    let d_outb = empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
+    let err_b = empty_buf(&device, 4, wgpu::BufferUsages::empty());
+    queue.write_buffer(&err_b, 0, &[0u8; 4]); // KR-1: explicit zero
+    let dummy_b = empty_buf(&device, 8, wgpu::BufferUsages::empty());
+    let gdbg_b = empty_buf(&device, 64, wgpu::BufferUsages::empty());
+    let qdbg_b = empty_buf(&device, 16, wgpu::BufferUsages::empty());
+    let logits_b = empty_buf(&device, (max_n * vocab * 8) as u64, wgpu::BufferUsages::empty());
+
+    // (decode_14b's L0 x_in readback and embed dead-code block removed here — U4 embeds/uploads the current sequence per forward)
+
+    // ---- per-layer stage wrappers
+    let q16 = |input: &wgpu::Buffer, nelem: usize, trows: usize, k: usize, out: &wgpu::Buffer, step: &wgpu::Buffer| {
+        let p1 = storage_buf(&device, &u32p(&[trows as u32, k as u32]), wgpu::BufferUsages::empty());
+        queue.write_buffer(&amax_b, 0, &0u32.to_le_bytes());
+        if fastgemm { dispatch(&gpu, "q16amax2", &[input, &amax_b, &p1], trows * 256, 256, 0); } else { dispatch(&gpu, "q16amax", &[input, &amax_b, &p1], trows, 64, 0); }
+        let p2 = storage_buf(&device, &u32p(&[nelem as u32]), wgpu::BufferUsages::empty());
+        dispatch(&gpu, "q16quant", &[input, &amax_b, out, step, &p2, &qdbg_b], nelem, 256, 0);
+    };
+    let gemm = |in32: &wgpu::Buffer, in64: &wgpu::Buffer, trows: usize, k: usize, rows: usize, mode: u32,
+                in_i64: u32, wname: &str, out32: &wgpu::Buffer, out64: &wgpu::Buffer,
+                gsc0: &wgpu::Buffer, gsc1: &wgpu::Buffer, gsc2: &wgpu::Buffer| {
+        let sb = tb_s.get(wname).unwrap();
+        if fastgemm {
+            // gemm2 v3: tile=rb*T+t (rb-major/t-minor), RB=ceil(ROWS/1024) (4 outputs/lane),
+            // grid-stride capped at 65535 workgroups
+            let rb = rows.div_ceil(1024);
+            let d = ((trows * rb) as u32).min(65535);
+            let rowsp4 = rows.div_ceil(4) as u32;
+            let win: u32 = if mode == 0 { 512 } else { 8 };
+            let gate: u32 = 2113664; // floor(2^31/(8*127)): mode 3 amax gate bound (in-domain window / out-of-domain i64, union = full domain)
+            let f4t: u32 = if mode == 0 && m0t4 { 1 } else { 0 }; // m0 4-t batching flag (P1_M0T4=0 falls back to the old path)
+            let wt = tb_wt.get(wname).unwrap();
+            let prm = storage_buf(&device, &u32p(&[trows as u32, k as u32, rows as u32, mode, in_i64, d, rb as u32, rowsp4, win, gate, f4t]), wgpu::BufferUsages::empty());
+            // profiling name split by mode; IN_I64=1 (modes 1/2) uses the gemm2i entry (register allocation isolation)
+            let ename: &'static str = if in_i64 == 1 {
+                if profiling { Box::leak(format!("gemm2i_m{mode}").into_boxed_str()) } else { "gemm2i" }
+            } else if profiling {
+                // mode 0 splits profiling keys by site shape (rows 2048=q / 1024=k·v·gate·up — m0 deep-dive forensics:
+                // the time distribution across same-mode different-rows/calls decides the staging design target; profiling-only, zero semantic change)
+                if mode == 0 {
+                    Box::leak(format!("gemm2_m0_r{rows}").into_boxed_str())
+                } else {
+                    Box::leak(format!("gemm2_m{mode}").into_boxed_str())
+                }
+            } else { "gemm2" };
+            // gemm2i's dead bindings are pruned by naga → referenced binding indices={1,2,4,6,8,9,10}; map them explicitly with dispatch2
+            if in_i64 == 1 {
+                dispatch2(&gpu, ename, &[(0, vec![(1u32, in64), (2u32, wt), (4u32, sb), (6u32, out64), (8u32, &prm), (9u32, gsc0), (10u32, gsc1)])], d as usize * 256, 256);
+            } else {
+                dispatch(&gpu, ename, &[in32, in64, wt, &amax_b, sb, out32, out64, &err_b, &prm, gsc0, gsc1, gsc2], d as usize * 256, 256, 0);
+            }
+        } else {
+            let wg = ((trows * rows) as u32).div_ceil(256).min(65535);
+            let stride = wg * 256u32;
+            let dbg_layer: u32 = dbg_layer_now.get();
+            let prm = storage_buf(&device, &u32p(&[trows as u32, k as u32, rows as u32, mode, in_i64, stride, dbg_layer, 0]), wgpu::BufferUsages::empty());
+            let wb = tb_w8.get(wname).unwrap();
+            dispatch(&gpu, "gemm", &[in32, in64, wb, sb, out32, out64, &err_b, &prm, gsc0, gsc1, gsc2, &gdbg_b], (wg * 256) as usize, 256, 0);
+        }
+    };
+    let gain_f_b = storage_buf(&device, &4096f64.to_le_bytes(), wgpu::BufferUsages::empty());
+    let zero_f_b = storage_buf(&device, &0f64.to_le_bytes(), wgpu::BufferUsages::empty());
+    let _sqrt_hd_b = storage_buf(&device, &sqrt_hd.to_le_bytes(), wgpu::BufferUsages::empty());
+    let log2e_b = storage_buf(&device, &log2e.to_le_bytes(), wgpu::BufferUsages::empty());
+
+    // =========================================================================
+    // ===== Network loop (mine_8b_net new segment; clone discipline: see gen_mine_8b_net.py in the same tools/ directory) =====
+    // Judge-loop semantics = the cloned segment above, verbatim (sampler/consume/draws_bytes/
+    // chacha20_block/embed_x0/q16/gemm/layer loop); only the domain-string substitutions below
+    // apply (annotated case by case):
+    //   pow_seed:      b"norma/pow/seed/v1" -> b"vidi/test/v0/pow/seed/v1" (pow_seed_test_net)
+    //   draws domain:  b"norma/draws/v1"    -> b"vidi/test/v0/draws/v1"   (call sites)
+    //   fx prefix:     b"norma/fx/v1|"      -> b"vidi/test/v0/fx/v1|"     (logits/pow, two places)
+    //   pow tag:       b"norma/pow/v1|"     -> b"vidi/test/v0/pow/v1|"    (tag assembly site)
+    // Prompt generation = pow2-pcg64::prompt_from_seed (G1 gate 110/110 bit-exact; PCG64 ported to Rust).
+    // =========================================================================
+    use std::io::Write as _;
+    use std::io::BufRead as _;
+    // the cloned main() opening declares fixture-face constants the
+    // net loop never reads (the base consumes them for fixture anchoring and
+    // expected-value checks the network loop replaces). One suppression line
+    // reads them so the frozen clone text stays verbatim (rustc
+    // unused_variables on net-only faces).
+    let _ = (&n_man, &target_bits, &height_v, &miner_b, &tx_root_b, &trace);
+
+    /// [Domain-string substitution note] mine_8b.rs:1230 `pow_seed` wrapped in its testnet form:
+    /// domain string b"norma/pow/seed/v1" -> b"vidi/test/v0/pow/seed/v1", everything else verbatim.
+    /// Kept for the generator's clone-integrity probe (the substituted domain string lives here);
+    /// v0.3 block seeds derive through tnet-core's pow_seed_v03 (envelope binding) instead.
+    #[allow(dead_code)]
+    fn pow_seed_test_net(prev: &[u8], miner: &[u8], nonce: u64, height: u64) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"vidi/test/v0/pow/seed/v1");
+        h.update(prev);
+        h.update(miner);
+        h.update(nonce.to_le_bytes());
+        h.update([0u8; 32]); // tx_root (v0 has no txs)
+        h.update(height.to_le_bytes());
+        h.finalize().into()
+    }
+
+    fn host_name() -> String {
+        std::env::var("TN_MINER_ID")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "unknown".into())
+    }
+
+    /// Batch 34i M2b: Σ base_fee × tx_weight over the included txs (checked) —
+    /// the header's fee_burned claim, which acceptance's
+    /// check_header_fee_burned verifies against the same sum.
+    fn body_fee_burned(base_fee: u64, txs: &[tnet_core::v03::TxV03]) -> u64 {
+        let mut total: u64 = 0;
+        for t in txs {
+            let w = tnet_core::v03::tx_weight(t).unwrap_or(u64::MAX / 2);
+            match base_fee.checked_mul(w).and_then(|c| total.checked_add(c)) {
+                Some(x) => total = x,
+                None => {
+                    eprintln!("M8NET fee_burned overflow — clamping to u64::MAX (fail-closed)");
+                    return u64::MAX;
+                }
+            }
+        }
+        total
+    }
+
+    /// Batch 34i M2b: the node's schedule demand for the next height
+    /// ({"status"}.base_fee_next). Returns None on ANY failure — the caller
+    /// must skip the round rather than mine a base_fee 0 block into a
+    /// paying chain (a wasted round is cheaper than a guaranteed
+    /// rejection). Only reached on nodes whose template face predates the
+    /// fee fields; the template face is the primary source (same-lock, no
+    /// tip race).
+    fn status_base_fee_next(node_rpc: &str) -> Option<u64> {
+        let mut link = dial_node(node_rpc, None).ok()?;
+        link.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .ok()?;
+        link.write_all(b"{\"status\": null}\n").ok()?;
+        let mut r = std::io::BufReader::new(link);
+        let mut line = String::new();
+        r.read_line(&mut line).ok()?;
+        let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+        v.pointer("/status/base_fee_next")
+            .and_then(|x| x.as_u64())
+    }
+
+    // miner key, the same face since v0.2 (TN_KEY -> 4896B private-key file; generated automatically if missing)
+    let key_path = std::path::PathBuf::from(
+        std::env::var("TN_KEY").unwrap_or_else(|_| "miner.key".into()),
+    );
+    let (miner_sk, miner_pk_bytes, miner_hex32, _addr_v1) = if key_path.exists() {
+        if let Err(e) = tnet_core::keys::sk_permissions_ok(&key_path) {
+            eprintln!("M8NET FATAL: {e}");
+            std::process::exit(4);
+        }
+        let sk = zeroize::Zeroizing::new(
+            tnet_core::keys::sk_load(&key_path).expect("failed to load miner key"),
+        );
+        let (addr_v1, pk) = tnet_core::keys::addr_of_sk(&sk).expect("failed to parse private key");
+        let h = Sha256::digest(&pk);
+        let m32: String = h.iter().take(32).map(|b| format!("{b:02x}")).collect();
+        (sk, pk, m32, addr_v1)
+    } else {
+        // the seed comes from the OS CSPRNG (getrandom) — the old
+        // seed_random() hashed clock/pid inputs, predictable material, not
+        // secret. The seed is zeroized after the keypair expansion and the
+        // key rides a Zeroizing buffer for the whole run (UFCS paths: this
+        // fragment carries no imports of its own).
+        let mut seed32 = [0u8; 32];
+        getrandom::fill(&mut seed32).expect("OS CSPRNG unavailable");
+        let (sk, _pk) = tnet_core::keys::keypair_from_seed(&seed32);
+        zeroize::Zeroize::zeroize(&mut seed32);
+        let sk = zeroize::Zeroizing::new(sk);
+        tnet_core::keys::bytes_save(&key_path, &sk).expect("failed to write miner key");
+        // the fresh key must be BORN hardened. On Windows a new file
+        // inherits the directory's loose ACL (Everyone / BUILTIN\Users /
+        // Authenticated Users), which the load gate (tnet-core keys.rs,
+        // sk_permissions_ok) refuses — so an auto-generated key deadlocked
+        // the miner on its very first run. Strip inheritance and grant the
+        // current user full control in-process, BEFORE the birth self-check
+        // below; a failed harden is a FATAL at birth, never a silent
+        // world-readable key.
+        #[cfg(windows)]
+        {
+            let user = match std::env::var("USERNAME") {
+                Ok(u) => u,
+                Err(_) => {
+                    eprintln!("M8NET FATAL: USERNAME env unset; cannot harden the fresh key ACL");
+                    std::process::exit(4);
+                }
+            };
+            let st = std::process::Command::new("icacls")
+                .arg(&key_path)
+                .arg("/inheritance:r")
+                .arg("/grant:r")
+                .arg(format!("{user}:F"))
+                .status()
+                .expect("failed to spawn icacls for key hardening");
+            if !st.success() {
+                eprintln!(
+                    "M8NET FATAL: icacls key hardening failed (exit {:?})",
+                    st.code()
+                );
+                std::process::exit(4);
+            }
+        }
+        // rider: self-check the fresh key immediately — a generation
+        // path that skips the permission gate only fails on the FIRST
+        // RESTART (the lab FATAL). Fail at birth instead.
+        if let Err(e) = tnet_core::keys::sk_permissions_ok(&key_path) {
+            eprintln!("M8NET FATAL: {e}");
+            std::process::exit(4);
+        }
+        let (addr_v1, pk) = tnet_core::keys::addr_of_sk(&sk).expect("failed to parse private key");
+        let h = Sha256::digest(&pk);
+        let m32: String = h.iter().take(32).map(|b| format!("{b:02x}")).collect();
+        (sk, pk, m32, addr_v1)
+    };
+    let miner_pk_hex = hexs(&miner_pk_bytes);
+    // (pack report): the running-pack fingerprint — the SAME recipe as
+    // kernels-ref's Pack::wq_digest_full (ONE implementation: the byte-face
+    // updaters below), streamed straight over the pack files in name order.
+    // Nothing is retained, so the 12G single-context discipline is untouched.
+    // The value is only ever a CLAIM about what this miner runs; the node
+    // signature-binds it to this key and height.
+    let pack_digest_full: String = {
+        let mut h = Sha256::new();
+        let mut tensors: Vec<(String, usize, usize)> = Vec::new();
+        let mut gains: Vec<(String, usize)> = Vec::new();
+        for name in index.keys() {
+            let sani = name.replace('/', "__");
+            if name.ends_with("q_norm.weight")
+                || name.ends_with("k_norm.weight")
+                || name.ends_with("input_layernorm.weight")
+                || name.ends_with("post_attention_layernorm.weight")
+                || name == "model.norm.weight"
+            {
+                let gb = read(&dir.join(format!("expected/gains/{sani}.bin")));
+                gains.push((name.clone(), gb.len() / 8));
+            } else {
+                let shp = index.get(name).unwrap()["shape"].as_array().unwrap().clone();
+                let rows = shp[0].as_u64().unwrap() as usize;
+                let kk = shp[1].as_u64().unwrap() as usize;
+                tensors.push((name.clone(), rows, kk));
+            }
+        }
+        tensors.sort_by(|a, b| a.0.cmp(&b.0));
+        gains.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, rows, cols) in &tensors {
+            let sani = name.replace('/', "__");
+            let wb = read(&dir.join(format!("expected/pack/{sani}.w8.bin")));
+            let sb = read(&dir.join(format!("expected/pack/{sani}.s.bin")));
+            vidi_kernels_ref::pack::wq_update_tensor_bytes(&mut h, name, *rows, *cols, &wb, &sb);
+        }
+        for (name, count) in &gains {
+            let sani = name.replace('/', "__");
+            let gb = read(&dir.join(format!("expected/gains/{sani}.bin")));
+            vidi_kernels_ref::pack::wq_update_gains(&mut h, name, *count, &gb);
+        }
+        vidi_kernels_ref::pack::wq_finish_hex(h)
+    };
+    println!("M8NET running pack digest: {pack_digest_full}");
+    // (V3): the running pack digest must reproduce manifest.pack.wq —
+    // fail-closed at boot, BEFORE any device is created (same face as the
+    // CUDA loader pin): a swapped, truncated or edited tensor cannot boot
+    // into either backend.
+    {
+        let want_wq = man["pack"]["wq"]
+            .as_str()
+            .unwrap_or_else(|| panic!("M8NET FATAL: manifest field 'pack.wq' missing"));
+        if pack_digest_full[..16] != *want_wq {
+            eprintln!(
+                "M8NET FATAL: pack wq fingerprint mismatch: manifest {want_wq} != running {} — refusing to boot (V3)",
+                &pack_digest_full[..16]
+            );
+            std::process::exit(3);
+        }
+        println!("M8NET pack wq ok ({want_wq})");
+    }
+    // v0.3: the header's miner field is the 33-byte address (ver byte + pk hash)
+    let miner_addr: [u8; 33] = tnet_core::v03::addr_bytes_of_pk(&miner_pk_bytes);
+    let _miner_id: [u8; 32] = {
+        let mut a = [0u8; 32];
+        for i in 0..32 {
+            a[i] = u8::from_str_radix(&miner_hex32[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        a
+    };
+
+    let node_rpc = std::env::var("TN_NODE_RPC").unwrap_or_else(|_| "127.0.0.1:9111".into());
+    // E6 RPC TLS: warm the node-RPC TLS face at boot — a misconfigured
+    // TN_NODE_TLS/TN_NODE_PIN exits in milliseconds, not mid-round. dial_node
+    // consults the same face per connection (TLS off = historical plaintext).
+    node_tls_face();
+    let miner_rpc_listen =
+        std::env::var("TN_MINER_RPC").unwrap_or_else(|_| "127.0.0.1:9121".into());
+    let miner_hex: String = miner_hex32.clone();
+    println!("M8NET miner={miner_hex}(v1:{_addr_v1}) node={node_rpc} host={}", host_name());
+
+    // untied lm weight-name resolution, fail-closed (mine_8b.rs:2287 semantics; tied -> embed / untied -> lm_head.weight)
+    let lm_wname: &'static str = if man["tied"].as_bool().unwrap_or(false) {
+        "model.embed_tokens.weight"
+    } else {
+        "lm_head.weight"
+    };
+
+    // ---- verify RPC service thread (when the node accepts a remote block it asks this miner
+    // for a full local-GPU recomputation; core of the G4 gate). Jobs are queued and handled in
+    // the main loop's GPU idle windows (12G single-context discipline: mining and verification
+    // run serially).
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<(
+        [u8; 32],
+        u64,
+        u64,
+        [u8; 33],
+        std::sync::mpsc::Sender<String>,
+    )>();
+    {
+        let l = std::net::TcpListener::bind(&miner_rpc_listen).expect("bind miner verify rpc");
+        std::thread::spawn(move || {
+            for st in l.incoming() {
+                let Ok(s) = st else { continue };
+                let job_tx = job_tx.clone();
+                std::thread::spawn(move || {
+                    // Every failure path answers {"vr":{"ok":false,"err":..}} — a
+                    // silent drop makes "bad request" and "server dead"
+                    // indistinguishable on the node side (v0.3 lesson: the 33B
+                    // miner address used to be length-checked against 32 and the
+                    // handler just returned, so the node read an empty line).
+                    let fail = |w: &mut std::net::TcpStream, err: &str| {
+                        let resp = serde_json::json!({"vr": {"ok": false, "err": err,
+                            "toks": null, "logits_digest": null, "pow_digest": null,
+                            "prompt_sha": null}});
+                        let _ = w.write_all(format!("{resp}\n").as_bytes());
+                    };
+                    let mut w = match s.try_clone() {
+                        Ok(w) => w,
+                        Err(e) => {
+                            eprintln!("M8NET verify: stream clone failed: {e}");
+                            return; // no handle to answer on — the one allowed silent exit
+                        }
+                    };
+                    let mut r = std::io::BufReader::new(s);
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        fail(&mut w, "empty request line");
+                        return;
+                    }
+                    let v: serde_json::Value = match serde_json::from_str(line.trim()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            fail(&mut w, &format!("bad json: {e}"));
+                            return;
+                        }
+                    };
+                    let Some(vin) = v.get("verify") else {
+                        fail(&mut w, "missing verify key");
+                        return;
+                    };
+                    let seed_b = hexb_v(vin["seed"].as_str().unwrap_or(""));
+                    let miner_b = hexb_v(vin["miner"].as_str().unwrap_or(""));
+                    // v0.3 addresses are 33 bytes (ver byte + 32); seeds stay 32
+                    if seed_b.len() != 32 || miner_b.len() != 33 {
+                        fail(&mut w, &format!(
+                            "field length: seed {}B / miner {}B (want 32/33)",
+                            seed_b.len(),
+                            miner_b.len()
+                        ));
+                        return;
+                    }
+                    let mut seed_a = [0u8; 32];
+                    seed_a.copy_from_slice(&seed_b);
+                    let mut miner_a = [0u8; 33];
+                    miner_a.copy_from_slice(&miner_b);
+                    let (back, rx) = std::sync::mpsc::channel::<String>();
+                    let _ = job_tx.send((
+                        seed_a,
+                        vin["nonce"].as_u64().unwrap_or(0),
+                        vin["height"].as_u64().unwrap_or(0),
+                        miner_a,
+                        back,
+                    ));
+                    // V2-2: stream {"vrb":...} progress lines while the job
+                    // runs (env TN_VERIFY_HEARTBEAT at the deploy window; OFF
+                    // by default — an old ordering reads ONE line and would
+                    // take the heartbeat as the answer). Heartbeats let the
+                    // ordering's line loop keep the session alive well past a
+                    // short quiet window instead of the blind 590s wait.
+                    let hb = std::env::var("TN_VERIFY_HEARTBEAT").is_ok();
+                    let answer = if hb {
+                        let mut waited: u64 = 0;
+                        loop {
+                            match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                                Ok(resp) => break Ok(resp),
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                    waited += 5;
+                                    if waited >= 590 {
+                                        break Err("verify job timed out".to_string());
+                                    }
+                                    let _ = w.write_all(
+                                        format!(
+                                            "{{\"vrb\":{{\"phase\":\"recompute\",\"waited\":{waited}}}}}\n"
+                                        )
+                                        .as_bytes(),
+                                    );
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    break Err("verify job channel closed".to_string());
+                                }
+                            }
+                        }
+                    } else {
+                        match rx.recv_timeout(std::time::Duration::from_secs(590)) {
+                            Ok(resp) => Ok(resp),
+                            Err(_) => Err("verify job timed out".to_string()),
+                        }
+                    };
+                    match answer {
+                        Ok(resp) => {
+                            let _ = w.write_all(resp.as_bytes());
+                        }
+                        Err(e) => fail(&mut w, &e),
+                    }
+                });
+            }
+        });
+    }
+
+    // ---- S2-b pool client (TN_POOL_ADDR set = pool mode; unset = solo:
+    // every pool face below is dormant and the loop is byte-identical with
+    // the pre-pool behavior). The miner remains the block builder — the
+    // pool hauls shares and keeps the settlement window only (DATUM no-go):
+    // the template → assemble → hit path is untouched by this mode.
+    let pool_addr_env = std::env::var("TN_POOL_ADDR").ok().filter(|s| !s.is_empty());
+    let pool_wallet_env = std::env::var("TN_POOL_WALLET").ok().filter(|s| !s.is_empty());
+    if pool_wallet_env.is_some() && pool_addr_env.is_none() {
+        eprintln!("M8NET TN_POOL_WALLET set without TN_POOL_ADDR — a forwarding commitment needs a pool; ignoring");
+    }
+    let miner_addr_hex66 = hexs(&miner_addr);
+    let (spot_tx, spot_rx) = std::sync::mpsc::channel::<(String, String, u64, u64, u32)>();
+    let (pool_msg_tx, pool_msg_rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    let gpu_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut pool: Option<PoolLink> = None;
+    let mut pool_fail_streak: u32 = 0;
+    let mut pool_last_try = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+    let mut pending_fwd: Vec<u64> = Vec::new();
+    let mut awaiting_fwd_ack: Vec<u64> = Vec::new();
+    let mut fwd_fail_streak: u32 = 0;
+    let mut fwd_stopped = false;
+    // S2-b index-latency discipline: the pool's per-tx verification can only
+    // confirm a payment after it is mined and the index snapshot refreshes.
+    // A refusal that merely says "not seen yet" is benign: park the height for
+    // one refresh window and retry; only a real timeout (the tx never lands)
+    // or a non-benign refusal counts toward the manual-intervention latch.
+    // The give-up bound must cover the legitimate worst case — one block
+    // interval (~7-9 min on the current chain) plus one index refresh (~2
+    // min) — or every round's forward is misread as a real failure; re-tune
+    // if the block cadence changes.
+    const FWD_INDEX_RETRY_S: u64 = 130;
+    const FWD_INDEX_GIVEUP_S: u64 = 900;
+    let mut fwd_attempt_at: std::collections::HashMap<u64, std::time::Instant> =
+        std::collections::HashMap::new();
+    let mut fwd_retry_at: std::collections::HashMap<u64, std::time::Instant> =
+        std::collections::HashMap::new();
+    // Payment serialization: one funding tx in flight at a time. With an
+    // unmined predecessor the nonce has not advanced, so the next round's
+    // payment would be byte-identical (the SAME tx id) — a phantom payment
+    // that cannot pay a second round. Hold the following rounds until the
+    // predecessor confirms (the pool's fwd ack), then pay them in order.
+    let mut fwd_in_flight: Option<u64> = None;
+
+    // ---- backend selection (B1b-2): wgsl is the default and the live-network
+    // behavior; cuda is an explicit requirement (startup KAT gate, NO silent
+    // fallback); auto is the only spelling allowed to fall back to wgsl (with
+    // a loud WARN). Sampling/RNG/digests stay on the shared CPU path.
+    // the ARG PARSE itself moved to the head of main() (generator
+    // injection, right after the --print-pk face, BEFORE pack/model/GPU-stack
+    // init) so an unknown argument is judged in milliseconds instead of after
+    // the whole stack has been brought up. Same faces, same exit code (2);
+    // `flag_backend` is computed there and consumed below.
+    #[cfg(feature = "cuda")]
+    {
+        // G19 Phase 1 right-sizing (measurement-driven, 2026-11-30): the WGSL
+        // stack in the cloned main() opening is loaded unconditionally, but
+        // the cuda mining path never touches it — its weight maps + workspace
+        // buffers stay resident alongside the CUDA Forward (~9GB of dead
+        // weight; the two-stack total is what the "17.5GB miner" profile
+        // measured, and it OOMs a 12G card at the second weight load).
+        // Destroy the whole WGSL face when the backend is cuda:
+        // wgpu::Buffer::destroy frees the device memory, clearing the holder
+        // maps drops the handles. The WGSL backend keeps its stack untouched
+        // — this arm runs only for cuda/auto→cuda.
+        if matches!(flag_backend, Some(Backend::Cuda)) {
+            for b in tb_w8.values() {
+                b.destroy();
+            }
+            for b in tb_wt.values() {
+                b.destroy();
+            }
+            for b in tb_s.values() {
+                b.destroy();
+            }
+            for b in gain_bufs.values() {
+                b.destroy();
+            }
+            x_b.destroy();
+            x2_b.destroy();
+            h_b.destroy();
+            a_b.destroy();
+            step_b.destroy();
+            amax_b.destroy();
+            q_raw_b.destroy();
+            k_raw_b.destroy();
+            v_b.destroy();
+            qn_b.destroy();
+            kn_b.destroy();
+            q_fx_b.destroy();
+            k_fx_b.destroy();
+            qa_b.destroy();
+            ka_b.destroy();
+            qs_b.destroy();
+            ks_b.destroy();
+            va_b.destroy();
+            vs_b.destroy();
+            sc_b.destroy();
+            probs_b.destroy();
+            attn_b.destroy();
+            o_out_b.destroy();
+            act_b.destroy();
+            g_rawb.destroy();
+            u_rawb.destroy();
+            d_outb.destroy();
+            err_b.destroy();
+            dummy_b.destroy();
+            gdbg_b.destroy();
+            qdbg_b.destroy();
+            logits_b.destroy();
+            // wgpu 0.20 defers resource deletion on some backends (Dx12/WDDM):
+            // drive the queue WHILE THE DEVICE IS STILL ALIVE so the pending
+            // buffer frees actually complete before the CUDA side allocates
+            // (otherwise cuMemAlloc still sees them). Do NOT device.destroy()
+            // here — a destroyed device never fires completion callbacks, so
+            // the poll below would park this thread forever (measured 4.7h
+            // hang, polltest 075738, 2026-11-30). The device handle stays
+            // alive but idle (~0 memory) through the cuda path.
+            queue.submit([]);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            println!("M8NET wgsl stack released (12G single-context discipline)");
+        }
+    }
+    #[cfg(feature = "cuda")]
+    let (backend, mut cuda_fwd): (Backend, Option<kernels_cuda::Forward>) = match flag_backend {
+        None | Some(Backend::Wgsl) => (Backend::Wgsl, None),
+        Some(want) => match kernels_cuda::kat_gemm() {
+            Err(e) if want == Backend::Auto => {
+                eprintln!("M8NET WARN: CUDA startup KAT failed ({e}); --backend auto falls back to WGSL");
+                (Backend::Wgsl, None)
+            }
+            Err(e) => {
+                eprintln!("M8NET FATAL: CUDA startup KAT failed: {e} (fail-closed; --backend cuda never falls back)");
+                std::process::exit(3);
+            }
+            Ok(digest) => {
+                println!("M8NET CUDA startup KAT ok (digest {digest})");
+                let n_tok = man["n_tokens"].as_u64().unwrap_or(0) as usize;
+                // The context size IS the manifest n_tokens (load validates it
+                // exactly; smoke-run 3 proved a +4 request is refused). The
+                // mining forward autoregresses the 384-token prompt four
+                // steps deep, so a mining pack must carry that headroom in
+                // its manifest — the shipping dist pack does (n_tokens=388),
+                // the repo reference pack does not (384) and fails closed at
+                // step 1. Warn HERE, loudly, instead of failing obscurely
+                // two layers down (threshold per ruling: 388 itself is a
+                // qualified headroom pack; only < 388 warns).
+                const MINING_N_TOKENS_MIN: usize = 384 + 4;
+                if n_tok < MINING_N_TOKENS_MIN {
+                    eprintln!(
+                        "M8NET WARN: this pack carries no autoregressive headroom (n_tokens={n_tok} < {MINING_N_TOKENS_MIN}); cuda mining will fail-closed at step 1 — use the n388 dist pack"
+                    );
+                }
+                match kernels_cuda::Forward::load(&dir, n_tok) {
+                    Ok(f) => (want, Some(f)),
+                    Err(e) if want == Backend::Auto => {
+                        eprintln!("M8NET WARN: CUDA Forward load failed ({e}); --backend auto falls back to WGSL");
+                        (Backend::Wgsl, None)
+                    }
+                    Err(e) => {
+                        eprintln!("M8NET FATAL: CUDA Forward load failed: {e}");
+                        std::process::exit(3);
+                    }
+                }
+            }
+        },
+    };
+    #[cfg(not(feature = "cuda"))]
+    let backend: Backend = match flag_backend {
+        None | Some(Backend::Wgsl) => Backend::Wgsl,
+        Some(_) => {
+            eprintln!("M8NET FATAL: --backend cuda|auto requested but this binary is built without --features cuda (no CUDA toolkit link); refusing to run and refusing to fall back silently");
+            std::process::exit(3);
+        }
+    };
+    println!("M8NET backend={backend:?}");
+
+    // ---- per-unit forward closure (cloned-segment layer-loop primitives; mining and full-GPU-recompute verify share the same path)
+    // B1b-2c localization instrument: TN_B2C_TRACE gates per-layer x digests at
+    // step 0 in BOTH arms (wgsl reads back x after each layer; cuda uses the
+    // P2-era tape via logits_with_tape). Default off: no digests, no extra
+    // readbacks, byte path untouched.
+    let b2c_trace = std::env::var("TN_B2C_TRACE").is_ok();
+    let mut forward_unit = |_seed: &[u8; 32],
+         dr: &[u8],
+         prompt: Vec<i64>|
+         -> Result<(Vec<i64>, String), String> {
+        // CUDA arm (B1b-2): the same judge-loop semantics through the
+        // kernels-cuda Forward (int8-resident tensor-core path, bit-exact vs
+        // the pack oracle). Digest computation and sampling stay on the
+        // shared CPU code (SMP1/DRAW1/DIG1 — one source for both backends).
+        // NOTE (B1b-2a): logits() downloads the full n x vocab rows every
+        // step; correctness first, the last-row-only fast path lands with the
+        // B1b-2b optimization pass.
+        #[cfg(feature = "cuda")]
+        {
+            if let Some(f) = cuda_fwd.as_mut() {
+                let mut seq: Vec<i64> = prompt;
+                let mut toks: Vec<i64> = Vec::new();
+                let mut logits_digest = String::new();
+                for step in 0..(4 + 1) {
+                    let n = seq.len();
+                    f.set_ids(&seq).map_err(|e| format!("cuda set_ids: {e}"))?;
+                    let lg_all: Vec<i64> = if step == 0 && b2c_trace {
+                        // one taped forward = same compute + per-layer x hashes
+                        let (lg, tp) = f
+                            .logits_with_tape()
+                            .map_err(|e| format!("cuda logits_with_tape: {e}"))?;
+                        for (li, h) in tp.iter().enumerate() {
+                            println!("B2C C L{} x_mlp {h}", li + 1);
+                        }
+                        lg
+                    } else {
+                        f.logits().map_err(|e| format!("cuda logits: {e}"))?
+                    };
+                    let row_off: usize = (n - 1) * vocab;
+                    let last_row: Vec<i64> = lg_all[row_off..row_off + vocab].to_vec();
+                    if step == 4 {
+                        // (Q1b): ONE logits-digest implementation lives in
+                        // kernels-ref (FX domain frozen); no inline derivation here.
+                        logits_digest =
+                            vidi_kernels_ref::digest::logits_digest(&lg_all, n, vocab);
+                    }
+                    if step < 4 {
+                        let draw_u = u64::from_le_bytes(dr[step * 8..step * 8 + 8].try_into().unwrap());
+                        let tok = sampler(&last_row, draw_u, Some(t_mul), Some(t_shift), Some(top_k), None,
+                                          act_q, big_q, log2e_v, &chain);
+                        toks.push(tok as i64);
+                        seq.push(tok as i64);
+                    }
+                }
+                return Ok((toks, logits_digest));
+            }
+        }
+        let mut seq: Vec<i64> = prompt;
+        let mut toks: Vec<i64> = Vec::new();
+        let mut logits_digest = String::new();
+        for step in 0..(4 + 1) {
+            let n = seq.len(); // shadows n_run (384..388); applies to the cloned-segment layer loop
+            queue.write_buffer(&err_b, 0, &[0u8; 4]); // KR-1: clear the C5 overflow flag before this forward
+            embed_x0(&seq, &mut x0_bytes);
+            if step == 0 && b2c_trace {
+                let mut hh = Sha256::new();
+                hh.update(&x0_bytes);
+                let d = hh.finalize();
+                println!(
+                    "B2C W L0 x_in {}",
+                    d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
+                );
+            }
+            // [221 no-ReBAR compatibility v5] x0 (12.7MB) goes through bar1_write (MAP staging + retries)
+            const EMB_CHUNK: usize = 4 * 1024 * 1024;
+            for (i, chunk) in x0_bytes.chunks(EMB_CHUNK).enumerate() {
+                bar1_write(&device, &queue, &x_b, (i * EMB_CHUNK) as u64, chunk);
+            }
+            let idb: Vec<u8> = seq.iter().flat_map(|v| (*v as i32).to_le_bytes()).collect();
+            queue.write_buffer(&idsb, 0, &idb);
+            for li in 0..layers {
+                let pfx = format!("model.layers.{li}.");
+                {
+                    let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
+                    let gb = gain_bufs.get(&(pfx.clone() + "input_layernorm.weight")).unwrap();
+                    if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
+                }
+                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b);
+                for (wname, outb, rows) in [
+                    (pfx.clone() + "self_attn.q_proj.weight", &q_raw_b, qdim),
+                    (pfx.clone() + "self_attn.k_proj.weight", &k_raw_b, kvdim),
+                    (pfx.clone() + "self_attn.v_proj.weight", &v_b, kvdim),
+                ] {
+                    gemm(&a_b, &a_b, n, h_dim, rows, 0, 0, &wname, outb, &dummy_b, &zero_f_b, &zero_f_b, &step_b);
+                }
+                for (wname, inb, rows, outb) in [
+                    (pfx.clone() + "self_attn.q_norm.weight", &q_raw_b, n * nh, &qn_b),
+                    (pfx.clone() + "self_attn.k_norm.weight", &k_raw_b, n * kvh, &kn_b),
+                ] {
+                    let prm = storage_buf(&device, &u32p(&[rows as u32, hd as u32, 0, 1]), wgpu::BufferUsages::empty());
+                    let gb = gain_bufs.get(&wname).unwrap();
+                    if fastgemm { dispatch(&gpu, "norm2", &[inb, inb, gb, outb, &prm], rows * 256, 256, 0); } else { dispatch(&gpu, "norm", &[inb, inb, gb, outb, &prm], rows, 64, 0); }
+                }
+                {
+                    let cst = storage_buf(&device, &[pi, two_pi, cgain].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
+                    let prmq = storage_buf(&device, &u32p(&[n as u32, nh as u32, hd as u32, 1]), wgpu::BufferUsages::empty());
+                    dispatch2(&gpu, "rope", &[(0, vec![(0u32, &qn_b), (1u32, &q_fx_b), (2u32, &freqs_b), (3u32, &pos_b), (4u32, &prmq), (5u32, &cst)]), (1, vec![(1u32, &atan_b)])], n * nh * (hd / 2), 256);
+                    let prmk = storage_buf(&device, &u32p(&[n as u32, kvh as u32, hd as u32, rep as u32]), wgpu::BufferUsages::empty());
+                    dispatch2(&gpu, "rope", &[(0, vec![(0u32, &kn_b), (1u32, &k_fx_b), (2u32, &freqs_b), (3u32, &pos_b), (4u32, &prmk), (5u32, &cst)]), (1, vec![(1u32, &atan_b)])], n * nh * (hd / 2), 256);
+                }
+                q16(&q_fx_b, n * qdim, n, qdim, &qa_b, &qs_b);
+                q16(&k_fx_b, n * qdim, n, qdim, &ka_b, &ks_b);
+                q16(&v_b, n * kvdim, n, kvdim, &va_b, &vs_b);
+                {
+                    let scst = storage_buf(&device, &[sqrt_hd, 4096.0f64].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
+                    if fastgemm && hd == 128 {
+                        let qb = n.div_ceil(16);
+                        let ntile = nh * qb * qb;
+                        let d = (ntile as u32).min(65535);
+                        let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32, hd as u32, d, qb as u32]), wgpu::BufferUsages::empty());
+                        dispatch(&gpu, "scores2", &[&qa_b, &ka_b, &qs_b, &ks_b, &sc_b, &prm, &scst], d as usize * 256, 256, 0);
+                    } else {
+                        let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32, hd as u32, kvh as u32]), wgpu::BufferUsages::empty());
+                        dispatch(&gpu, "scores", &[&qa_b, &ka_b, &qs_b, &ks_b, &sc_b, &prm, &scst], n * nh * n, 256, 0);
+                    }
+                }
+                {
+                    let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32]), wgpu::BufferUsages::empty());
+                    if fastgemm { dispatch2(&gpu, "softmax2", &[(0, vec![(0u32, &sc_b), (1u32, &probs_b), (2u32, &prm), (3u32, &log2e_b)]), (1, vec![(0u32, &chain_b)])], n * nh * 256, 256); } else { dispatch2(&gpu, "softmax", &[(0, vec![(0u32, &sc_b), (1u32, &probs_b), (2u32, &prm), (3u32, &log2e_b)]), (1, vec![(0u32, &chain_b)])], n * nh, 64); }
+                }
+                {
+                    let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32, kvh as u32, hd as u32]), wgpu::BufferUsages::empty());
+                    dispatch(&gpu, "wsum2", &[&probs_b, &va_b, &attn_b, &prm], n * qdim, 256, 0);
+                }
+                gemm(&v_b, &attn_b, n, qdim, h_dim, 1, 1, &(pfx.clone() + "self_attn.o_proj.weight"), &dummy_b, &o_out_b, &vs_b, &gain_f_b, &zero_f_b);
+                {
+                    let prm = storage_buf(&device, &u32p(&[(n * h_dim) as u32]), wgpu::BufferUsages::empty());
+                    dispatch(&gpu, "addres", &[&x_b, &o_out_b, &x2_b, &prm], n * h_dim, 256, 0);
+                }
+                std::mem::swap(&mut x_b, &mut x2_b);
+                {
+                    let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
+                    let gb = gain_bufs.get(&(pfx.clone() + "post_attention_layernorm.weight")).unwrap();
+                    if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
+                }
+                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b);
+                gemm(&a_b, &a_b, n, h_dim, inter, 0, 0, &(pfx.clone() + "mlp.gate_proj.weight"), &g_rawb, &dummy_b, &zero_f_b, &zero_f_b, &step_b);
+                gemm(&a_b, &a_b, n, h_dim, inter, 0, 0, &(pfx.clone() + "mlp.up_proj.weight"), &u_rawb, &dummy_b, &zero_f_b, &zero_f_b, &step_b);
+                {
+                    let prm = storage_buf(&device, &u32p(&[(n * inter) as u32]), wgpu::BufferUsages::empty());
+                    dispatch2(&gpu, "silumul", &[(0, vec![(0u32, &g_rawb), (1u32, &u_rawb), (2u32, &act_b), (3u32, &prm), (4u32, &log2e_b)]), (1, vec![(0u32, &chain_b)])], n * inter, 256);
+                }
+                gemm(&act_b, &act_b, n, inter, h_dim, 2, 1, &(pfx.clone() + "mlp.down_proj.weight"), &dummy_b, &d_outb, &zero_f_b, &gain_f_b, &zero_f_b);
+                {
+                    let prm = storage_buf(&device, &u32p(&[(n * h_dim) as u32]), wgpu::BufferUsages::empty());
+                    dispatch(&gpu, "addres", &[&x_b, &d_outb, &x2_b, &prm], n * h_dim, 256, 0);
+                }
+                std::mem::swap(&mut x_b, &mut x2_b);
+                if step == 0 && b2c_trace {
+                    let xb = readback(&device, &queue, &x_b, (n * h_dim * 8) as u64);
+                    let mut hh = Sha256::new();
+                    hh.update(&xb);
+                    let d = hh.finalize();
+                    println!(
+                        "B2C W L{} x_mlp {}",
+                        li + 1,
+                        d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
+                    );
+                    // B1b-2c: full post-L0 bytes for the wgsl↔cuda element diff
+                    if li == 0 {
+                        if let Ok(p) = std::env::var("TN_B2C_DUMP_L1") {
+                            std::fs::write(&p, &xb).expect("write wgsl L1 dump");
+                            println!("B2C W L1 dump: {} bytes -> {p}", xb.len());
+                        }
+                    }
+                }
+            }
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            {
+                let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
+                let gb = gain_bufs.get("model.norm.weight").unwrap();
+                if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
+                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b); // non-load-bearing here: the mode-3 lm gemm reads h_b (i32) directly; this q16 mirrors the reference stage order and its outputs a_b/step_b are not read on this path
+                gemm(&h_b, &h_b, n, h_dim, vocab, 3, 0, lm_wname, &dummy_b, &logits_b, &zero_f_b, &gain_f_b, &zero_f_b);
+                {
+                    let eb = readback(&device, &queue, &err_b, 4);
+                    if eb.iter().any(|&x| x != 0) {
+                        eprintln!("mine_8b_net: C5 overflow flag set by a WGSL kernel — reject (fail-closed)");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let need_full = step == 4;
+            let row_off = ((n - 1) * vocab * 8) as u64;
+            let last_row: Vec<u8> = if need_full {
+                // B1b-2b② measurement: split the step-4 cost into PCIe readback
+                // vs CPU digest (the digest hashes ALL n x vocab rows — protocol
+                // face; if it dominates, the cost is CPU hashing, not GPU work).
+                let t_rb = std::time::Instant::now();
+                let fb = readback(&device, &queue, &logits_b, (n * vocab * 8) as u64);
+                let rb_ms = t_rb.elapsed().as_secs_f64() * 1e3;
+                let t_dg = std::time::Instant::now();
+                // (Q1b): ONE logits-digest; hash the raw readback bytes
+                // verbatim (byte-identical to the i64 wrapper, one formula).
+                logits_digest =
+                    vidi_kernels_ref::digest::logits_digest_from_bytes(&fb, n, vocab);
+                let dg_ms = t_dg.elapsed().as_secs_f64() * 1e3;
+                eprintln!(
+                    "M8NET step4 readback={rb_ms:.0}ms digest={dg_ms:.0}ms bytes={}",
+                    fb.len()
+                );
+                fb[row_off as usize..row_off as usize + vocab * 8].to_vec()
+            } else {
+                readback_range(&device, &queue, &logits_b, row_off, (vocab * 8) as u64)
+            };
+            if step < 4 {
+                let lg_row: Vec<i64> = last_row.as_chunks::<8>().0.iter()
+                    .map(|c| i64::from_le_bytes(*c)).collect();
+                let draw_u = u64::from_le_bytes(dr[step * 8..step * 8 + 8].try_into().unwrap());
+                let tok = sampler(&lg_row, draw_u, Some(t_mul), Some(t_shift), Some(top_k), None,
+                                  act_q, big_q, log2e_v, &chain);
+                toks.push(tok as i64);
+                seq.push(tok as i64);
+            }
+        }
+        Ok((toks, logits_digest))
+    };
+
+    // ---- mining main loop
+    let dom_draws: &[u8] = b"vidi/test/v0/draws/v1"; // [domain-string substitution note] norma/draws/v1 -> test
+    let mut tip: Option<(u64, String)> = None; // (height, tip-hash hex — the v0.3 tip face)
+    let mut nonce: u64 = {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let d = Sha256::digest(t.to_le_bytes());
+        u64::from_le_bytes(d[..8].try_into().unwrap())
+    };
+    let mut n_hit: u64 = 0;
+    let mut t_win = std::time::Instant::now();
+    let mut n_win: u64 = 0;
+    // liveness heartbeat interval (env-tunable for short tests;
+    // default 300s = the recommended five minutes). The stats line below
+    // hangs AFTER a completed mining round, so a healthy miner whose node
+    // is down (3s retry ring) or whose hit is in flight (500ms poll) can
+    // sit silent for many minutes — and its log mtime then lies about
+    // liveness (the 12-05 incident read a 19h-frozen mtime as a dead
+    // miner). The heartbeat prints at the loop TOP instead, on every path.
+    let alive_secs: u64 = std::env::var("M8NET_ALIVE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let mut t_alive = std::time::Instant::now();
+
+    // C3/C4 state: persisted seal-candidate memory (helpers below). A restart
+    // restores "which blocks I mined" from disk; the sealed frontier moves
+    // only when a seals>=1 block is accepted, and it is persisted BEFORE the
+    // next seal is built (re-sealing a covered range is a DoubleSeal slash).
+    //
+    // AUTHORITY ORDER: the CHAIN is authoritative, this file is only a
+    // HEIGHT-PRUNED cache with fail-closed refit — it speeds the seal up and
+    // is pruned by height against the tip, but hash-level truth lives on the
+    // node (there is no block-by-height RPC to check against). A hash-level
+    // lie therefore surfaces LATER, as a template seal refusal (the node
+    // validates block_root against ITS chain) — and the refusal bisects the
+    // candidate set instead of nuking it, so one stale entry costs a few
+    // extra rounds rather than the whole batch's escrow. Do NOT invert this:
+    // file first, chain second would seal against reorged blocks and burn
+    // the 64-block window.
+    let mined_log_path = key_path.with_file_name("mined_blocks.jsonl");
+    let mut mined: Vec<(u64, String)> = load_mined_log(&mined_log_path);
+    if !mined.is_empty() {
+        println!(
+            "M8NET seal memory: {} unsealed mined block(s) restored from {}",
+            mined.len(),
+            mined_log_path.display()
+        );
+    }
+    // Candidate seals awaiting acceptance: (wire hexes, first, last). On a
+    // seal refusal the front candidate is bisected (see the drift arm).
+    let mut seal_queue: Vec<(Vec<String>, u64, u64)> = Vec::new();
+    let seal_trigger: usize = std::env::var("TN_SEAL_TRIGGER")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    // C4: startup rebuild — the chain is authoritative for what is KNOWN to
+    // be mined by us; the jsonl cache is corrected/normalized against it.
+    // Entries the cache does NOT track are sealed history (we have no record
+    // of whether a landed seal already covers them): they are counted for
+    // the log but NEVER re-added to the seal workset — re-sealing history
+    // is the exact mechanism of the 2026-11-18 DoubleSeal self-slash
+    // incident (~194 tVIDI). Fail-closed direction: an honest under-count
+    // only forgoes escrow that burns recoverably after the window; an
+    // over-count costs the whole stake. TN_SEAL_REBUILD=0 disables.
+    if std::env::var("TN_SEAL_REBUILD")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1)
+        != 0
+    {
+        match rebuild_mined_from_chain(&node_rpc, &miner_addr, &mut mined) {
+            Ok((known_missing, corrected, pruned)) => {
+                if known_missing + corrected + pruned > 0 {
+                    println!(
+                        "M8NET seal memory rebuild: +{known_missing} from chain (already-sealed history: excluded from the seal workset), {corrected} corrected, {pruned} ghost(s) pruned; {} workset entries",
+                        mined.len()
+                    );
+                    rewrite_mined_log(&mined_log_path, &mined);
+                } else {
+                    println!(
+                        "M8NET seal memory rebuild: cache agrees with the chain ({} workset entries)",
+                        mined.len()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("M8NET seal memory rebuild skipped: {e} (cache stands alone)");
+            }
+        }
+    }
+    // A hit answer in flight: (height, local hash, nonce, unit_ms, toks,
+    // receiver). The submission runs on a background thread because the
+    // node answers hitr only after gpu_recompute — which asks THIS loop to
+    // serve a verify job; an inline blocking read would self-deadlock on
+    // the 30s read timeout (observed live: every hit logged accept-unknown
+    // and the mined-block bookkeeping never ran).
+    let mut pending_hit: Option<InFlightHit> = None;
+    // pool-relayed hit in flight (S2-b §2, ruling five): (height, local hash,
+    // nonce, unit_ms, toks, submitted_at). The ack comes back as {"hit": …}
+    // on the pool connection and is consumed at the loop top; a 60s silence
+    // takes the accept-unknown tip reconciliation, same as the node path.
+    let mut pending_hit_pool: Option<(u64, String, u64, f64, Vec<i64>, std::time::Instant)> =
+        None;
+    let mut pool_hit_ack: Option<serde_json::Value> = None;
+
+    loop {
+        // liveness heartbeat at the loop top — the node-down retry
+        // ring, the hit-in-flight poll and the normal round all pass here,
+        // so the log always moves and `M8NET alive` is externally
+        // observable liveness (see the declaration above for why the
+        // stats line alone cannot do this).
+        if t_alive.elapsed().as_secs() >= alive_secs {
+            println!(
+                "M8NET alive tip={} hits={n_hit}",
+                tip.as_ref().map(|(th, _)| *th).unwrap_or(0)
+            );
+            let _ = std::io::stdout().flush();
+            t_alive = std::time::Instant::now();
+        }
+        // consume a hit answer if the background submitter finished one
+        if let Some((ph, pbh, pnonce, punit_ms, ptoks, rx)) = &mut pending_hit {
+            match rx.try_recv() {
+                Ok(answer) => {
+                    let ok = answer
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| v.get("hitr"))
+                        .map(|o| o["ok"].as_bool().unwrap_or(false))
+                        .unwrap_or(false);
+                    if ok {
+                        let bh = answer.as_ref().unwrap()["hitr"]["hash"].as_str().unwrap_or("?").to_string();
+                        // gate: the node's hash must equal the hash of what we built
+                        if bh != *pbh {
+                            eprintln!(
+                                "M8NET FATAL: node hash {}.. != local hash {}.. (wire-face mismatch); stopping",
+                                &bh[..16.min(bh.len())],
+                                &pbh[..16]
+                            );
+                            std::process::exit(6);
+                        }
+                        println!(
+                            "M8NET HIT h={ph} nonce={pnonce} unit_ms={punit_ms:.0} hash={}.. toks={ptoks:?}",
+                            &bh[..16.min(bh.len())]
+                        );
+                        // C3/C4 bookkeeping: persist the mined block as a seal
+                        // candidate, and move the sealed frontier when this
+                        // block carried seals (covered entries leave the set
+                        // BEFORE the next seal is built — re-sealing a covered
+                        // range is a DoubleSeal slash).
+                        mined.push((*ph, bh.clone()));
+                        append_mined_log(&mined_log_path, *ph, &bh);
+                        // S2-b §4: the accepted block opens the forwarding
+                        // obligation (settle pools, committed hello only —
+                        // the liquidity-aware forwarder below moves the
+                        // coinbase once it matures into spendable balance)
+                        let fwd_h = *ph;
+                        if pool.as_ref().map(|pl| pl.committed).unwrap_or(false)
+                            && !pending_fwd.contains(&fwd_h)
+                        {
+                            pending_fwd.push(fwd_h);
+                        }
+                        if let Some((_, qf, ql)) = seal_queue.first().cloned() {
+                            mined.retain(|(mh, _)| *mh > ql);
+                            rewrite_mined_log(&mined_log_path, &mined);
+                            seal_queue.remove(0);
+                            println!(
+                                "M8NET seal frontier advanced to h={ql} (seal covered [{qf}..={ql}]): {} candidate(s) remain",
+                                mined.len()
+                            );
+                        }
+                    } else if let Err(e) = &answer {
+                        eprintln!("M8NET hit: no hitr answer ({e}); refreshing tip (accept-unknown)");
+                    } else {
+                        // hitr ok:false. V2-1: a stale-class rejection after a
+                        // resubmit may still mean OUR block landed (lost reply
+                        // + resubmit race). Check the chain: tip == our hash
+                        // -> bookkeep as mined; otherwise a plain reject.
+                        let err_text = answer
+                            .as_ref()
+                            .ok()
+                            .and_then(|v| v.get("hitr"))
+                            .and_then(|o| o["err"].as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let stale_class = ["height mismatch", "chain advanced", "stale"]
+                            .iter()
+                            .any(|s| err_text.contains(s));
+                        let landed = stale_class && tip_hash_is(&node_rpc, pbh);
+                        if landed {
+                            println!(
+                                "M8NET HIT h={ph} (recovered: hitr said {err_text:?} but tip == our hash) nonce={pnonce} unit_ms={punit_ms:.0} hash={}.. toks={ptoks:?}",
+                                &pbh[..16.min(pbh.len())]
+                            );
+                            mined.push((*ph, pbh.clone()));
+                            append_mined_log(&mined_log_path, *ph, pbh);
+                            // S2-b §4: same obligation hook on the recovered
+                            // landing (hitr said stale but the chain has our
+                            // hash — the block is real, the forward is owed)
+                            let fwd_h = *ph;
+                            if pool.as_ref().map(|pl| pl.committed).unwrap_or(false)
+                                && !pending_fwd.contains(&fwd_h)
+                            {
+                                pending_fwd.push(fwd_h);
+                            }
+                            if let Some((_, qf, ql)) = seal_queue.first().cloned() {
+                                mined.retain(|(mh, _)| *mh > ql);
+                                rewrite_mined_log(&mined_log_path, &mined);
+                                seal_queue.remove(0);
+                                println!(
+                                    "M8NET seal frontier advanced to h={ql} (seal covered [{qf}..={ql}]): {} candidate(s) remain",
+                                    mined.len()
+                                );
+                            }
+                        } else {
+                            println!("M8NET hit rejected h={ph}: {answer:?}");
+                        }
+                    }
+                    pending_hit = None;
+                    tip = None; // force a tip refresh
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    pending_hit = None;
+                    tip = None;
+                }
+            }
+        }
+        // (a) verify jobs first (served in GPU idle windows; peer-side full recomputation on block acceptance = core of v0 proof of work)
+        // fix 3: every verdict is SIGNED over the shared vr preimage
+        // (tnet_core::keys::vr_sig_* — the ONE implementation, same builder the
+        // ordering verifies through). ok=false rejections sign through the
+        // zeroed-slot branch: a lying rejection is attributable to this key.
+        while let Ok((vseed, vnonce, vheight, vminer, back)) = job_rx.try_recv() {
+            // re-probe the stop file at EVERY job boundary — the queue
+            // drains serially (one full forward per job) and the loop-bottom
+            // probe is unreachable while it runs; without this a busy verify
+            // queue holds the main loop for the whole queue depth and the
+            // control plane goes silent (2026-11-30 stall family). Jobs left
+            // queued stay in the channel: if the stop file is removed before
+            // the loop-bottom probe fires, the next round serves them.
+            if stop_file_set() {
+                println!("M8NET stop-file detected in verify queue, exiting gracefully");
+                break;
+            }
+            let t0v = std::time::Instant::now();
+            let resp = match (|| -> Result<(Vec<i64>, String, String, String), String> {
+                let prompt = pow2_pcg64::prompt_from_seed(&vseed, 151936, 384);
+                let ps = {
+                    let mut hh = Sha256::new();
+                    for t in &prompt {
+                        hh.update(t.to_le_bytes());
+                    }
+                    hexs(&hh.finalize())
+                };
+                let dr = draws_bytes(&vseed, 4, dom_draws);
+                let (toks, ld) = forward_unit(&vseed, &dr, prompt)?;
+                let tag = format!("vidi/test/v0/pow/v1|{ld}"); // [domain-string substitution note]
+                let pd = {
+                    let mut hh = Sha256::new();
+                    hh.update(b"vidi/test/v0/fx/v1|"); // [domain-string substitution note]
+                    hh.update(tag.as_bytes());
+                    hh.update(b"|int64|(4,)|");
+                    for t in &toks {
+                        hh.update(t.to_le_bytes());
+                    }
+                    hh.update(b";");
+                    hexs(&hh.finalize())
+                };
+                Ok((toks, ld, pd, ps))
+            })() {
+                Ok((toks, ld, pd, ps)) => {
+                    let mut r = serde_json::json!({"vr": {"ok": true, "err": null,
+                        "toks": toks, "logits_digest": ld, "pow_digest": pd, "prompt_sha": ps}});
+                    match tnet_core::keys::vr_sig_sign(&miner_sk, &tnet_core::keys::VrSignFields {
+                        seed: &vseed, nonce: vnonce, height: vheight, miner: &vminer,
+                        ok: true, toks: &r["vr"]["toks"].as_array().cloned().unwrap_or_default()
+                            .iter().filter_map(|x| x.as_i64()).collect::<Vec<i64>>(),
+                        logits_digest_hex: ld.as_str(), pow_digest_hex: pd.as_str(), prompt_sha_hex: ps.as_str(),
+                    }) {
+                        Ok(sig) => {
+                            r["vr"]["pk"] = serde_json::Value::String(hexs(&miner_pk_bytes));
+                            r["vr"]["sig"] = serde_json::Value::String(hexs(&sig));
+                        }
+                        Err(e) => eprintln!("M8NET vr sign failed (unsigned response): {e}"),
+                    }
+                    // (pack report): the signed running-pack claim rides
+                    // the verify response (channel A). Independent preimage from
+                    // the frozen verdict preimage; bound to (addr, digest, height).
+                    let pack_addr = tnet_core::v03::addr_bytes_of_pk(&miner_pk_bytes);
+                    let pack_fields = tnet_core::keys::PackReportFields {
+                        addr: &pack_addr,
+                        digest_hex: &pack_digest_full,
+                        height: vheight,
+                    };
+                    match tnet_core::keys::pack_report_sign(&miner_sk, &pack_fields) {
+                        Ok(sig) => {
+                            r["vr"]["pack"] = serde_json::json!({
+                                "digest": pack_digest_full,
+                                "height": vheight,
+                                "sig": hexs(&sig),
+                            });
+                        }
+                        Err(e) => eprintln!("M8NET pack report sign failed: {e}"),
+                    }
+                    // (K8): signed recompute receipt — carries the whole
+                    // re-execution input so the receipt is itself a challenge
+                    // artifact (a third party can re-run seed→toks and compare).
+                    // Independent domain from vr_sig/pack; additive `vr.receipt`.
+                    let rcpt_fields = tnet_core::keys::VerifyReceiptFields {
+                        endpoint_addr: &pack_addr,
+                        height: vheight,
+                        seed: &vseed,
+                        miner: &vminer,
+                        toks: &r["vr"]["toks"].as_array().cloned().unwrap_or_default()
+                            .iter().filter_map(|x| x.as_i64()).collect::<Vec<i64>>(),
+                        logits_digest_hex: ld.as_str(),
+                        pow_digest_hex: pd.as_str(),
+                        ok: true,
+                    };
+                    match tnet_core::keys::verify_receipt_sign(&miner_sk, &rcpt_fields) {
+                        Ok(sig) => {
+                            r["vr"]["receipt"] = serde_json::Value::String(hexs(&sig));
+                        }
+                        Err(e) => eprintln!("M8NET vr receipt sign failed: {e}"),
+                    }
+                    r
+                }
+                Err(e) => {
+                    let mut r = serde_json::json!({"vr": {"ok": false, "err": e, "toks": null,
+                        "logits_digest": null, "pow_digest": null, "prompt_sha": null}});
+                    match tnet_core::keys::vr_sig_sign(&miner_sk, &tnet_core::keys::VrSignFields {
+                        seed: &vseed, nonce: vnonce, height: vheight, miner: &vminer,
+                        ok: false, toks: &[], logits_digest_hex: "", pow_digest_hex: "", prompt_sha_hex: "",
+                    }) {
+                        Ok(sig) => {
+                            r["vr"]["pk"] = serde_json::Value::String(hexs(&miner_pk_bytes));
+                            r["vr"]["sig"] = serde_json::Value::String(hexs(&sig));
+                        }
+                        Err(e2) => eprintln!("M8NET vr sign failed (unsigned response): {e2}"),
+                    }
+                    // same signed pack report on a rejection verdict —
+                    // the pack claim is about what this miner runs, not about
+                    // the verdict.
+                    let pack_addr = tnet_core::v03::addr_bytes_of_pk(&miner_pk_bytes);
+                    let pack_fields = tnet_core::keys::PackReportFields {
+                        addr: &pack_addr,
+                        digest_hex: &pack_digest_full,
+                        height: vheight,
+                    };
+                    match tnet_core::keys::pack_report_sign(&miner_sk, &pack_fields) {
+                        Ok(sig) => {
+                            r["vr"]["pack"] = serde_json::json!({
+                                "digest": pack_digest_full,
+                                "height": vheight,
+                                "sig": hexs(&sig),
+                            });
+                        }
+                        Err(e3) => eprintln!("M8NET pack report sign failed: {e3}"),
+                    }
+                    r
+                }
+            };
+            println!(
+                "M8NET verify seed={}.. h={vheight} → {} ({:.1}s)",
+                &hexs(&vseed)[..16],
+                if resp["vr"]["ok"].as_bool().unwrap() { "PASS" } else { "FAIL" },
+                t0v.elapsed().as_secs_f64()
+            );
+            let _ = back.send(serde_json::to_string(&resp).unwrap() + "\n");
+        }
+
+        // (a2) pool share/fwd acks (S2-b): the reader thread forwards every
+        // non-spotcheck line here; the loop top is the single consumer — no
+        // cross-thread mutable pool state. Share acks carry the vardiff
+        // successor (the pool proxies the share difficulty); fwd acks
+        // resolve FIFO against what this loop reported (one report per
+        // loop, one connection, never reordered).
+        while let Ok(mv) = pool_msg_rx.try_recv() {
+            if let Some(sh) = mv.get("share") {
+                if sh["ok"].as_bool() == Some(true) {
+                    if let Some(next) = sh["next_target_bits"].as_u64() {
+                        if let Some(pl) = pool.as_mut() {
+                            pl.share_bits = next.min(u32::MAX as u64) as u32;
+                        }
+                    }
+                } else {
+                    eprintln!(
+                        "M8NET pool share rejected: {}",
+                        sh["err"].as_str().unwrap_or("?")
+                    );
+                }
+            }
+            if let Some(fw) = mv.get("fwd") {
+                if let Some(ack_h) = awaiting_fwd_ack.first().copied() {
+                    awaiting_fwd_ack.remove(0);
+                    if fw["ok"].as_bool().unwrap_or(false) {
+                        println!(
+                            "M8NET pool fwd accepted h={ack_h} ({} ladder)",
+                            fw["verified"].as_str().unwrap_or("?")
+                        );
+                        fwd_fail_streak = 0;
+                        fwd_attempt_at.remove(&ack_h);
+                        fwd_retry_at.remove(&ack_h);
+                        if fwd_in_flight == Some(ack_h) {
+                            fwd_in_flight = None; // confirmed: the queue may advance
+                        }
+                    } else {
+                        let err = fw["err"].as_str().unwrap_or("?");
+                        // Classification (S2-b index-latency discipline):
+                        //  - unknown round (the pool restarted and its memory
+                        //    state is gone): discard silently, never strike;
+                        //  - our own payment still in flight (mined/index lag):
+                        //    park for one refresh window, never strike until a
+                        //    real timeout;
+                        //  - everything else is a real failure.
+                        let benign_absent = err.contains("no obligation for this round");
+                        let benign_inflight = err.contains("tx not found by the index")
+                            || err.contains("already pooled");
+                        if benign_absent {
+                            eprintln!(
+                                "M8NET pool fwd dropped h={ack_h}: {err} (benign: unknown round, discarded)"
+                            );
+                            fwd_attempt_at.remove(&ack_h);
+                            fwd_retry_at.remove(&ack_h);
+                            if fwd_in_flight == Some(ack_h) {
+                                fwd_in_flight = None; // the round is gone: release the queue
+                            }
+                        } else {
+                            let first = *fwd_attempt_at
+                                .entry(ack_h)
+                                .or_insert_with(std::time::Instant::now);
+                            let real = !benign_inflight
+                                || first.elapsed().as_secs() >= FWD_INDEX_GIVEUP_S;
+                            if real {
+                                fwd_fail_streak += 1;
+                            }
+                            eprintln!(
+                                "M8NET pool fwd refused h={ack_h}: {err} (retry in <= {FWD_INDEX_RETRY_S}s; streak {fwd_fail_streak}{})",
+                                if real { "" } else { "; benign in-flight, not counted" }
+                            );
+                            if !pending_fwd.contains(&ack_h) {
+                                pending_fwd.push(ack_h);
+                            }
+                            fwd_retry_at.insert(
+                                ack_h,
+                                std::time::Instant::now()
+                                    + std::time::Duration::from_secs(FWD_INDEX_RETRY_S),
+                            );
+                            if real && fwd_fail_streak >= 5 {
+                                eprintln!("M8NET pool fwd: 5 consecutive failures — stopping auto-fwd (manual intervention face)");
+                                fwd_stopped = true;
+                                pending_fwd.clear();
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(pd) = mv.get("paid") {
+                // the pool pushes the settlement face when the
+                // window pays — the miner's own earnings receipt line.
+                let tx = pd["tx_id"].as_str().unwrap_or("?");
+                eprintln!(
+                    "M8NET pool paid h={}: {} atoms (tx {}..) — settlement receipt landed",
+                    pd["height"].as_u64().unwrap_or(0),
+                    pd["amount"].as_u64().unwrap_or(0),
+                    &tx[..16.min(tx.len())]
+                );
+            }
+            if let Some(hit_ack) = mv.get("hit") {
+                pool_hit_ack = Some(hit_ack.clone());
+            }
+        }
+        // pool-relayed hit ack (S2-b §2, ruling five): the pool answers
+        // {"hit": …} once its node relay lands — normalized here into the
+        // same bookkeeping faces as the node's hitr. No hash echo rides the
+        // pool ack (the wire-equality gate is a node-direct face); a false
+        // reject still reconciles against the chain tip, and a 60s-silent
+        // relay takes the same accept-unknown fallback.
+        if let Some((ph2, pbh2, pnonce2, punit2, ptoks2, submitted_at)) = pending_hit_pool.take() {
+            let ack = pool_hit_ack.take();
+            let timed_out =
+                ack.is_none() && submitted_at.elapsed() >= std::time::Duration::from_secs(60);
+            if ack.is_none() && !timed_out {
+                // still in flight — put it back and carry on
+                pending_hit_pool = Some((ph2, pbh2, pnonce2, punit2, ptoks2, submitted_at));
+            } else {
+                if timed_out {
+                    eprintln!("M8NET hit: pool relay silent 60s (accept-unknown); reconciling against the chain tip");
+                }
+                let ok = ack
+                    .as_ref()
+                    .map(|a| a["ok"].as_bool().unwrap_or(false))
+                    .unwrap_or(false);
+                if ok || tip_hash_is(&node_rpc, &pbh2) {
+                    println!(
+                        "M8NET HIT h={ph2} (pool relay{}) nonce={pnonce2} unit_ms={punit2:.0} hash={}.. toks={ptoks2:?}",
+                        if ok { " ack" } else { " tip-reconciled" },
+                        &pbh2[..16.min(pbh2.len())]
+                    );
+                    mined.push((ph2, pbh2.clone()));
+                    append_mined_log(&mined_log_path, ph2, &pbh2);
+                    if let Some((_, qf, ql)) = seal_queue.first().cloned() {
+                        mined.retain(|(mh, _)| *mh > ql);
+                        rewrite_mined_log(&mined_log_path, &mined);
+                        seal_queue.remove(0);
+                        println!(
+                            "M8NET seal frontier advanced to h={ql} (seal covered [{qf}..={ql}]): {} candidate(s) remain",
+                            mined.len()
+                        );
+                    }
+                    let fwd_h = ph2;
+                    if pool.as_ref().map(|pl| pl.committed).unwrap_or(false)
+                        && !pending_fwd.contains(&fwd_h)
+                    {
+                        pending_fwd.push(fwd_h);
+                    }
+                } else {
+                    println!("M8NET hit rejected h={ph2} (pool relay): {ack:?}");
+                }
+                tip = None; // force a tip refresh
+            }
+        }
+        // (a3) pool spotchecks (S2-b §3): the same GPU idle window, the same
+        // forward path as mining and verify — serial AFTER verify jobs
+        // (mining priority, spotcheck next; a unit-owning window answers
+        // busy from the reader thread, which the pool counts, never
+        // punishes). Recompute → sign → answer on the pool connection.
+        while let Ok((sc_id, seed_hex, sc_nonce, sc_height, expect_bits)) = spot_rx.try_recv() {
+            // same per-job stop probe as the verify drain — a
+            // spotcheck recompute is a full forward too.
+            if stop_file_set() {
+                println!("M8NET stop-file detected in spotcheck queue, exiting gracefully");
+                break;
+            }
+            let _ = expect_bits; // the pool compares digests, not bits — informational
+            let seed_b = hexb_v(&seed_hex);
+            if seed_b.len() != 32 {
+                eprintln!(
+                    "M8NET pool spotcheck: malformed seed (len {}), skipped — the pool will age the id out",
+                    seed_b.len()
+                );
+                continue;
+            }
+            let mut seed_a = [0u8; 32];
+            seed_a.copy_from_slice(&seed_b);
+            let t0s = std::time::Instant::now();
+            let answer = (|| -> Result<String, String> {
+                let prompt = pow2_pcg64::prompt_from_seed(&seed_a, 151936, 384);
+                let dr = draws_bytes(&seed_a, 4, dom_draws);
+                let (toks, ld) = forward_unit(&seed_a, &dr, prompt)?;
+                let tag = format!("vidi/test/v0/pow/v1|{ld}"); // [domain-string substitution note]
+                let pd = {
+                    let mut hh = Sha256::new();
+                    hh.update(b"vidi/test/v0/fx/v1|"); // [domain-string substitution note]
+                    hh.update(tag.as_bytes());
+                    hh.update(b"|int64|(4,)|");
+                    for t in &toks {
+                        hh.update(t.to_le_bytes());
+                    }
+                    hh.update(b";");
+                    hexs(&hh.finalize())
+                };
+                let toks_json = serde_json::to_string(&toks).unwrap_or_else(|_| "[]".into());
+                let pre = spotcheck_preimage(&sc_id, &seed_hex, sc_nonce, sc_height, &toks_json, &ld);
+                let sig = tnet_core::keys::sign(&miner_sk, &pre).map_err(|e| format!("sig: {e}"))?;
+                Ok(serde_json::json!({"spotcheck": {"id": sc_id, "pk": miner_pk_hex,
+                    "sig": hexs(&sig), "seed": seed_hex, "nonce": sc_nonce,
+                    "height": sc_height, "toks": toks_json, "logits_digest": ld,
+                    "pow_digest": pd}})
+                    .to_string())
+            })();
+            match answer {
+                Ok(line) => {
+                    let sent = pool
+                        .as_ref()
+                        .map(|pl| pool_write_line(pl, &line))
+                        .unwrap_or(false);
+                    println!(
+                        "M8NET spotcheck id={sc_id} h={sc_height} → {} ({:.1}s)",
+                        if sent { "answered" } else { "computed, pool down" },
+                        t0s.elapsed().as_secs_f64()
+                    );
+                }
+                Err(e) => eprintln!("M8NET pool spotcheck recompute failed: {e}"),
+            }
+        }
+
+        // (b) tip refresh (peer disconnect -> fall back to local wait-and-keep-mining; G5 clause)
+        // Diagnosis rule (S8a): a connect failure is the NORMAL node-down
+        // case (peer loading/restarting) and stays silent. Every OTHER
+        // failure is a confused state — a lockstep miner silently mining on
+        // a stale tip is a fork seed — so the failing step names itself and
+        // echoes the raw line before the G5 fallback below takes over.
+        // (The macro lives INSIDE the closure, after `line`: macro_rules!
+        // binds local identifiers at the definition site's scope, so `line`
+        // must be visible there.)
+        let got: Option<(u64, String)> = (|| {
+            let mut line = String::new();
+            macro_rules! poll_step {
+                ($step:expr, $opt:expr) => {
+                    match $opt {
+                        Some(v) => v,
+                        None => {
+                            eprintln!("M8NET tip poll: failed at {} (raw={:?})", $step, line);
+                            return None;
+                        }
+                    }
+                };
+            }
+            // bound the connect — an OS-default SYN timeout (up to ~2min
+            // on Linux) would hold the loop past the stop-file probe in the
+            // unreachable branch below and stall the control plane exactly when
+            // the node is restarting (2026-11-30 stall family). Resolution
+            // failure shares the silent node-down semantics.
+            let Ok(mut link) = dial_node(&node_rpc, Some(std::time::Duration::from_secs(3)))
+            else {
+                return None; // node down/loading: the normal case, silent
+            };
+            poll_step!("set_read_timeout", link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok());
+            poll_step!("send", link.write_all(b"{\"tip\":null}\n").ok());
+            let mut r = std::io::BufReader::new(link);
+            poll_step!("read", r.read_line(&mut line).ok());
+            let v: serde_json::Value = poll_step!("json", serde_json::from_str(line.trim()).ok());
+            let t = poll_step!("tip key", v.get("tip"));
+            let height = poll_step!("height u64", t["height"].as_u64());
+            let hash = poll_step!("hash str", t["hash"].as_str());
+            Some((height, hash.to_string()))
+        })();
+        match got {
+            Some(t) => tip = Some(t),
+            None => {
+                if tip.is_none() {
+                    // graceful-shutdown hook must stay reachable in the startup
+                    // livelock (miner launched while the node is down): this
+                    // continue would otherwise spin past the stop-file check
+                    // at the loop bottom forever
+                    if stop_file_set() {
+                        println!("M8NET stop-file detected, exiting gracefully");
+                        break;
+                    }
+                    println!("M8NET node unreachable, retrying in 3s");
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    continue;
+                }
+                // keep the old tip and keep mining locally (G5 degradation clause); retry the refresh next round
+            }
+        }
+        let (tip_h, prev_hex) = tip.clone().unwrap();
+        let h = tip_h + 1; // TIP returns the chain-top height; height to mine = +1
+        // C4 partial reconciliation (chain-authoritative): entries beyond the
+        // chain tip cannot be real — trim once, on the first tip we see
+        {
+            static TRIMMED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !TRIMMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let before = mined.len();
+                mined.retain(|(mh, _)| *mh <= tip_h);
+                if mined.len() != before {
+                    println!(
+                        "M8NET seal memory reconciled to the chain: {} stale entr(y/ies) dropped (beyond tip {tip_h})",
+                        before - mined.len()
+                    );
+                    rewrite_mined_log(&mined_log_path, &mined);
+                }
+            }
+        }
+        // graceful-shutdown hook (§2.1-1 discipline): exit naturally once the stop file is detected (checked once per unit)
+        if stop_file_set() {
+            println!("M8NET stop-file detected, exiting gracefully");
+            break;
+        }
+        if pending_hit.is_some() || pending_hit_pool.is_some() {
+            // a hit is in flight: the loop top serves verify jobs and consumes
+            // the answer — mining another unit for this height would be wasted
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            continue;
+        }
+        // S2-b: keep the pool session alive — connect with backoff, degrade
+        // to loud solo after 3 strikes, re-ring on the long clock (hello
+        // re-entry is designed-in: the pool keys everything off the miner's
+        // pk, not the socket).
+        if pool_addr_env.is_some() {
+            let down = pool
+                .as_ref()
+                .map(|pl| !pl.up.load(std::sync::atomic::Ordering::Relaxed))
+                .unwrap_or(true);
+            if down {
+                if pool.is_some() {
+                    eprintln!("M8NET pool: connection lost; will re-ring");
+                    pool_fail_streak += 1;
+                    pool = None;
+                }
+                if pool_last_try.elapsed().as_secs() >= pool_backoff_secs(pool_fail_streak) {
+                    pool_last_try = std::time::Instant::now();
+                    match pool_connect(
+                        pool_addr_env.as_deref().unwrap_or(""),
+                        &miner_sk,
+                        &miner_pk_hex,
+                        &miner_pk_bytes,
+                        pool_wallet_env.as_deref(),
+                        &spot_tx,
+                        &pool_msg_tx,
+                        &gpu_busy,
+                    ) {
+                        Ok(l) => {
+                            if pool_degrades(pool_fail_streak) {
+                                println!("M8NET pool: back online (hello re-entry)");
+                            } else {
+                                println!(
+                                    "M8NET pool: hello ok (share_bits={} committed={})",
+                                    l.share_bits, l.committed
+                                );
+                            }
+                            pool_fail_streak = 0;
+                            fwd_stopped = false; // a fresh session re-arms the forwarder
+                            // A new pool session has no memory of the old
+                            // rounds: drop every stale forwarding face with
+                            // the re-arm so old heights can never count as
+                            // failures against the fresh session.
+                            pending_fwd.clear();
+                            awaiting_fwd_ack.clear();
+                            fwd_attempt_at.clear();
+                            fwd_retry_at.clear();
+                            fwd_in_flight = None;
+                            pool = Some(l);
+                            tip = None; // the hello named a pool-side tip; refresh ours
+                        }
+                        Err(e) => {
+                            pool_fail_streak += 1;
+                            if pool_degrades(pool_fail_streak) {
+                                eprintln!(
+                                    "M8NET pool unreachable x{} ({e}) — DEGRADED to solo (loud); re-ring every {}s",
+                                    pool_fail_streak, POOL_LOCKOUT_RETRY_S
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // S2-b §4: the liquidity-aware forwarder. An accepted (or chain-
+        // recovered) block of ours opened an obligation above; once the
+        // coinbase has matured into spendable balance — the pool's own
+        // clock definition, mirrored exactly: balance ≥ coinbase − margin —
+        // move it to the pool wallet and report. The amount is exactly
+        // coinbase − priced fee (pin 5), the fee must stay under
+        // FWD_FEE_MARGIN, and one height per loop keeps the nonce/balance
+        // arithmetic serial with FIFO ack resolution.
+        if !fwd_stopped && fwd_may_send(fwd_in_flight) {
+            if let Some(pl) = &pool {
+                if pl.committed && !pending_fwd.is_empty() {
+                    let fwd_h = pending_fwd[0];
+                    // Index-aligned pacing: a benign "our tx is still in
+                    // flight" answer parks this height for one refresh window
+                    // instead of re-submitting every loop.
+                    let paced_out = fwd_retry_at
+                        .get(&fwd_h)
+                        .map(|at| std::time::Instant::now() < *at)
+                        .unwrap_or(false);
+                    if !paced_out {
+                    let coin_m = tnet_core::v03::coinbase_for(fwd_h).0;
+                    match node_acct_face(&node_rpc, &miner_addr_hex66) {
+                        Some((balance, acct_nonce)) => {
+                            if balance >= coin_m.saturating_sub(FWD_FEE_MARGIN) {
+                                match fwd_build_and_submit(
+                                    &node_rpc,
+                                    &miner_sk,
+                                    &miner_pk_bytes,
+                                    coin_m,
+                                    acct_nonce,
+                                ) {
+                                    Ok((tx_id, amount)) => {
+                                        println!(
+                                            "M8NET fwd h={fwd_h}: {amount} atoms → pool wallet (tx {}..)",
+                                            &tx_id[..16.min(tx_id.len())]
+                                        );
+                                        let line = serde_json::json!({"fwd": {"tx_id": tx_id,
+                                            "height": fwd_h, "from": miner_addr_hex66}})
+                                            .to_string();
+                                        if pool_write_line(pl, &line) {
+                                            fwd_attempt_at
+                                                .entry(fwd_h)
+                                                .or_insert_with(std::time::Instant::now);
+                                            fwd_in_flight = Some(fwd_h);
+                                            awaiting_fwd_ack.push(fwd_h);
+                                            pending_fwd.remove(0);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if e.contains("already pooled") {
+                                            // Our own earlier attempt is in
+                                            // flight (node dedupe): benign,
+                                            // retry after the refresh window.
+                                            eprintln!(
+                                                "M8NET fwd h={fwd_h}: {e} (benign: in flight; retry in <= {FWD_INDEX_RETRY_S}s)"
+                                            );
+                                            fwd_attempt_at
+                                                .entry(fwd_h)
+                                                .or_insert_with(std::time::Instant::now);
+                                            fwd_retry_at.insert(
+                                                fwd_h,
+                                                std::time::Instant::now()
+                                                    + std::time::Duration::from_secs(
+                                                        FWD_INDEX_RETRY_S,
+                                                    ),
+                                            );
+                                        } else {
+                                            fwd_fail_streak += 1;
+                                            eprintln!(
+                                                "M8NET fwd h={fwd_h} failed: {e} (streak {fwd_fail_streak})"
+                                            );
+                                            if fwd_fail_streak >= 5 {
+                                                eprintln!("M8NET pool fwd: 5 consecutive failures — stopping auto-fwd (manual intervention face)");
+                                                fwd_stopped = true;
+                                                pending_fwd.clear();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // else: not liquid yet — the pool's clock has not
+                            // started either; the 64-block escrow burn line is
+                            // the miner's own documented risk (Stage 2 docs)
+                        }
+                        None => eprintln!("M8NET fwd: acct unreachable; retrying next block"),
+                    }
+                    }
+                }
+            }
+        }
+        // v0.3: the block is built FROM THE TEMPLATE ({"template"} RPC). The
+        // pinned six fields — height/prev/bits/prev_ts/state_root/txs — are
+        // copied VERBATIM: template.state_root is computed by the node against
+        // exactly that tx set, so mixing a pool read with a template read
+        // yields blocks whose tx set and state root disagree (a failure that
+        // masquerades as "wrong state root"). pool.txs stays an observation
+        // face for scan/ops; it is NEVER a block-building source here.
+        // Fallback when the template RPC is unavailable (pre-template node):
+        // the interim path — pool.txs with state_root=None — is valid only
+        // inside the first 30-block epoch and off checkpoints; beyond that the
+        // C3: build a seal when enough own-mined blocks sit unsealed —
+        // trigger default 16 of the 32 cap (TN_SEAL_TRIGGER overrides), far
+        // inside the 64-block burn line.
+        if mined.len() >= seal_trigger && seal_queue.is_empty() {
+            match build_seal_hex_range(
+                &mined,
+                &miner_addr,
+                &miner_sk,
+                &miner_pk_bytes,
+                mined[0].0,
+                mined.last().unwrap().0,
+            ) {
+                Ok((hexes, ql)) => {
+                    let qf = mined[0].0;
+                    println!(
+                        "M8NET seal built over [{qf}..={ql}] ({} block(s)); submitting with the next template",
+                        hexes.len()
+                    );
+                    seal_queue.push((hexes, qf, ql));
+                }
+                Err(e) => {
+                    eprintln!("M8NET FATAL: seal build failed: {e}");
+                    std::process::exit(7);
+                }
+            }
+        }
+        // miner pauses rather than guess a root.
+        let ts_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // Batch 34i M2b: the header's fee face comes FROM THE TEMPLATE (the
+        // node prices the exact tx set under the same lock — no second RPC,
+        // no tip race between a status poll and the template). The status
+        // poll survives only as the fallback for pre-fee-face nodes
+        // (status_base_fee_next), and a failed poll SKIPS the round: a
+        // wasted GPU round is cheaper than a guaranteed acceptance
+        // rejection of a base_fee 0 block on a paying chain. Pre-flip
+        // (FEES_ACTIVE false) every face is 0, so the wire face stays
+        // byte-identical to the zero-fee era. fee_burned claims the Σ base
+        // charges of the included txs, matching what acceptance's
+        // check_header_fee_burned verifies; the interim pool selection
+        // rejects txs that cannot pay the base charge (fee < base_fee ×
+        // weight).
+        let tpl_seals = seal_queue.first().map(|c| c.0.clone()).unwrap_or_default();
+        let tpl_req = serde_json::json!({"template": {"miner": hexs(&miner_addr),
+            "seals": tpl_seals}});
+        let got_tpl: Result<TemplateOffer, String> = (|| {
+            let mut link =
+                dial_node(&node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+            link.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .map_err(|e| format!("set_read_timeout: {e}"))?;
+            link.write_all(format!("{tpl_req}\n").as_bytes())
+                .map_err(|e| format!("send: {e}"))?;
+            let mut r = std::io::BufReader::new(link);
+            let mut line = String::new();
+            r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+            let v: serde_json::Value =
+                serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e} (raw={line:?})"))?;
+            if let Some(err) = v.get("err").and_then(|e| e.as_str()) {
+                return Err(err.to_string());
+            }
+            let t = v.get("template").ok_or("missing template key")?;
+            let height = t["height"].as_u64().ok_or("template height")?;
+            let prev = t["prev"].as_str().ok_or("template prev")?.to_string();
+            let bits = u8::try_from(t["bits"].as_u64().ok_or("template bits")?)
+                .map_err(|e| format!("bits: {e}"))?;
+            // S2-a pin 1 (bits three-site fix): impossible difficulty is node
+            // confusion, not a slow day — refuse the template for the round
+            // (the fail-closed fallback below owns the loud pause). The
+            // domain is [1, BITS_MAX], deliberately NOT ">= START_BITS": the
+            // retarget legitimately walks below the genesis 4 (v1 clamps at
+            // BITS_MIN=2, v2 at 1 — bits_for_height), and mining at
+            // retargeted-low bits is the chain working as designed.
+            if bits == 0 || bits as u32 > tnet_core::BITS_MAX {
+                return Err(format!(
+                    "template bits {bits} outside the protocol domain [1, {}]",
+                    tnet_core::BITS_MAX
+                ));
+            }
+            let sr = match t["state_root"].as_str() {
+                Some(x) if !x.is_empty() => {
+                    let b = tnet_core::tx::hex_to_bytes(x).map_err(|e| format!("state_root hex: {e}"))?;
+                    Some(<[u8; 32]>::try_from(b).map_err(|_| "state_root not 32B")?)
+                }
+                _ => None,
+            };
+            let mut txs = Vec::new();
+            for x in t["txs"].as_array().ok_or("missing template txs")? {
+                let b = tnet_core::tx::hex_to_bytes(x.as_str().ok_or("tx hex")?)
+                    .map_err(|e| format!("tx hex: {e}"))?;
+                txs.push(tnet_core::v03::decode_tx_v03(&b)?);
+            }
+            // seals_echo: the wire hex of the seals that entered the state
+            // root — the block must carry exactly these, byte for byte
+            let mut seals = Vec::new();
+            let mut seals_hex = Vec::new();
+            for x in t["seals_echo"].as_array().ok_or("missing seals_echo")? {
+                let hex = x.as_str().ok_or("seals_echo entry")?.to_string();
+                let b = tnet_core::tx::hex_to_bytes(&hex).map_err(|e| format!("seal hex: {e}"))?;
+                seals.push(tnet_core::v03::decode_seal_v03(&b)?);
+                seals_hex.push(hex);
+            }
+            // vouches_echo (34u-2b-ii): the verified vouches riding this
+            // draft — see vouches_of_template (DEFAULT EMPTY: a pre-vouch
+            // template carries no field, byte-compatible both ways)
+            let (vouches, vouches_hex) = vouches_of_template(t)?;
+            // the escrow leaf is keyed by (address, height): a root computed
+            // for another miner can never match ours — assert the echo
+            if t["miner"].as_str().ok_or("template miner")? != hexs(&miner_addr) {
+                return Err("template miner is not us".into());
+            }
+            // the fee face (batch 34i M2b): the schedule demand and the
+            // fee_burned claim for THIS tx set, priced under the same lock.
+            // Options: absent on pre-fee-face nodes (the poll fallback
+            // covers those).
+            let tf_base = t["base_fee"].as_u64();
+            let tf_burned = t["fee_burned"].as_u64();
+            Ok((
+                height, prev, bits, sr, txs, seals, seals_hex, vouches, vouches_hex, tf_base,
+                tf_burned,
+            ))
+        })();
+        let got_tpl = match got_tpl {
+            Ok(t) => Some(t),
+            // a seal refusal means the node's block_root validation disagrees
+            // with our mined-block memory. Bisect the front candidate instead
+            // of nuking every candidate: one stale entry then costs a few
+            // extra rounds, not the whole batch's escrow. Floor rule first:
+            // entries beyond the burn window are ash already — dropped
+            // outright, loudly.
+            Err(e) if e.contains("seal") => {
+                let before = mined.len();
+                mined.retain(|(mh, _)| *mh + tnet_core::v03::ESCROW_WINDOW > tip_h);
+                if mined.len() != before {
+                    println!(
+                        "M8NET seal memory: {} burned-window entr(y/ies) dropped (h+64 <= tip)",
+                        before - mined.len()
+                    );
+                }
+                if let Some((_, qf, ql)) = seal_queue.first().cloned() {
+                    seal_queue.remove(0);
+                    if qf == ql {
+                        eprintln!(
+                            "M8NET seal refused for h={qf}; dropping that entry (its escrow is unrecoverable via this seal)"
+                        );
+                        mined.retain(|(mh, _)| *mh != qf);
+                        // the drop must reach DISK now, not at the next accept:
+                        // a dropped entry left in the log resurrects on restart
+                        // and re-enters a seal candidate (harmless — the node
+                        // refuses it again — but it burns rounds and violates
+                        // the frontier-persisted-before-next-seal contract)
+                        rewrite_mined_log(&mined_log_path, &mined);
+                    } else {
+                        // S8 gate found this: the old `qf + (ql-qf+1)/2` maps a
+                        // 2-entry range to mid=ql, so lo equals the FULL range
+                        // and hi is empty — a refused 2-entry candidate (the
+                        // trigger=2 norm) retried itself forever. floor-halving
+                        // gives lo=[qf..=mid], hi=[mid+1..=ql] with lo strictly
+                        // smaller for every range size >= 2.
+                        let mid = qf + (ql - qf) / 2;
+                        let lo = build_seal_hex_range(
+                            &mined,
+                            &miner_addr,
+                            &miner_sk,
+                            &miner_pk_bytes,
+                            qf,
+                            mid,
+                        );
+                        let hi = build_seal_hex_range(
+                            &mined,
+                            &miner_addr,
+                            &miner_sk,
+                            &miner_pk_bytes,
+                            mid + 1,
+                            ql,
+                        );
+                        match (lo, hi) {
+                            (Ok((l, llast)), Ok((h, hlast))) => {
+                                // retry the low half first, then the high half
+                                seal_queue.insert(0, (h, mid + 1, hlast));
+                                seal_queue.insert(0, (l, qf, llast));
+                                eprintln!(
+                                    "M8NET seal refused ({e}); bisecting [{qf}..={ql}] -> [{qf}..={llast}] + [{}..={hlast}]",
+                                    mid + 1
+                                );
+                            }
+                            (Ok((l, llast)), Err(_)) => {
+                                seal_queue.insert(0, (l, qf, llast));
+                                eprintln!(
+                                    "M8NET seal refused ({e}); high half has no own blocks, retrying low half"
+                                );
+                            }
+                            (Err(_), Ok((h, hlast))) => {
+                                seal_queue.insert(0, (h, mid + 1, hlast));
+                                eprintln!(
+                                    "M8NET seal refused ({e}); low half has no own blocks, retrying high half"
+                                );
+                            }
+                            (Err(le), Err(he)) => {
+                                eprintln!(
+                                    "M8NET seal bisect built nothing ({le}; {he}); candidates dropped"
+                                );
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            Err(_) => None,
+        };
+        let (params, body_txs, body_seals, body_vouches, seals_expected_hex, vouches_expected_hex) =
+            match got_tpl {
+            Some((
+                th, tprev, tbits, tsr, ttxs, tseals, tseals_hex, tvouches, tvouches_hex, tf_base,
+                tf_burned,
+            )) => {
+                // S2-a pin 1: trusted-face sentinel at the assemble site
+                // (defense in depth beside the fetch-closure domain check —
+                // the assert re-fires if a refactor ever bypasses the fetch
+                // path). Protocol domain, not a monotonicity claim: bits 1-3
+                // are legitimate retargeted difficulty and must mine.
+                let tbits = require_template_bits(tbits);
+                // batch 34i M2b: echo the template's fee face verbatim — the
+                // node priced THIS tx set under the same lock, so there is
+                // no tip race and no second computation. Only a pre-fee-face
+                // node (fields absent) falls back to the status poll, and a
+                // failed poll skips the round: never mine base_fee 0 into a
+                // paying chain.
+                let (fee_base, fee_burned) = match (tf_base, tf_burned) {
+                    (Some(b), Some(bn)) => (b, bn),
+                    _ => match status_base_fee_next(&node_rpc) {
+                        Some(b) => {
+                            eprintln!(
+                                "M8NET template carries no fee face (pre-fee node); status poll base_fee_next={b}"
+                            );
+                            (b, body_fee_burned(b, &ttxs))
+                        }
+                        None => {
+                            eprintln!(
+                                "M8NET status poll failed and the template has no fee face; skipping this round (never mining base_fee 0)"
+                            );
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            tip = None; // force a refresh; the chain may have moved
+                            continue;
+                        }
+                    },
+                };
+                (
+                    tnet_core::v03::AssembleParams {
+                        height: th,
+                        prev: prev32(&tprev),
+                        ts: ts_now, // > prev_ts by construction (wall clock ahead of the chain)
+                        bits: tbits,
+                        miner: miner_addr,
+                        state_root: tsr,
+                        base_fee: fee_base,
+                        fee_burned,
+                    },
+                    ttxs,
+                    tseals,
+                    tvouches,
+                    tseals_hex,
+                    tvouches_hex,
+                )
+            }
+            None => {
+                // interim fallback, retired to its epoch-1 validity window
+                // (bits three-site fix ②, S2-a): with no template the
+                // difficulty is only knowable while the tip still sits on
+                // the genesis START_BITS floor — past that horizon a guessed
+                // constant mines the wrong difficulty, so the round is
+                // refused loudly: no assemble, no submit. h % 50 == 0
+                // additionally needs a state_root feed the interim path
+                // cannot provide (the ruling window is tip < EPOCH2_BLOCKS,
+                // strict — h=30 itself needs a template).
+                if !interim_path_allowed(h) {
+                    static PAUSED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if PAUSED_AT.swap(h, std::sync::atomic::Ordering::Relaxed) != h {
+                        eprintln!(
+                            "M8NET template unavailable, not mining on unknown bits: h={h} outside the interim window (h < {} and h % 50 != 0); waiting for the node",
+                            tnet_core::EPOCH2_BLOCKS
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    tip = None; // force a refresh; the chain may have moved past it
+                    continue;
+                }
+                // batch 34i M2b: the interim path has no template face, so
+                // the status poll is the only source — and a failed poll
+                // skips the round (never mine base_fee 0 on a paying chain)
+                let interim_base = match status_base_fee_next(&node_rpc) {
+                    Some(b) => b,
+                    None => {
+                        eprintln!(
+                            "M8NET interim path: status poll failed; skipping this round (never mining base_fee 0)"
+                        );
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        tip = None; // force a refresh; the chain may have moved
+                        continue;
+                    }
+                };
+                // Same diagnosis rule as the tip poll (S8a): connect is the
+                // normal node-down case (silent); every other failure names
+                // itself and echoes the raw line — an empty pool silently
+                // mined into blocks would look like throughput loss, not a
+                // node confusion. Macro inside the closure after `line`
+                // (macro_rules binds locals at the definition site).
+                let pool_txs: Vec<tnet_core::v03::TxV03> = (|| {
+                    let mut line = String::new();
+                    macro_rules! pool_step {
+                        ($step:expr, $opt:expr) => {
+                            match $opt {
+                                Some(v) => v,
+                                None => {
+                                    eprintln!("M8NET pool poll: failed at {} (raw={:?})", $step, line);
+                                    return None;
+                                }
+                            }
+                        };
+                    }
+                    let Ok(mut link) = dial_node(&node_rpc, None) else {
+                        return None; // node down/loading: normal, silent
+                    };
+                    pool_step!("set_read_timeout", link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok());
+                    pool_step!("send", link.write_all(b"{\"pool\":null}\n").ok());
+                    let mut r = std::io::BufReader::new(link);
+                    pool_step!("read", r.read_line(&mut line).ok());
+                    let v: serde_json::Value = pool_step!("json", serde_json::from_str(line.trim()).ok());
+                    let p = pool_step!("pool key", v.get("pool"));
+                    let arr = pool_step!("pool txs", p["txs"].as_array()).clone();
+                    let mut out = Vec::new();
+                    for t in arr.iter().take(32) {
+                        let hex = match t.as_str() {
+                            Some(x) => x,
+                            None => continue,
+                        };
+                        let bytes = match tnet_core::tx::hex_to_bytes(hex) {
+                            Ok(b) => b,
+                            Err(_) => continue,
+                        };
+                        match tnet_core::v03::decode_tx_v03(&bytes) {
+                            Ok(tx) => {
+                                // batch 34i M2b: the base charge rides the
+                                // header's base_fee — a tx whose fee cannot
+                                // cover it would reject at acceptance and
+                                // waste the slot; skip it here
+                                let charge = interim_base
+                                    .saturating_mul(tnet_core::v03::tx_weight(&tx).unwrap_or(0));
+                                if tx.fee < charge {
+                                    eprintln!(
+                                        "M8NET pool tx skipped: fee {} below base charge {}",
+                                        tx.fee, charge
+                                    );
+                                    continue;
+                                }
+                                out.push(tx);
+                            }
+                            Err(e) => eprintln!("M8NET pool tx decode failed, skipping: {e}"),
+                        }
+                    }
+                    Some(out)
+                })()
+                .unwrap_or_default();
+                (
+                    tnet_core::v03::AssembleParams {
+                        height: h,
+                        prev: prev32(&prev_hex),
+                        ts: ts_now,
+                        bits: tnet_core::START_BITS as u8,
+                        miner: miner_addr,
+                        state_root: None,
+                        // batch 34i M2b: schedule echo (interim_base above)
+                        base_fee: interim_base,
+                        fee_burned: body_fee_burned(interim_base, &pool_txs),
+                    },
+                    pool_txs,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            }
+        };
+        let mut block = tnet_core::v03::assemble_block(
+            &params,
+            &tnet_core::v03::BodyV03 {
+                txs: body_txs,
+                seals: body_seals,
+                vouches: body_vouches,
+            },
+        )
+        .expect("assemble v0.3 block skeleton");
+        // template fidelity: the body's seals must be the echo's seals, and
+        // their wire faces must re-encode byte-for-byte to what the node
+        // used for the state root
+        assert_eq!(
+            block.body.seals.len(),
+            seals_expected_hex.len(),
+            "seals_echo mismatch — the template and the block disagree on seals"
+        );
+        for (b, hex) in block.body.seals.iter().zip(&seals_expected_hex) {
+            assert_eq!(
+                hexs(&tnet_core::v03::encode_seal_v03(b).expect("re-encode echo seal")),
+                *hex,
+                "seal wire mismatch vs template echo"
+            );
+        }
+        // vouches_echo fidelity (34u-2b-ii): the body's vouches must be the
+        // echo's vouches, face for face (same contract as the seals above)
+        assert_eq!(
+            block.body.vouches.len(),
+            vouches_expected_hex.len(),
+            "vouches_echo mismatch — the template and the block disagree on vouches"
+        );
+        for (b, hex) in block.body.vouches.iter().zip(&vouches_expected_hex) {
+            assert_eq!(
+                hexs(&tnet_core::v03::encode_vouch_v03(b).expect("re-encode echo vouch")),
+                *hex,
+                "vouch wire mismatch vs template echo"
+            );
+        }
+        // (c) one mining attempt (judge loop: header skeleton -> seed -> prompt ->
+        // draws -> 5x forward -> digests -> check_target). envelope_hash_v03
+        // covers NO unit fields, so the seed derives from the assembled header
+        // (zeroed unit) before the forward runs — no circularity; the node
+        // recomputes the same seed from the submitted header via pow_seed_v03
+        // (envelope binding, acceptance cheap layer).
+        let seed = tnet_core::v03::pow_seed_v03(&block.header, nonce)
+            .expect("seed derives from the envelope");
+        block.header.unit.seed = seed;
+        let prompt = pow2_pcg64::prompt_from_seed(&seed, 151936, 384);
+        let psha: [u8; 32] = {
+            let mut hh = Sha256::new();
+            for t in &prompt {
+                hh.update(t.to_le_bytes());
+            }
+            hh.finalize().into()
+        };
+        let dr = draws_bytes(&seed, 4, dom_draws);
+        let u_t0 = std::time::Instant::now();
+        // the busy flag tells the pool reader to answer spotchecks inline
+        // (busy — counted, never punished) while this unit owns the GPU
+        gpu_busy.store(true, std::sync::atomic::Ordering::Relaxed);
+        let fwd = forward_unit(&seed, &dr, prompt);
+        gpu_busy.store(false, std::sync::atomic::Ordering::Relaxed);
+        let unit_ms = u_t0.elapsed().as_secs_f64() * 1e3;
+        n_win += 1;
+        let (toks, logits_digest) = match fwd {
+            Ok(v) => v,
+            Err(e) => {
+                println!("M8NET forward failed: {e}");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                continue;
+            }
+        };
+        let ld_bytes: [u8; 32] = {
+            let mut a = [0u8; 32];
+            for i in 0..32 {
+                a[i] = u8::from_str_radix(&logits_digest[i * 2..i * 2 + 2], 16)
+                    .expect("logits_digest carries 64 hex chars");
+            }
+            a
+        };
+        // pow_digest (fx face; the same domains the node's cheap layer recomputes)
+        let pd_hex: String = {
+            let mut hh = Sha256::new();
+            hh.update(b"vidi/test/v0/fx/v1|"); // [domain-string substitution note] same fx face as forward_unit
+            hh.update(format!("vidi/test/v0/pow/v1|{logits_digest}").as_bytes());
+            hh.update(b"|");
+            hh.update(b"int64");
+            hh.update(b"|");
+            hh.update(b"(4,)");
+            hh.update(b"|");
+            for t in &toks {
+                hh.update(t.to_le_bytes());
+            }
+            hh.update(b";");
+            hh.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let pd_bytes: [u8; 32] = {
+            let mut a = [0u8; 32];
+            for i in 0..32 {
+                a[i] = u8::from_str_radix(&pd_hex[i * 2..i * 2 + 2], 16)
+                    .expect("pow_digest carries 64 hex chars");
+            }
+            a
+        };
+        // Hit test: v0.3 is all-epoch bit-granularity v2 from genesis (leading
+        // zero bits >= bits, 2^-bits per unit); the v1 hex-prefix branch and
+        // the RETARGET2_HEIGHT gate are v0.2-only history.
+        // Bits three-site fix ① (S2-a): the filter follows the assembled
+        // template bits (params.bits — the same source as the block this
+        // attempt would submit). It used to test the genesis START_BITS
+        // constant, so past the first retarget every attempt cleared a test
+        // 2^(bits-4)× easier than the node's — submissions the node would
+        // reject, wasted GPU work and a lying hit face.
+        // S2-b: pool mode feeds the share target in — clamped into
+        // [1, tbits] inside classify_attempt (a hostile pool cannot hide
+        // hit-level work in shares, nor flood zero-bit junk); solo passes
+        // None and the loop is byte-identical with the pre-pool behavior.
+        let share_target = pool.as_ref().map(|pl| pl.share_bits);
+        let (hit, share_met) = classify_attempt(&pd_hex, params.bits, share_target);
+        // the share goes first: a mined block's attempt is window work too
+        // (a hit-level digest always clears the share band — share target
+        // ≤ tbits structurally — so hits credit and submit, draft §2-3)
+        if share_met {
+            if let Some(pl) = &pool {
+                let toks_json = serde_json::to_string(&toks).unwrap_or_else(|_| "[]".into());
+                let share_line = serde_json::json!({"share": {
+                    "seed": hexs(&seed), "nonce": nonce, "height": params.height,
+                    "miner": miner_pk_hex, "pow_digest": pd_hex,
+                    "toks": toks_json, "logits_digest": logits_digest}})
+                    .to_string();
+                pool_write_line(pl, &share_line);
+            }
+        }
+        if t_win.elapsed().as_secs() >= 60 {
+            // rate below 0.01 u/s displayed as 0.00 at {:.2} (the
+            // 8B judge loop runs ~70s/unit on the fleet) — dual scale keeps
+            // rates readable at any pace: u/s to 4 decimals + u/h at
+            // human scale. Display-only; no computed value changes.
+            let secs = t_win.elapsed().as_secs_f64();
+            let ups = n_win as f64 / secs;
+            println!(
+                "M8NET stats: {n_win} units/{:.0}s ({:.4} u/s, {:.1} u/h) nonce={nonce} hits={n_hit}",
+                secs,
+                ups,
+                ups * 3600.0
+            );
+            // explicit flush on the periodic face (std's Stdout is
+            // already line-buffered even under redirection, so this is a
+            // belt-and-suspenders pin, not a fix — the real fix is the
+            // heartbeat above covering the silent paths).
+            let _ = std::io::stdout().flush();
+            t_win = std::time::Instant::now();
+            n_win = 0;
+        }
+        if !hit {
+            nonce = nonce.wrapping_add(1);
+            continue;
+        }
+        n_hit += 1;
+        block.header.unit.nonce = nonce;
+        block.header.unit.prompt_sha = psha;
+        block.header.unit.toks = toks.clone();
+        block.header.unit.logits_digest = ld_bytes;
+        block.header.unit.pow_digest = pd_bytes;
+        let face = match tnet_core::v03::encode_block_v03(&block) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("M8NET FATAL: encode_block_v03 failed: {e}");
+                std::process::exit(5);
+            }
+        };
+        let my_hash = tnet_core::v03::block_hash_v03(&block).expect("local header hash");
+        let bh = hexs(&my_hash);
+        // S2-b §2 (ruling five): pool mode relays the hit THROUGH the pool —
+        // route_hit forwards it (with the L2 delegation advertisement) to the
+        // node and opens the settlement obligation keyed by the block's
+        // miner field. The answer comes back on this connection and is
+        // consumed at the loop top. A failed pool write falls through to the
+        // direct-node submit below (degradation face — the block must not be
+        // lost on a pool hiccup).
+        if let Some(pl) = &pool {
+            let hit_line = serde_json::json!({"hit": {"face": hexs(&face), "verify_rpc": miner_rpc_listen.clone()}})
+                .to_string();
+            if pool_write_line(pl, &hit_line) {
+                tip = None; // force a tip refresh
+                nonce = nonce.wrapping_add(1);
+                pending_hit_pool = Some((
+                    h,
+                    bh.clone(),
+                    nonce - 1,
+                    unit_ms,
+                    toks.clone(),
+                    std::time::Instant::now(),
+                ));
+                continue;
+            }
+        }
+        // (d) on hit -> submit the face from a BACKGROUND thread: the node
+        // answers hitr only after gpu_recompute, which asks THIS loop to serve
+        // a verify job — an inline blocking read self-deadlocks (30s stall per
+        // hit, then the answer goes to nobody and the acceptance is logged as
+        // accept-unknown). The main loop keeps serving verify jobs and
+        // consumes the answer at the loop top.
+        // L2 verify delegation: advertise this miner's verify RPC so the
+        // ordering recomputes THIS block on the hitting miner (same backend
+        // that produced the hit) instead of its configured fallback verifier.
+        // Old orderings ignore the extra field — wire compatible both ways.
+        let req = serde_json::json!({"hit": {"face": hexs(&face), "verify_rpc": miner_rpc_listen.clone()}});
+        let (hit_tx, hit_rx) = std::sync::mpsc::channel::<Result<serde_json::Value, String>>();
+        {
+            let node_rpc = node_rpc.clone();
+            std::thread::spawn(move || {
+                // V2-1/V2-2 (2026-11-18): the ordering may stream {"hitp":...}
+                // progress lines while its GPU verify delegation runs. Read a
+                // LINE LOOP with a quiet deadline (TN_HIT_REPLY_QUIET_S,
+                // default 12): progress re-arms the deadline, the hitr answer
+                // returns. TRUE silence (ordering dead / wedged pre-heartbeat)
+                // triggers SAFE RESUBMIT of the SAME face: same height+bytes
+                // means the ordering's acceptance is single per height — a
+                // duplicate can never double-enter; a stale-class reject is
+                // reconciled at the loop top against the chain tip. Attempts
+                // capped (TN_HIT_SUBMIT_ATTEMPTS, 1..=5, default 3; backoff
+                // 2/4/8s).
+                let answer = (|| -> Result<serde_json::Value, String> {
+                    let attempts: u32 = std::env::var("TN_HIT_SUBMIT_ATTEMPTS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(3)
+                        .clamp(1, 5);
+                    let quiet: u64 = std::env::var("TN_HIT_REPLY_QUIET_S")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(12);
+                    let mut last_err = String::new();
+                    for attempt in 1..=attempts {
+                        if attempt > 1 {
+                            let backoff = 2u64.saturating_pow(attempt - 1).min(8);
+                            eprintln!(
+                                "M8NET hit: quiet reply — resubmit attempt {attempt}/{attempts} (same face, nonce unchanged) after {backoff}s"
+                            );
+                            std::thread::sleep(std::time::Duration::from_secs(backoff));
+                        }
+                        match hit_submit_once(&node_rpc, &req, quiet) {
+                            Ok(v) => return Ok(v),
+                            Err(e) => last_err = e,
+                        }
+                    }
+                    Err(last_err)
+                })();
+                let _ = hit_tx.send(answer);
+            });
+        }
+        // the answer is consumed at the loop top while verify jobs keep being
+        // served; the block is already submitted, so nothing may be mined for
+        // this height again
+        tip = None; // force a tip refresh
+        nonce = nonce.wrapping_add(1);
+        pending_hit = Some((h, bh, nonce - 1, unit_ms, toks.clone(), hit_rx));
+        continue;
+    }
+}
+
+// ---- network-loop helpers (new; not part of the cloned segment)
+/// STOP-file probe (): one helper so every starvation-prone drain and
+/// wait path probes the SAME file the SAME way. The control plane
+/// (restart-a4/watchdog) signals only through this file; drains that can hold
+/// the main loop for minutes (busy verify queue, spotchecks, tip connect)
+/// must re-probe at every job boundary — the loop-bottom check alone is
+/// unreachable under a busy queue (2026-11-30 chain-stall + silent control
+/// plane family).
+fn stop_file_set() -> bool {
+    std::env::var("TN_STOP_FILE").ok()
+        .map(|p| std::fs::metadata(p).is_ok())
+        .unwrap_or(false)
+}
+
+/// Payment serialization: at most one funding tx may be in flight. Until the
+/// predecessor confirms (the pool's fwd ack), a following round's payment
+/// would reuse the same nonce and identical payload — byte-identical, the
+/// SAME tx id — so it must wait in the queue (the 10h deadline is far longer
+/// than the block cadence; waiting does not strike).
+fn fwd_may_send(in_flight: Option<u64>) -> bool {
+    in_flight.is_none()
+}
+/// Trusted-face difficulty sentinel (S2-a pin 1): a node template's bits must
+/// sit inside the protocol domain [1, BITS_MAX]. Deliberately NOT
+/// "tbits >= START_BITS": the retarget legitimately walks below the genesis
+/// 4 (v1 clamps at BITS_MIN=2, v2 at 1 — bits_for_height in tnet-core
+/// lib.rs), and mining at retargeted-low bits is the chain working as
+/// designed, not an attack. Impossible bits (0, or above the ceiling) mean
+/// the peer sent garbage: loud fail-closed, the domain named in the panic.
+fn require_template_bits(tbits: u8) -> u8 {
+    assert!(
+        tbits >= 1 && tbits as u32 <= tnet_core::BITS_MAX,
+        "M8NET template bits {tbits} outside the protocol domain [1, {}] — refusing to mine on impossible difficulty",
+        tnet_core::BITS_MAX
+    );
+    tbits
+}
+
+// named aliases for the two wide protocol tuple types (clippy
+// type_complexity; layout and semantics unchanged).
+type InFlightHit = (
+    u64,
+    String,
+    u64,
+    f64,
+    Vec<i64>,
+    std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
+);
+type TemplateOffer = (
+    u64,
+    String,
+    u8,
+    Option<[u8; 32]>,
+    Vec<tnet_core::v03::TxV03>,
+    Vec<tnet_core::v03::SealV03>,
+    Vec<String>,
+    Vec<tnet_core::v03::VouchV03>,
+    Vec<String>,
+    Option<u64>,
+    Option<u64>,
+);
+
+/// Epoch-1 interim window (S2-a pin 8, bits three-site fix ②): with no
+/// template, mining on the genesis START_BITS floor is only allowed while
+/// the tip is strictly inside the first retarget horizon (h < EPOCH2_BLOCKS)
+/// and the height needs no state_root feed (h % 50 != 0). Past the window
+/// the round is refused loudly — the chain's difficulty is unknown without
+/// a template, and guessing it mines the wrong chain.
+fn interim_path_allowed(h: u64) -> bool {
+    h < tnet_core::EPOCH2_BLOCKS && !h.is_multiple_of(50)
+}
+
+/// Share/hit dual-target discriminator (Stage 2 §5; S2-a lands the pure
+/// skeleton with solo semantics, S2-b wires the pool share bits in).
+/// `tbits` is the assembled template difficulty; `share_target` is the
+/// pool-issued share difficulty, re-clamped into [1, tbits] here — the
+/// hostile-pool clamp: a pool must not push the share test above the hit
+/// test (that would hide hit-level work inside mere shares) nor down to 0
+/// (that would flood every attempt as a share). Solo mode passes None and
+/// the loop behaves exactly as before pools existed.
+fn classify_attempt(pd_hex: &str, tbits: u8, share_target: Option<u32>) -> (bool, bool) {
+    let hit_met = tnet_core::validate::check_target_v2(pd_hex, tbits as usize);
+    let share_met = match share_target {
+        Some(sb) => {
+            let sb = sb.clamp(1, tbits.max(1) as u32);
+            tnet_core::validate::check_target_v2(pd_hex, sb as usize)
+        }
+        None => false,
+    };
+    (hit_met, share_met)
+}
+
+// ---- S2-b pool-client faces -------------------------------------------------
+// The wire strings below are the pool bin's OWN consts
+// (vidi-pool/src/bin/vidi_pool.rs) re-declared here: vidi-mine takes no
+// vidi-pool dependency (the one path dep added is vidi-sdk — pricing only),
+// so the same-source-doc rule pins both sides, and the preimage pin below
+// fails loudly on any divergence.
+
+/// Pin 5 (dispatcher pin): the forwarding reserve. Frozen at the pool's
+/// POOL_FWD_FEE_ALLOWANCE default (2,000,000 atoms — the pool bin pins the
+/// same literal), so a forward that clears the miner's own margin can never
+/// die on the pool's floor: amount = expected − fee ≥ expected − margin
+/// ≥ expected − allowance, structurally, on both sides.
+const FWD_FEE_MARGIN: u64 = 2_000_000;
+const DOM_POOL_HELLO: &[u8] = b"vidi/pool/v0.3/hello";
+const DOM_POOL_FWD_COMMIT: &[u8] = b"vidi/pool/v0.4/fwdcommit";
+const DOM_POOL_SPOTCHECK: &[u8] = b"vidi/pool/v0.4/spotcheck";
+
+/// Pin 5: the forwarded amount is exactly the round's 70% miner coinbase
+/// minus the priced fee — and only while the fee stays under the margin.
+fn fwd_amount_for(coinbase_miner_share: u64, fee: u64) -> Option<u64> {
+    if fee >= FWD_FEE_MARGIN {
+        return None; // the fee ate the margin — a forward would breach the pool floor
+    }
+    Some(coinbase_miner_share.saturating_sub(fee))
+}
+
+/// Pin 3: the spotcheck signature preimage, ONE builder for the live path
+/// and the pin. Byte order is the pool bin's route_spotcheck, verbatim:
+/// DOM ‖ id ‖ seed ‖ nonce(u64le) ‖ height(u64le) ‖ toks ‖ logits_digest.
+fn spotcheck_preimage(
+    id: &str,
+    seed_hex: &str,
+    nonce: u64,
+    height: u64,
+    toks_json: &str,
+    logits_digest: &str,
+) -> Vec<u8> {
+    let mut p = DOM_POOL_SPOTCHECK.to_vec();
+    p.extend_from_slice(id.as_bytes());
+    p.extend_from_slice(seed_hex.as_bytes());
+    p.extend_from_slice(&nonce.to_le_bytes());
+    p.extend_from_slice(&height.to_le_bytes());
+    p.extend_from_slice(toks_json.as_bytes());
+    p.extend_from_slice(logits_digest.as_bytes());
+    p
+}
+
+/// Pin 4: the busy answer. The pool reads `sc["err"] == "busy"` and counts
+/// it, never punishes: a unit owning the single GPU context is a structural
+/// constraint, not an evasion (design §4.2).
+fn spotcheck_busy_answer(id: &str) -> String {
+    serde_json::json!({"spotcheck": {"id": id, "err": "busy"}}).to_string()
+}
+
+/// Pin 7: degradation arithmetic — M=3 consecutive failures lock pool mode
+/// out (loud solo fallback); the lockout re-rings the pool on a long clock
+/// (hello re-entry is designed-in, the pool keys everything off the pk).
+const POOL_DEGRADE_AFTER: u32 = 3;
+const POOL_LOCKOUT_RETRY_S: u64 = 600;
+fn pool_degrades(streak: u32) -> bool {
+    streak >= POOL_DEGRADE_AFTER
+}
+fn pool_backoff_secs(streak: u32) -> u64 {
+    if pool_degrades(streak) {
+        POOL_LOCKOUT_RETRY_S
+    } else {
+        0
+    }
+}
+
+/// One live pool session: the shared write half (main loop sends shares /
+/// fwd reports / spotcheck answers), the pool's share bits (vardiff proxy,
+/// updated from share acks at the loop top), whether hello carried a
+/// forwarding commitment, and the reader thread's liveness flag.
+struct PoolLink {
+    w: std::sync::Arc<std::sync::Mutex<std::net::TcpStream>>,
+    share_bits: u32,
+    committed: bool,
+    up: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// One write onto the pool connection; a failure flips the liveness flag
+/// (the loop top reconnects — no inline retry on a dead socket).
+fn pool_write_raw(
+    w: &std::sync::Mutex<std::net::TcpStream>,
+    up: &std::sync::atomic::AtomicBool,
+    line: &str,
+) -> bool {
+    use std::io::Write as _;
+    let Ok(mut guard) = w.lock() else {
+        return false;
+    };
+    let ok = guard
+        .write_all(format!("{line}\n").as_bytes())
+        .and_then(|_| guard.flush())
+        .is_ok();
+    if !ok {
+        up.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    ok
+}
+
+fn pool_write_line(link: &PoolLink, line: &str) -> bool {
+    pool_write_raw(&link.w, &link.up, line)
+}
+
+/// Open a pool session: TCP + hello (pk, sig over the hello domain; with
+/// TN_POOL_WALLET set the signed forwarding commitment rides along — the
+/// pool only accepts it with settlement on, and refuses the COMMITMENT, not
+/// the miner, otherwise: retry once without it, solo accounting mode,
+/// loud). Returns the live link; the reader thread is already running.
+#[allow(clippy::too_many_arguments)]
+fn pool_connect(
+    addr: &str,
+    miner_sk: &[u8],
+    miner_pk_hex: &str,
+    miner_pk: &[u8],
+    pool_wallet_hex: Option<&str>,
+    spot_tx: &std::sync::mpsc::Sender<(String, String, u64, u64, u32)>,
+    pool_rx_tx: &std::sync::mpsc::Sender<serde_json::Value>,
+    gpu_busy: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<PoolLink, String> {
+    use std::io::{BufRead as _, Write as _};
+    let s = std::net::TcpStream::connect(addr).map_err(|e| format!("connect: {e}"))?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    s.set_write_timeout(Some(std::time::Duration::from_secs(10)))
+        .map_err(|e| format!("set_write_timeout: {e}"))?;
+    let mut committed_wanted = pool_wallet_hex.is_some();
+    let share_bits;
+    let committed;
+    loop {
+        let sig = tnet_core::keys::sign(miner_sk, DOM_POOL_HELLO)
+            .map_err(|e| format!("hello sig: {e}"))?;
+        // the wire envelope is {"hello": {pk, sig, ...}} — the pool's
+        // dispatcher reads req["hello"] and answers {"hello": …}; an
+        // unwrapped body falls through every route (smoke-run finding)
+        let mut hello = serde_json::json!({"hello": {
+            "pk": miner_pk_hex, "sig": hexs(&sig)}});
+        if committed_wanted {
+            let fa = pool_wallet_hex.unwrap_or("");
+            let fa_b = tnet_core::tx::hex_to_bytes(fa)
+                .map_err(|e| format!("TN_POOL_WALLET hex: {e}"))?;
+            let mut pre = DOM_POOL_FWD_COMMIT.to_vec();
+            pre.extend_from_slice(miner_pk);
+            pre.extend_from_slice(&fa_b);
+            let fsig = tnet_core::keys::sign(miner_sk, &pre)
+                .map_err(|e| format!("fwd commitment sig: {e}"))?;
+            hello["hello"]["fwd_addr"] = serde_json::Value::String(fa.to_string());
+            hello["hello"]["fwd_sig"] = serde_json::Value::String(hexs(&fsig));
+        }
+        {
+            let mut w = &s;
+            w.write_all(format!("{hello}\n").as_bytes())
+                .map_err(|e| format!("hello send: {e}"))?;
+        }
+        let mut r = std::io::BufReader::new(&s);
+        let mut line = String::new();
+        r.read_line(&mut line).map_err(|e| format!("hello read: {e}"))?;
+        let v: serde_json::Value = serde_json::from_str(line.trim())
+            .map_err(|e| format!("hello decode: {e} (raw={line:?})"))?;
+        let h = v.get("hello").ok_or("missing hello key")?;
+        if h["ok"].as_bool() == Some(true) {
+            share_bits = h["share_bits"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
+            committed = h["committed"].as_bool().unwrap_or(false);
+            break;
+        }
+        let err = h["err"].as_str().unwrap_or("?").to_string();
+        if committed_wanted {
+            eprintln!(
+                "M8NET pool: hello with commitment refused ({err}); retrying without it (solo accounting mode)"
+            );
+            committed_wanted = false;
+            continue;
+        }
+        return Err(format!("hello refused: {err}"));
+    }
+    // 2026-12-10: the hello exchange needs the short read timeout, but the
+    // long-lived session must not inherit it — an idle session is not a dead
+    // one. The inherited 10 s timeout made every miner treat silence as a
+    // lost connection (re-ring every ~10 s, hits landing in the gap dropped).
+    let _ = s.set_read_timeout(None);
+    let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let rt = s.try_clone().map_err(|e| format!("stream clone: {e}"))?;
+    let w = std::sync::Arc::new(std::sync::Mutex::new(s));
+    let up2 = up.clone();
+    let w2 = w.clone();
+    let spot_tx2 = spot_tx.clone();
+    let rx_tx2 = pool_rx_tx.clone();
+    let gpu_busy2 = gpu_busy.clone();
+    std::thread::spawn(move || {
+        let mut r = std::io::BufReader::new(rt);
+        loop {
+            let mut line = String::new();
+            match r.read_line(&mut line) {
+                Ok(0) => {
+                    up2.store(false, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    // no timeout is set after the hello, but a platform may
+                    // still surface a transient one — never treat it as death
+                    continue;
+                }
+                Err(_) => {
+                    up2.store(false, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                Ok(_) => {}
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                continue;
+            };
+            if let Some(sc) = v.get("spotcheck") {
+                let id = sc["id"].as_str().unwrap_or("").to_string();
+                if id.is_empty() {
+                    continue;
+                }
+                // busy: a unit owns the GPU — answer busy NOW (the pool
+                // counts, never punishes); idle: queue for the loop-top
+                // drain, where the answer recomputes the unit bit-exactly
+                if gpu_busy2.load(std::sync::atomic::Ordering::Relaxed) {
+                    pool_write_raw(&w2, &up2, &spotcheck_busy_answer(&id));
+                } else if spot_tx2
+                    .send((
+                        id,
+                        sc["seed"].as_str().unwrap_or("").to_string(),
+                        sc["nonce"].as_u64().unwrap_or(0),
+                        sc["height"].as_u64().unwrap_or(0),
+                        sc["expect_bits"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,
+                    ))
+                    .is_err()
+                {
+                    up2.store(false, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            } else {
+                // share acks / fwd acks / anything new: the loop top owns
+                // them (single consumer, no cross-thread mutable pool state)
+                if rx_tx2.send(v).is_err() {
+                    up2.store(false, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    });
+    Ok(PoolLink {
+        w,
+        share_bits,
+        committed,
+        up,
+    })
+}
+
+/// The node's acct face for one address: (balance, nonce) — the fwd
+/// liquidity mirror and the tx nonce read from the same face the pool uses.
+// ---- E6 RPC TLS (C4/C5): the node-RPC dial face --------------------
+// The miner dials the node RPC plane through the node's OWN transport module
+// (path-included by the generator: `mod tls` in the assembled product) — the
+// same pinned client the faucet and the light client run, no second
+// implementation. Opt-in via TN_NODE_TLS=1; pins via TN_NODE_PIN (comma-
+// separated sha256-cert-DER first-16-hex fingerprints, the Q5 pin form). With
+// TLS off (default) every dial is the historical plaintext connect — the
+// transition window keeps both faces alive until T3.
+
+/// The node-RPC TLS client face, initialized once from the environment at the
+/// first dial (the boot face in main warms it so a misconfig exits in
+/// milliseconds instead of mid-round). Empty pins fall through the Q1 policy
+/// inside client_face: warn-allow on the testnet identity, refuse on mainnet.
+fn node_tls_face() -> &'static Option<std::sync::Arc<rustls::ClientConfig>> {
+    static FACE: std::sync::OnceLock<Option<std::sync::Arc<rustls::ClientConfig>>> =
+        std::sync::OnceLock::new();
+    FACE.get_or_init(|| {
+        match std::env::var("TN_NODE_TLS").unwrap_or_default().as_str() {
+            "" => return None,
+            "1" | "true" => {}
+            other => {
+                eprintln!("M8NET FATAL: TN_NODE_TLS expects unset|1|true, got {other:?}");
+                std::process::exit(2);
+            }
+        }
+        let pins: Vec<String> = std::env::var("TN_NODE_PIN")
+            .unwrap_or_default()
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        // Q1 three-state lives in the transport module (client_face) — the
+        // miner reuses it verbatim rather than re-deciding locally.
+        let face = tls::client_face(&pins, "vidi/test");
+        match face {
+            Ok(f) => {
+                if pins.is_empty() {
+                    eprintln!(
+                        "M8NET warn: TN_NODE_TLS=1 with empty TN_NODE_PIN — dialing unpinned (testnet warn-allow)"
+                    );
+                }
+                println!("M8NET node rpc plane: TLS 1.3 (pins={})", pins.len());
+                Some(f.config)
+            }
+            Err(e) => {
+                eprintln!("M8NET FATAL: TN_NODE_TLS client face refused: {e}");
+                std::process::exit(2);
+            }
+        }
+    })
+}
+
+/// One node-RPC connection: plain TCP with TLS off, pinned TLS 1.3 with the
+/// face on (handshake refusal = a typed Err, never a plaintext fallback).
+/// `connect_timeout = Some(t)` bounds DNS+SYN the way the tip poll's 
+/// lane does; `None` keeps the OS-default connect semantics.
+fn dial_node(
+    node_rpc: &str,
+    connect_timeout: Option<std::time::Duration>,
+) -> Result<NodeLink, String> {
+    let sock = match connect_timeout {
+        None => std::net::TcpStream::connect(node_rpc),
+        Some(t) => {
+            let addr = std::net::ToSocketAddrs::to_socket_addrs(node_rpc)
+                .map_err(|e| format!("resolve: {e}"))
+                .and_then(|mut i| {
+                    i.next()
+                        .ok_or_else(|| "resolve: no address".to_string())
+                })?;
+            std::net::TcpStream::connect_timeout(&addr, t)
+        }
+    }
+    .map_err(|e| e.to_string())?;
+    match node_tls_face() {
+        Some(cfg) => tls::client_handshake(sock, cfg)
+            .map(NodeLink::Tls)
+            .map_err(|e| format!("tls handshake: {e}")),
+        None => Ok(NodeLink::Plain(sock)),
+    }
+}
+
+/// The reader/writer half of one node-RPC connection. `Read`/`Write` are
+/// implemented for the owned link, so a dial site keeps the historical shape:
+/// write the request, move the link into a BufReader for the reply line.
+enum NodeLink {
+    Plain(std::net::TcpStream),
+    // rustls::StreamOwned named at the rustls root (the transport module's own
+    // import of it is private — the public type is identical).
+    Tls(rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>),
+}
+
+impl NodeLink {
+    fn set_read_timeout(&self, d: Option<std::time::Duration>) -> std::io::Result<()> {
+        match self {
+            NodeLink::Plain(s) => s.set_read_timeout(d),
+            NodeLink::Tls(s) => s.sock.set_read_timeout(d),
+        }
+    }
+}
+
+impl std::io::Read for NodeLink {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            NodeLink::Plain(s) => s.read(buf),
+            NodeLink::Tls(s) => std::io::Read::read(s, buf),
+        }
+    }
+}
+
+impl std::io::Write for NodeLink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            NodeLink::Plain(s) => s.write(buf),
+            NodeLink::Tls(s) => std::io::Write::write(s, buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            NodeLink::Plain(s) => s.flush(),
+            NodeLink::Tls(s) => std::io::Write::flush(s),
+        }
+    }
+}
+
+fn node_acct_face(node_rpc: &str, addr_hex66: &str) -> Option<(u64, u64)> {
+    use std::io::{BufRead as _, Write as _};
+    let mut link = dial_node(node_rpc, None).ok()?;
+    link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+    link.write_all(format!("{{\"acct\":{{\"a\":\"{addr_hex66}\"}}}}\n").as_bytes())
+        .ok()?;
+    let mut r = std::io::BufReader::new(link);
+    let mut line = String::new();
+    r.read_line(&mut line).ok()?;
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let a = v.get("acct")?;
+    Some((
+        a["balance"].as_u64().unwrap_or(0),
+        a["nonce"].as_u64().unwrap_or(0),
+    ))
+}
+
+/// The node's status face (fee schedule) — ONE source for fwd pricing, the
+/// same request the pool's payout batch and the sdk examples use.
+fn node_status_face(node_rpc: &str) -> Option<serde_json::Value> {
+    use std::io::{BufRead as _, Write as _};
+    let mut link = dial_node(node_rpc, None).ok()?;
+    link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+    link.write_all(b"{\"status\":null}\n").ok()?;
+    let mut r = std::io::BufReader::new(link);
+    let mut line = String::new();
+    r.read_line(&mut line).ok()?;
+    serde_json::from_str(line.trim()).ok()
+}
+
+/// Build + submit the forwarding transfer (the pool's own payout recipe:
+/// the sdk's ONE builder face — batch_v03 probe → fee_from_status pricing
+/// → batch_v03_with_fee re-sign; the fee is preimage input). The amount is
+/// exactly the round's 70% miner coinbase minus the priced fee (pin 5),
+/// and a fee that reaches the margin refuses: below-the-floor money helps
+/// nobody — it would die on the pool's floor check anyway.
+fn fwd_build_and_submit(
+    node_rpc: &str,
+    miner_sk: &[u8],
+    miner_pk: &[u8],
+    coinbase_miner_share: u64,
+    acct_nonce: u64,
+) -> Result<(String, u64), String> {
+    use std::io::{BufRead as _, Write as _};
+    let pool_wallet_hex = std::env::var("TN_POOL_WALLET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "TN_POOL_WALLET unset".to_string())?;
+    let fa_b = tnet_core::tx::hex_to_bytes(&pool_wallet_hex)
+        .map_err(|e| format!("TN_POOL_WALLET hex: {e}"))?;
+    let to33: [u8; 33] = fa_b
+        .try_into()
+        .map_err(|_| "TN_POOL_WALLET not 33 bytes".to_string())?;
+    let status = node_status_face(node_rpc).ok_or_else(|| "status unreachable".to_string())?;
+    let ops0 = [vidi_sdk::BatchOp::Send {
+        to: to33,
+        amount: coinbase_miner_share,
+    }];
+    let mut probe = vidi_sdk::TxBuilder::batch_v03(miner_sk, miner_pk, &ops0, acct_nonce, None)
+        .map_err(|e| e.to_string())?;
+    let fee = vidi_sdk::TxBuilder::fee_from_status(&status, &mut probe, 2)
+        .map_err(|e| e.to_string())?;
+    let amount = fwd_amount_for(coinbase_miner_share, fee).ok_or_else(|| {
+        format!("fee {fee} >= margin {FWD_FEE_MARGIN} — refusing to forward below the pool floor")
+    })?;
+    if amount == 0 {
+        return Err("forward amount rounds to zero — refusing".into());
+    }
+    let ops = [vidi_sdk::BatchOp::Send { to: to33, amount }];
+    let tx = vidi_sdk::TxBuilder::batch_v03_with_fee(miner_sk, miner_pk, &ops, fee, acct_nonce, None)
+        .map_err(|e| e.to_string())?;
+    let face = tnet_core::v03::encode_tx_v03(&tx).map_err(|e| e.to_string())?;
+    // submit (the pool's submit_payout face: a duplicate ack is success —
+    // the tx is already on chain, which is all the forward needs)
+    let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+    link.set_read_timeout(Some(std::time::Duration::from_secs(15)))
+        .map_err(|e| format!("timeout: {e}"))?;
+    link.write_all(format!("{{\"submit\":{{\"tx\":\"{}\"}}}}\n", hexs(&face)).as_bytes())
+        .map_err(|e| format!("send: {e}"))?;
+    let mut r = std::io::BufReader::new(link);
+    let mut line = String::new();
+    r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e}"))?;
+    let err = v["err"].as_str().unwrap_or("");
+    // "already pooled" = our own earlier attempt is in flight (the
+    // sender+nonce twin is ours by construction, and the rebuild above is
+    // deterministic, so the id below matches the pooled tx byte for byte) —
+    // an in-flight success face: report it, don't strike (smoke run 4: both
+    // "failed" forwards actually mined, h=3/h=4 txs=1).
+    if !v["ok"].as_bool().unwrap_or(false)
+        && !err.starts_with("duplicate")
+        && !err.contains("already pooled")
+    {
+        return Err(if err.is_empty() {
+            "submit failed".into()
+        } else {
+            err.to_string()
+        });
+    }
+    let id = tnet_core::v03::tx_id_v03(&tx).map_err(|e| e.to_string())?;
+    Ok((tnet_core::v03::hash_str(&id), amount))
+}
+
+fn hexs(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// 34u-2b-ii: parse the template's vouch echo — wire hex faces to decoded
+/// vouches, paired with their hex (the miner asserts face-for-face on
+/// re-encode). DEFAULT EMPTY: a pre-vouch template carries no field and the
+/// miner mines an empty vouch body, byte-compatible with old nodes in both
+/// directions. Fail-closed: any malformed entry fails the whole round —
+/// never a silently half-populated body.
+fn vouches_of_template(
+    t: &serde_json::Value,
+) -> Result<(Vec<tnet_core::v03::VouchV03>, Vec<String>), String> {
+    let mut vouches = Vec::new();
+    let mut hex = Vec::new();
+    if let Some(arr) = t["vouches_echo"].as_array() {
+        for x in arr {
+            let h = x
+                .as_str()
+                .ok_or("vouches_echo entry")?
+                .to_string();
+            let b = tnet_core::tx::hex_to_bytes(&h).map_err(|e| format!("vouch hex: {e}"))?;
+            vouches.push(tnet_core::v03::decode_vouch_v03(&b)?);
+            hex.push(h);
+        }
+    }
+    Ok((vouches, hex))
+}
+
+/// One hit submission with the V2-2 heartbeat-aware read loop. Returns the
+/// hitr answer, or Err on transport failure (connect / send / quiet deadline /
+/// EOF). Progress lines ({"hitp":...}) re-arm the quiet deadline.
+fn hit_submit_once(
+    node_rpc: &str,
+    req: &serde_json::Value,
+    quiet_secs: u64,
+) -> Result<serde_json::Value, String> {
+    use std::io::{BufRead, Write as _};
+    let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+    link.set_read_timeout(Some(std::time::Duration::from_secs(quiet_secs)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    link.write_all(format!("{req}\n").as_bytes())
+        .map_err(|e| format!("send: {e}"))?;
+    let mut r = std::io::BufReader::new(link);
+    loop {
+        let mut line = String::new();
+        let n = r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+        if n == 0 {
+            return Err(format!(
+                "connection closed without hitr (quiet window {quiet_secs}s class)"
+            ));
+        }
+        let v: serde_json::Value = match serde_json::from_str(line.trim()) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if v.get("hitr").is_some() {
+            return Ok(v);
+        }
+        if v.get("hitp").is_some() {
+            // ordering progress (V2-2): verifying — re-arm the wait
+            eprintln!("M8NET hit: ordering progress {}", line.trim());
+            r.get_ref()
+                .set_read_timeout(Some(std::time::Duration::from_secs(quiet_secs)))
+                .map_err(|e| format!("re-arm read timeout: {e}"))?;
+            continue;
+        }
+    }
+}
+
+/// True when the node's current tip hash equals `hash_hex` (V2-1 recovered-hit
+/// detection after a resubmit race; any probe error reads as false).
+fn tip_hash_is(node_rpc: &str, hash_hex: &str) -> bool {
+    (|| -> Result<bool, String> {
+        use std::io::{BufRead, Write as _};
+        let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+        link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        link.write_all(b"{\"tip\":null}\n").map_err(|e| e.to_string())?;
+        let mut r = std::io::BufReader::new(link);
+        let mut line = String::new();
+        r.read_line(&mut line).map_err(|e| e.to_string())?;
+        let v: serde_json::Value = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
+        Ok(v["tip"]["hash"]
+            .as_str()
+            .map(|h| h == hash_hex)
+            .unwrap_or(false))
+    })()
+    .unwrap_or(false)
+}
+
+// (ruling #10): the tip hash is NODE-CONTROLLED input — a malformed
+// (odd-length, non-hex, wrong-size) answer used to panic the miner at three
+// points below (slice, radix decode, copy_from_slice). All three now die
+// typed and loud instead; the honest path is byte-identical.
+fn prev_hex_bytes(s: &str) -> Vec<u8> {
+    if !s.len().is_multiple_of(2) {
+        eprintln!("M8NET FATAL: tip hash hex has odd length {}", s.len());
+        std::process::exit(1);
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&s[i..i + 2], 16).unwrap_or_else(|e| {
+                eprintln!("M8NET FATAL: tip hash hex decode failed at byte {i}: {e}");
+                std::process::exit(1);
+            })
+        })
+        .collect()
+}
+
+/// Tip-hash hex -> the 32B prev a v0.3 header carries.
+fn prev32(s: &str) -> [u8; 32] {
+    let v = prev_hex_bytes(s);
+    let mut a = [0u8; 32];
+    if v.len() != 32 {
+        eprintln!("M8NET FATAL: tip hash hex is {} bytes, want 32", v.len());
+        std::process::exit(1);
+    }
+    a.copy_from_slice(&v);
+    a
+}
+
+// ---- C3/C4: mined-block memory (seal candidates) -------------------------
+// Persisted so a restart does not lose "which blocks I mined": the seal
+// needs (height, header hash) pairs, and re-sealing a covered range is a
+// DoubleSeal SLASH (the miner's whole stake), so the sealed frontier is
+// written BEFORE a seal is ever submitted — an honest under-count costs
+// escrow that burns after the window (recoverable nothing, slash nothing);
+// an over-count costs everything. The node's seal validation is the
+// authority: a refusal means our memory disagrees with the chain, and the
+// memory is cleared and rebuilt honestly.
+
+fn load_mined_log(path: &std::path::Path) -> Vec<(u64, String)> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for (i, line) in content.lines().enumerate() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(l)
+            .unwrap_or_else(|e| panic!("mined log {} line {} corrupt: {e} — refusing to mine on damaged seal memory", path.display(), i + 1));
+        let h = v["h"].as_u64().unwrap_or_else(|| panic!("mined log {} line {} missing h", path.display(), i + 1));
+        let hash = v["hash"].as_str().unwrap_or_else(|| panic!("mined log {} line {} missing hash", path.display(), i + 1)).to_string();
+        if v["sealed"].as_bool().unwrap_or(false) {
+            continue; // covered by a landed seal: not a candidate any more
+        }
+        out.push((h, hash));
+    }
+    out
+}
+
+fn append_mined_log(path: &std::path::Path, h: u64, hash_hex: &str) {
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("mined log open for append");
+    writeln!(f, "{{\"h\":{h},\"hash\":\"{hash_hex}\",\"sealed\":false}}")
+        .expect("mined log append");
+    f.sync_all().expect("mined log fsync");
+}
+
+fn rewrite_mined_log(path: &std::path::Path, mined: &[(u64, String)]) {
+    use std::io::Write as _;
+    let mut out = String::new();
+    for (h, hash_hex) in mined {
+        out.push_str(&format!("{{\"h\":{h},\"hash\":\"{hash_hex}\",\"sealed\":false}}\n"));
+    }
+    // Atomic replace (batch 33f, 32f F3): the old truncate-in-place rewrite
+    // had a crash window that left a torn log — and a torn log makes the next
+    // boot panic ("refusing to mine on damaged seal memory"), i.e. the miner
+    // sits down until a human repairs the file. tmp + fsync + rename (the
+    // house atomic-replace idiom) closes that window; the line format is
+    // byte-identical, so old readers see exactly what they always saw.
+    let tmp = path.with_extension("jsonl.tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .expect("mined log tmp open for rewrite");
+    f.write_all(out.as_bytes()).expect("mined log tmp rewrite");
+    f.sync_all().expect("mined log tmp rewrite fsync");
+    drop(f);
+    std::fs::rename(&tmp, path).expect("mined log tmp rename");
+}
+
+/// Build the seal hex for the oldest unsealed run (cap SEAL_RUN_MAX per
+/// seal). count = the leaves actually covering OWN blocks — never the
+/// interval length. The seal bytes are stable (it covers past blocks), so
+/// the caller caches them until a seals>=1 acceptance lands.
+fn build_seal_hex_range(
+    mined: &[(u64, String)],
+    miner_addr: &[u8; 33],
+    miner_sk: &[u8],
+    miner_pk: &[u8],
+    first: u64,
+    last: u64,
+) -> Result<(Vec<String>, u64), String> {
+    if mined.is_empty() {
+        return Err("no mined blocks".into());
+    }
+    let last = mined.last().unwrap().0.min(last);
+    let mut leaves = Vec::new();
+    let mut actual_last = last;
+    let mut prev_mh = 0u64;
+    for (mh, hash_hex) in mined {
+        if *mh > actual_last {
+            break;
+        }
+        if *mh < first {
+            continue;
+        }
+        if leaves.len() as u64 >= tnet_core::v03::SEAL_RUN_MAX {
+            // C3: the doc always claimed a SEAL_RUN_MAX cap but the code never
+            // clamped — >32 own blocks in range built a seal the chain rejects
+            // for sure (count gate). Keep the OLDEST 32 (escrow burns by age,
+            // so oldest-first is also the economically right order); the
+            // remainder stays in `mined` and the trigger seals it next round.
+            eprintln!(
+                "M8NET seal: range [{first}..={last}] exceeds SEAL_RUN_MAX; clamping to 32 leaves (oldest-first), remainder waits for the next trigger"
+            );
+            actual_last = prev_mh;
+            break;
+        }
+        let mut hb = [0u8; 32];
+        for i in 0..32 {
+            hb[i] = u8::from_str_radix(&hash_hex[i * 2..i * 2 + 2], 16)
+                .map_err(|e| format!("mined hash hex: {e}"))?;
+        }
+        leaves.push(tnet_core::v03::seal_leaf(*mh, &hb));
+        prev_mh = *mh;
+    }
+    if leaves.is_empty() {
+        return Err(format!("no own-mined blocks in [{first}..={last}]"));
+    }
+    let mut seal = tnet_core::v03::SealV03 {
+        carries_pk: true,
+        miner: *miner_addr,
+        first_height: first,
+        last_height: actual_last,
+        count: leaves.len() as u32,
+        block_root: tnet_core::v03::merkle_root(&leaves),
+        pk: Some(miner_pk.to_vec()),
+        sig: Vec::new(),
+    };
+    tnet_core::v03::sign_seal(miner_sk, miner_pk, &mut seal)?;
+    Ok((
+        vec![hexs(&tnet_core::v03::encode_seal_v03(&seal)?)],
+        actual_last,
+    ))
+}
+
+/// Merge one page of chain-known mined (height, hash) pairs into the
+/// seal-candidate workset. `mined` must be sorted by height (the caller
+/// sorts). Cache-tracked entries keep their candidate status and are
+/// hash-corrected to the chain when they disagree (jsonl flag semantics
+/// unchanged). Cache-missing entries are sealed history: the chain proves
+/// the block was mined by us, but this miner has no record of whether a
+/// landed seal already covers it, so it is NEVER inserted — memory loss
+/// must never lead to re-sealing history. That is the exact mechanism of
+/// the 2026-11-18 DoubleSeal self-slash incident (~194 tVIDI): chain
+/// entries rebuilt as unsealed candidates, oldest-first selection re-sealed
+/// already-covered ranges, four seals slashed under §4.3. Fail-closed
+/// direction (per the seal-memory authority order): an honest under-count
+/// only forgoes escrow that burns recoverably after the window; an
+/// over-count costs the whole stake. Returns (excluded, corrected).
+fn merge_chain_pairs(
+    mined: &mut [(u64, String)],
+    pairs: &[serde_json::Value],
+    corrected: &mut usize,
+    excluded: &mut usize,
+) -> Result<(), String> {
+    for p in pairs {
+        let h = p[0].as_u64().ok_or("pair: no height")?;
+        let hash = p[1].as_str().ok_or("pair: no hash")?.to_string();
+        match mined.binary_search_by(|(mh, _)| mh.cmp(&h)) {
+            Ok(i) => {
+                if mined[i].1 != hash {
+                    mined[i].1 = hash;
+                    *corrected += 1;
+                }
+            }
+            Err(_) => {
+                // chain-known, cache-missing = sealed history: counted, but
+                // NOT added to the workset (DoubleSeal fix, 2026-11-18)
+                *excluded += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// C4: chain-authoritative seal-memory reconciliation. The chain decides
+/// "which blocks are known mined by us"; the jsonl is the only source of
+/// seal WORKSET entries. Pages {"mine":{miner,from,to}} over [1..=tip] and
+/// reconciles `mined` with the chain's word: cache hash mismatches are
+/// corrected to the chain; cache-missing heights are counted (excluded)
+/// but never inserted (see merge_chain_pairs — DoubleSeal fix). Returns
+/// (known_missing, corrected, pruned).
+/// P1: after the merge, cache entries at heights the chain does NOT
+/// confirm as mined by us are pruned as duplicate-era ghosts — unlanded
+/// candidates the pre-832906d pool answered ok:true to. Pruning is the
+/// under-count direction (an honest under-count only forgoes escrow that
+/// burns recoverably after the window; an over-count poisons seals — the
+/// 2026-11-18 doctrine, same fail-closed side).
+fn rebuild_mined_from_chain(
+    node_rpc: &str,
+    miner_addr: &[u8; 33],
+    mined: &mut Vec<(u64, String)>,
+) -> Result<(usize, usize, usize), String> {
+    let q = |msg: &str| -> Result<serde_json::Value, String> {
+        use std::io::{BufRead as _, Write as _};
+        let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+        link.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .map_err(|e| format!("set_read_timeout: {e}"))?;
+        link.write_all(format!("{msg}\n").as_bytes())
+            .map_err(|e| format!("send: {e}"))?;
+        let mut r = std::io::BufReader::new(link);
+        let mut line = String::new();
+        r.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+        serde_json::from_str::<serde_json::Value>(line.trim())
+            .map_err(|e| format!("decode: {e} (raw={line:?})"))
+    };
+    let tip = q("{\"tip\":null}")?["tip"]["height"]
+        .as_u64()
+        .ok_or("tip: no height")?;
+    mined.sort_by_key(|(mh, _)| *mh);
+    let mut corrected = 0usize;
+    let mut excluded = 0usize;
+    let mut confirmed: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    let mut from = 1u64;
+    while from <= tip {
+        let to = (from + 255).min(tip);
+        let req = serde_json::json!({"mine": {"miner": hexs(miner_addr), "from": from, "to": to}});
+        let resp = q(&req.to_string())?;
+        let pairs = resp["mine"]["pairs"]
+            .as_array()
+            .ok_or_else(|| format!("mine: no pairs in {resp}"))?;
+        for p in pairs {
+            if let (Some(h), Some(hash)) = (p[0].as_u64(), p[1].as_str()) {
+                confirmed.insert(h, hash.to_string());
+            }
+        }
+        merge_chain_pairs(mined, pairs, &mut corrected, &mut excluded)?;
+        from = to + 1;
+    }
+    // P1: the prune pass — a workset entry at a height the chain
+    // does not confirm for this miner is a ghost (it poisons the seal
+    // aggregation: "claimed N but chain shows M" / the circularity guard).
+    let before = mined.len();
+    mined.retain(|(mh, _)| confirmed.contains_key(mh));
+    let pruned = before - mined.len();
+    if pruned > 0 {
+        eprintln!(
+            "M8NET seal memory reconcile: pruned {pruned} ghost entry(ies)              (chain-unconfirmed heights — duplicate-era candidates)"
+        );
+    }
+    Ok((excluded, corrected, pruned))
+}
+
+fn hexb_v(s: &str) -> Vec<u8> {
+    prev_hex_bytes(s)
+}
+
+#[cfg(test)]
+mod seal_memory_tests {
+    // Probe for the 2026-11-18 DoubleSeal self-slash fix: chain-known mined
+    // entries that the jsonl cache does not track must stay OUT of the seal
+    // workset (the workset is exactly what build_seal_hex_range consumes,
+    // oldest-first), while cache-tracked entries keep their candidate status.
+    use super::*;
+
+    fn hex64(b: u8) -> String {
+        format!("{:02x}", b).repeat(32)
+    }
+
+    fn pair(h: u64, b: u8) -> serde_json::Value {
+        serde_json::json!([h, hex64(b)])
+    }
+
+    #[test]
+    fn chain_only_entries_are_excluded_from_the_workset() {
+        // cache tracks 10 and 30 (entries this miner tracked while active);
+        // the chain also knows 5 and 20 — sealed history from before the
+        // miner's tracking (e.g. a restart after cache loss / prune).
+        let mut mined = vec![(10u64, hex64(0xaa)), (30u64, hex64(0xbb))];
+        let pairs = vec![pair(5, 0x01), pair(10, 0xaa), pair(20, 0x02), pair(30, 0xbb)];
+        let mut corrected = 0usize;
+        let mut excluded = 0usize;
+        mined.sort_by_key(|(mh, _)| *mh);
+        merge_chain_pairs(&mut mined, &pairs, &mut corrected, &mut excluded).unwrap();
+        assert_eq!(
+            mined,
+            vec![(10u64, hex64(0xaa)), (30u64, hex64(0xbb))],
+            "chain-only entries must NOT enter the seal workset (DoubleSeal fix)"
+        );
+        assert_eq!(excluded, 2, "both cache-missing chain entries counted as excluded");
+        assert_eq!(corrected, 0);
+    }
+
+    #[test]
+    fn cache_tracked_entries_keep_candidate_status_and_get_corrected() {
+        let mut mined = vec![(10u64, hex64(0xaa)), (30u64, hex64(0xbb))];
+        // 10 agrees, 30 disagrees (stale cache hash) -> corrected in place;
+        // 40 is cache-missing -> excluded.
+        let pairs = vec![pair(10, 0xaa), pair(30, 0xcc), pair(40, 0x04)];
+        let mut corrected = 0usize;
+        let mut excluded = 0usize;
+        mined.sort_by_key(|(mh, _)| *mh);
+        merge_chain_pairs(&mut mined, &pairs, &mut corrected, &mut excluded).unwrap();
+        assert_eq!(mined, vec![(10u64, hex64(0xaa)), (30u64, hex64(0xcc))]);
+        assert_eq!(corrected, 1);
+        assert_eq!(excluded, 1);
+    }
+
+    #[test]
+    fn oldest_unsealed_selection_only_sees_tracked_entries() {
+        // Incident shape: history [5, 20] sealed on chain, active tracking
+        // [10, 30]. The rebuild must leave the oldest workset entry at 10,
+        // so a seal built oldest-first starts at 10 — never at 5.
+        let mut mined = vec![(10u64, hex64(0xaa)), (30u64, hex64(0xbb))];
+        let pairs = vec![pair(5, 0x01), pair(20, 0x02)];
+        let mut corrected = 0usize;
+        let mut excluded = 0usize;
+        mined.sort_by_key(|(mh, _)| *mh);
+        merge_chain_pairs(&mut mined, &pairs, &mut corrected, &mut excluded).unwrap();
+        assert_eq!(mined.first().unwrap().0, 10, "oldest seal candidate must be a tracked entry");
+        assert_eq!(excluded, 2);
+    }
+}
+
+/// Batch 33f (32f F3): the atomic rewrite must keep the line format
+#[cfg(test)]
+mod fwd_serialization_tests {
+    use super::*;
+
+    #[test]
+    fn funding_payments_serialize_behind_the_in_flight_tx() {
+        assert!(fwd_may_send(None), "an idle queue may pay the next round");
+        assert!(
+            !fwd_may_send(Some(199)),
+            "a second payment waits for the first to confirm"
+        );
+    }
+
+    /// The root cause of the phantom second payment: the same nonce and
+    /// payload produce the same tx id (deterministic ML-DSA-87 signature),
+    /// so a second round's payment before the first confirms is not a second
+    /// funding at all.
+    #[test]
+    fn same_nonce_and_payload_is_the_same_transaction() {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x42u8; 32]);
+        let ops = vec![vidi_sdk::BatchOp::Send {
+            to: tnet_core::v03::addr_bytes_of_pk(&pk),
+            amount: 35,
+        }];
+        let t1 = vidi_sdk::TxBuilder::batch_v03(&sk, &pk, &ops, 7, None).expect("tx");
+        let t2 = vidi_sdk::TxBuilder::batch_v03(&sk, &pk, &ops, 7, None).expect("tx");
+        assert_eq!(
+            tnet_core::v03::tx_id_v03(&t1).unwrap(),
+            tnet_core::v03::tx_id_v03(&t2).unwrap(),
+            "same nonce + payload must be one tx id"
+        );
+    }
+}
+
+/// Batch 33f (32f F3): the atomic rewrite must keep the line format
+/// byte-identical (old readers / manual inspection) and leave no tmp residue.
+#[cfg(test)]
+mod mined_log_tests {
+    use super::*;
+
+    #[test]
+    fn rewrite_mined_log_is_atomic_and_format_stable() {
+        let dir = std::env::temp_dir().join(format!(
+            "vidi_mined_rewrite_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("mined_blocks.jsonl");
+        let _ = std::fs::remove_file(&path);
+
+        let mined = [
+            (1u64, "aa".to_string()),
+            (2u64, "bb".to_string()),
+            (7u64, "cc".to_string()),
+        ];
+        rewrite_mined_log(&path, &mined);
+
+        // byte-identical line format (pre-33f truncate-rewrite wrote the same)
+        let got = std::fs::read_to_string(&path).expect("read back");
+        let expected = "{\"h\":1,\"hash\":\"aa\",\"sealed\":false}\n\
+                        {\"h\":2,\"hash\":\"bb\",\"sealed\":false}\n\
+                        {\"h\":7,\"hash\":\"cc\",\"sealed\":false}\n";
+        assert_eq!(got, expected, "rewrite line format must stay byte-identical");
+
+        // atomic replace: no tmp residue after a completed rewrite
+        assert!(
+            !path.with_extension("jsonl.tmp").exists(),
+            "no tmp residue allowed after rewrite"
+        );
+
+        // the ONLINE path always renames OVER an existing file (Windows
+        // MoveFileExW REPLACE_EXISTING, which fails if another handle holds
+        // the target): rewrite again with different content and pin that the
+        // replace fully succeeds and stays clean
+        rewrite_mined_log(
+            &path,
+            &[(9u64, "dd".to_string()), (11u64, "ee".to_string())],
+        );
+        let got2 = std::fs::read_to_string(&path).expect("read back after overwrite");
+        let expected2 = "{\"h\":9,\"hash\":\"dd\",\"sealed\":false}\n\
+                         {\"h\":11,\"hash\":\"ee\",\"sealed\":false}\n";
+        assert_eq!(
+            got2, expected2,
+            "second rewrite must fully replace the existing file's content"
+        );
+        assert!(
+            !path.with_extension("jsonl.tmp").exists(),
+            "no tmp residue after an overwrite rewrite"
+        );
+
+        // compaction-to-empty semantics kept (seal-refused drop path relies on it)
+        rewrite_mined_log(&path, &[]);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "",
+            "empty rewrite must produce an empty file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod vouch_echo_tests {
+    use super::*;
+
+    /// 34u-2b-ii: the miner's vouches_echo parse — a real signed face round
+    /// trips (decode + hex passthrough), a MISSING field is an empty body
+    /// (byte-compatible with pre-vouch templates), and any malformed entry
+    /// fails the round fail-closed.
+    #[test]
+    fn vouches_of_template_parses_defaults_and_refuses() {
+        // a real signed vouch face (ML-DSA-87 keypair, DOMAIN_VOUCH message)
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x5Au8; 32]);
+        let mut v = tnet_core::v03::VouchV03 {
+            signer: tnet_core::v03::addr_bytes_of_pk(&pk),
+            block_hash: [7; 32],
+            sig: vec![],
+        };
+        tnet_core::v03::sign_vouch(&sk, &pk, &mut v).expect("vouch sign");
+        let face_hex = hexs(&tnet_core::v03::encode_vouch_v03(&v).expect("encode"));
+
+        // one valid entry: decodes, hex passthrough intact
+        let t = serde_json::json!({"vouches_echo": [face_hex.as_str()]});
+        let (vouches, hex) = vouches_of_template(&t).expect("parse");
+        assert_eq!(vouches.len(), 1);
+        assert_eq!(vouches[0], v, "decoded vouch matches the signed original");
+        assert_eq!(hex, vec![face_hex.clone()]);
+
+        // missing field (pre-vouch template): empty, no error
+        let (vouches, hex) = vouches_of_template(&serde_json::json!({})).expect("parse");
+        assert!(vouches.is_empty() && hex.is_empty(), "missing field == empty body");
+
+        // explicit empty array: same
+        let (vouches, hex) =
+            vouches_of_template(&serde_json::json!({"vouches_echo": []})).expect("parse");
+        assert!(vouches.is_empty() && hex.is_empty());
+
+        // malformed entry (bad hex): fail-closed for the round
+        assert!(vouches_of_template(&serde_json::json!({"vouches_echo": ["zz"]})).is_err());
+        // right length, wrong shape (truncated face): fail-closed
+        let short = &face_hex[..face_hex.len() - 2];
+        assert!(
+            vouches_of_template(&serde_json::json!({"vouches_echo": [short]})).is_err(),
+            "a truncated face must fail the round"
+        );
+        // a non-string entry: fail-closed
+        assert!(vouches_of_template(&serde_json::json!({"vouches_echo": [1]})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod bits_fix_tests {
+    use super::{classify_attempt, interim_path_allowed, require_template_bits};
+
+    // S2-a pin 1: the sentinel holds the protocol domain — and, regression
+    // pin, deliberately NOT a fake ">= START_BITS" monotonicity: bits 1-3
+    // are legitimate retargeted difficulty (lib.rs clamps at BITS_MIN=2 in
+    // v1, at 1 in v2) and must mine, not panic. The frozen-constant asserts
+    // anchor the domain arithmetic to genesis facts; if the protocol ever
+    // re-bases them, this test is the tripwire.
+    #[test]
+    fn template_bits_sentinel_holds_the_protocol_domain_not_a_monotonicity_myth() {
+        assert_eq!(tnet_core::START_BITS, 4);
+        assert_eq!(tnet_core::BITS_MIN, 2);
+        assert_eq!(tnet_core::BITS_MAX, 24);
+        assert_eq!(tnet_core::EPOCH2_BLOCKS, 30);
+        for b in [1u8, 2, 3, 4, 12, 24] {
+            assert_eq!(require_template_bits(b), b, "bits {b} is protocol-legal");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "outside the protocol domain")]
+    fn template_bits_zero_is_refused() {
+        require_template_bits(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside the protocol domain")]
+    fn template_bits_above_the_ceiling_is_refused() {
+        require_template_bits(25);
+    }
+
+    // S2-a pin 8: the interim window is tip < EPOCH2_BLOCKS minus the
+    // state_root heights (h % 50 == 0); h=30 itself — the ruling's strict
+    // bound — and every %50 height refuse.
+    #[test]
+    fn interim_window_is_epoch1_strict() {
+        assert!(interim_path_allowed(1));
+        assert!(interim_path_allowed(29));
+        assert!(
+            !interim_path_allowed(30),
+            "h=30 is past the strict tip < EPOCH2_BLOCKS bound"
+        );
+        assert!(!interim_path_allowed(31));
+        assert!(!interim_path_allowed(50), "state_root height needs a template");
+        assert!(!interim_path_allowed(100));
+    }
+
+    // Discriminator (dual-pin skeleton): a share-level digest credits a share
+    // and never a hit; a hit-level digest is both (the share rides the hit
+    // — mined blocks still count as window work); the hostile clamp pins
+    // the share test into [1, tbits]; solo (None) never produces a share.
+    #[test]
+    fn share_hit_discriminator_separates_the_two_targets() {
+        // 0x1f… = 3 leading zero bits
+        let three = "1fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        // 0x0f… = 4 leading zero bits
+        let four = "0fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        // 0xff… = 0 leading zero bits
+        let none = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+        // share-level (3 ≥ 2) but below the hit test (3 < 4): a share, and
+        // the hit path must stay silent — no assemble, no submit
+        assert_eq!(classify_attempt(three, 4, Some(2)), (false, true));
+        // hit-level digest: both targets met
+        assert_eq!(classify_attempt(four, 4, Some(4)), (true, true));
+        // hostile pool pushes the share test above tbits (9 > 4): clamped
+        // down — the share test follows the hit difficulty, not the pool's
+        // number (hit-level work cannot be hidden inside mere shares)
+        assert_eq!(classify_attempt(four, 4, Some(9)), (true, true));
+        // hostile pool pushes the share test to 0: clamped to 1 — a digest
+        // with no leading zeros is NOT a share (no flood valve)
+        assert_eq!(classify_attempt(none, 4, Some(0)), (false, false));
+        // solo: no share target exists; the hit test acts alone — exactly
+        // the pre-pool loop
+        assert_eq!(classify_attempt(four, 4, None), (true, false));
+        assert_eq!(classify_attempt(three, 4, None), (false, false));
+    }
+
+    // Fix ① regression anchor, expressed on the pure face: the difficulty
+    // argument flows from the assembled template (params.bits), so a
+    // retargeted 12-bit template tests at 12 — the old START_BITS constant
+    // would have passed this digest and the node would have rejected it.
+    #[test]
+    fn retargeted_template_tests_at_its_own_bits() {
+        // 8 leading zero bits: passes bits<=8, fails bits=12
+        let eight = "00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        assert!(!classify_attempt(eight, 12, None).0);
+        assert!(classify_attempt(eight, 8, None).0);
+        assert!(classify_attempt(eight, 4, None).0);
+    }
+}
+
+// ---- S2-b pins (loop-side core faces; pin 10 = the live GPU smoke, its
+// evidence archived in the tech-verification logs) ---------------------------
+mod pool_client_pins {
+    // the plain (non-test) build strips the #[test] bodies before
+    // resolution, so this glob looks unused to the plain-face lint; the test
+    // face resolves its super items through it (deleting it breaks the
+    // cargo-test compile with E0425 on the pin helpers).
+    #[allow(unused_imports)]
+    use super::*;
+
+    /// Pin 5 (miner side, dispatcher pin): the margin is frozen at the
+    /// pool's POOL_FWD_FEE_ALLOWANCE default (the pool bin pins the same
+    /// literal — one value on both sides), the amount identity is exact
+    /// (the round's 70% coinbase minus the priced fee), and a fee reaching
+    /// the margin refuses: forwarding below the pool floor is dead money.
+    #[test]
+    fn fwd_margin_matches_the_pool_allowance_and_the_amount_identity_holds() {
+        assert_eq!(FWD_FEE_MARGIN, 2_000_000);
+        assert_eq!(fwd_amount_for(1_000_000_000, 25_000), Some(999_975_000));
+        assert_eq!(fwd_amount_for(1_000_000_000, FWD_FEE_MARGIN), None);
+        assert_eq!(fwd_amount_for(1_000_000_000, FWD_FEE_MARGIN + 1), None);
+        let expected = 50_000_000u64;
+        let fee = 25_000u64;
+        let amount = fwd_amount_for(expected, fee).unwrap();
+        assert_eq!(amount + fee, expected);
+        assert!(amount >= expected - FWD_FEE_MARGIN);
+    }
+
+    /// Pin 3: the spotcheck preimage byte order is the pool bin's
+    /// route_spotcheck, verbatim (DOM ‖ id ‖ seed ‖ nonce_le ‖ height_le ‖
+    /// toks ‖ logits) — a real signature binds exactly this byte string,
+    /// and any single flipped byte breaks verification.
+    #[test]
+    fn spotcheck_preimage_is_the_pool_order_and_a_signature_binds_it() {
+        let p = spotcheck_preimage("ab12cd34", "aa01", 7, 42, "[1,2,3]", "d4c0");
+        let dom = b"vidi/pool/v0.4/spotcheck";
+        assert_eq!(&p[..dom.len()], &dom[..]);
+        let rest = &p[dom.len()..];
+        let mut off = 0usize;
+        assert_eq!(&rest[off..off + 8], &b"ab12cd34"[..]);
+        off += 8;
+        assert_eq!(&rest[off..off + 4], &b"aa01"[..]);
+        off += 4;
+        assert_eq!(&rest[off..off + 8], &7u64.to_le_bytes()[..]);
+        off += 8;
+        assert_eq!(&rest[off..off + 8], &42u64.to_le_bytes()[..]);
+        off += 8;
+        assert_eq!(&rest[off..], &b"[1,2,3]d4c0"[..]);
+        let seed32 = [0x5au8; 32];
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&seed32);
+        let sig = tnet_core::keys::sign(&sk, &p).unwrap();
+        assert!(tnet_core::keys::verify(&pk, &p, &sig));
+        let mut bad = p.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0x01;
+        assert!(!tnet_core::keys::verify(&pk, &bad, &sig));
+    }
+
+    /// Pin 4: the busy answer is the exact shape the pool's route_spotcheck
+    /// reads (`sc["err"] == "busy"` — counted, never punished).
+    #[test]
+    fn busy_answer_is_what_the_pool_route_reads() {
+        let v: serde_json::Value = serde_json::from_str(&spotcheck_busy_answer("zz9")).unwrap();
+        assert_eq!(v["spotcheck"]["err"].as_str(), Some("busy"));
+        assert_eq!(v["spotcheck"]["id"].as_str(), Some("zz9"));
+    }
+
+    /// Pin 7: degradation arithmetic — three strikes degrade, the lockout
+    /// re-rings on the long clock, sub-strike retries are immediate.
+    #[test]
+    fn pool_degrades_after_three_strikes_and_backs_off() {
+        assert!(!pool_degrades(0));
+        assert!(!pool_degrades(2));
+        assert!(pool_degrades(3));
+        assert!(pool_degrades(4));
+        assert_eq!(pool_backoff_secs(0), 0);
+        assert_eq!(pool_backoff_secs(2), 0);
+        assert_eq!(pool_backoff_secs(3), POOL_LOCKOUT_RETRY_S);
+    }
+
+    /// Pins 2+6 on the pool feed itself: a share target above the hit band
+    /// clamps DOWN to the hit difficulty (shares can never be easier to
+    /// fake than the hit the block is judged by), zero clamps to 1 (no
+    /// flood valve), and share-level work credits without a hit submit.
+    #[test]
+    fn pool_share_target_stays_inside_the_hit_band() {
+        let three = "1fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        // hostile pool says 9 > tbits 4: clamped INTO the hit band — the
+        // share test follows the hit difficulty, so 3-zero work no longer
+        // credits (it was never going to be judged a share there)
+        assert_eq!(classify_attempt(three, 4, Some(9)), (false, false));
+        // the pool's normal band (2): share-level work credits, no hit submit
+        assert_eq!(classify_attempt(three, 4, Some(2)), (false, true));
+        // hostile pool says 0: clamped to 1 — junk is not a share
+        assert_eq!(
+            classify_attempt(
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                4,
+                Some(0)
+            ),
+            (false, false)
+        );
+    }
+
+    /// wire freeze: the three pool domains + the margin are literals here
+    /// and in the pool bin (vidi-mine does not dep vidi-pool) — any
+    /// divergence trips here before a handshake can lie.
+    #[test]
+    fn pool_wire_domains_are_frozen_literals() {
+        assert_eq!(DOM_POOL_HELLO, &b"vidi/pool/v0.3/hello"[..]);
+        assert_eq!(DOM_POOL_FWD_COMMIT, &b"vidi/pool/v0.4/fwdcommit"[..]);
+        assert_eq!(DOM_POOL_SPOTCHECK, &b"vidi/pool/v0.4/spotcheck"[..]);
+        assert_eq!(FWD_FEE_MARGIN, 2_000_000u64);
+    }
+}
+
+#[cfg(test)]
+mod node_dial_tls_tests {
+    use super::*;
+    use std::io::{BufRead as _, Write as _};
+
+    /// E6 RPC TLS (C4): the miner's node-RPC dial face proven
+    /// end-to-end — a real rustls server (the transport module's own
+    /// server_face, the same face the node runs) accepts, and dial_node
+    /// connects, pins, and roundtrips a JSON line through the NodeLink
+    /// (the Read/Write plumbing every dial site rides). The handshake and
+    /// pin-refusal faces themselves are module-proven by tnet-node's
+    /// rpc_tls_tests (the same client_handshake); this proves the miner's
+    /// own plumbing with the same module on both ends. The process-global
+    /// TLS face is latched ON for this binary's whole test pass; the
+    /// plaintext dial face keeps its production proof (the historical
+    /// TcpStream::connect path, unchanged).
+    #[test]
+    fn dial_node_tls_roundtrip_through_pinned_link() {
+        let dir = std::env::temp_dir().join(format!(
+            "m8net-tls-dial-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("tls dial test dir");
+        let face = tls::server_face(&dir).expect("tls: server face");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("tls: bind");
+        let addr = listener.local_addr().expect("tls: local addr").to_string();
+
+        // the server side: accept one conn, read one request line, answer one
+        let server_cfg = face.config.clone();
+        let peer = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().expect("tls: accept");
+            let mut s = tls::server_handshake(sock, &server_cfg).expect("tls: server handshake");
+            let mut line = String::new();
+            std::io::BufReader::new(&mut s)
+                .read_line(&mut line)
+                .expect("tls: server read");
+            assert!(
+                line.contains("\"tip\""),
+                "server must read the tip request: {line:?}"
+            );
+            let _ = s.write_all(b"{\"tip\":{\"height\":7,\"hash\":\"ab\"}}\n");
+            let _ = s.flush();
+        });
+
+        // the miner side: env face on, pin = the server cert's fingerprint
+        std::env::set_var("TN_NODE_TLS", "1");
+        std::env::set_var("TN_NODE_PIN", face.fingerprint.clone());
+        let mut link = dial_node(&addr, None).expect("tls: dial_node");
+        link.write_all(b"{\"tip\":null}\n").expect("tls: send");
+        let mut r = std::io::BufReader::new(link);
+        let mut line = String::new();
+        r.read_line(&mut line).expect("tls: read");
+        assert!(
+            line.contains("\"height\":7"),
+            "tip answer must roundtrip through the pinned link: {line:?}"
+        );
+        peer.join().expect("tls: server thread");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

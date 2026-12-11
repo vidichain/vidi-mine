@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# miner-ctl — the fleet window discipline (stop/status/resume) as one tool.
+#
+# the stop/resume hand chain from the 221/4090 window runs (STOP
+# sentinel, anchored process find, VRAM sentinel with per-host floor,
+# budget, loud timeout, ramp-up confirm) — previously a hand-typed command
+# chain, now one script. Miner-process face only: it never touches the
+# node, the chain, or any key file. GPU exit is graceful ONLY (STOP
+# sentinel; there is no kill path in this tool by design).
+#
+# Host presets (runbook calibration):
+#   --preset 4090   VRAM floor 2500 MiB (desktop baseline; dwm/Chrome/…)
+#   --preset 221    VRAM floor 1000 MiB (headless)
+# The floor is the "miner has really exited" line: wait until
+# memory.used < floor AND nvidia-smi reports zero CUDA compute processes.
+# Override the floor with --vram-floor <MiB>.
+#
+# Usage:
+#   miner-ctl stop   --preset 4090 --stop-file <path> [--exe mine_8b_net.exe]
+#                    [--timeout 600] [--poll 5] [--dry-run]
+#   miner-ctl status --preset 4090 [--exe mine_8b_net.exe] [--stop-file <path>]
+#                    [--log <mine.log>] [--rpc host:port]
+#   miner-ctl resume --preset 4090 --env-file <env> --exe <path> --workdir <dir>
+#                    --log <mine.log> [--ramp-secs 90] [--dry-run]
+#
+#   env file: KEY=VALUE lines (# comments ok), no code execution — the
+#   values become the launch environment (TN_PACK_DIR, TN_NODE_RPC,
+#   TN_MINER_RPC, TN_KEY, TN_BACKEND, TN_STOP_FILE …).
+#
+# Exit codes: 0 ok · 2 usage · 3 stop budget exhausted (LOUD — report to
+# the dispatcher, never force-kill) · 4 precondition failed (stale STOP at
+# resume / miner already running) · 5 ramp-up confirm failed.
+#
+# Self-test (no miner running, nothing touched):
+#   miner-ctl status --preset 4090 --dry-run
+#   miner-ctl stop   --preset 4090 --stop-file /tmp/STOP --dry-run
+#   miner-ctl resume --preset 4090 --env-file <env> --exe <exe> \
+#                    --workdir <dir> --log <log> --dry-run
+#
+# Cross-machine: the same file runs on both fleet hosts (Linux bash and
+# Git Bash on Windows). Remote use wraps it in ssh (host addresses live in
+# the LOCAL runbook only — never in this public file):
+#   ssh <221-host> -- miner-ctl stop --preset 221 --stop-file <stop-file-path>
+set -euo pipefail
+
+# platform default image name (P24 lesson: Linux runs the no-suffix real name)
+case "$(uname -s)" in Linux) DEFAULT_EXE="mine_8b_net";; *) DEFAULT_EXE="mine_8b_net.exe";; esac
+EXE_NAME="$DEFAULT_EXE"      # anchored process face (exact image name); --exe overrides
+PRESET=""                    # 4090 | 221
+VRAM_FLOOR=""                # MiB; preset default unless overridden
+STOP_FILE=""
+TIMEOUT=600                  # stop budget (runbook: 10 min)
+POLL=5
+ENV_FILE="" WORKDIR="" LOG="" EXE_PATH="" RAMP_SECS=90
+DRY_RUN=0
+RPC=""
+HOST_OS="$(uname -s)"
+
+usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+die()  { echo "miner-ctl: $*" >&2; exit "${2:-4}"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --preset) PRESET="$2"; shift 2;;
+    --vram-floor) VRAM_FLOOR="$2"; shift 2;;
+    --stop-file) STOP_FILE="$2"; shift 2;;
+    --exe) EXE_NAME="$2"; shift 2;;
+    --exe-path) EXE_PATH="$2"; shift 2;;
+    --timeout) TIMEOUT="$2"; shift 2;;
+    --poll) POLL="$2"; shift 2;;
+    --env-file) ENV_FILE="$2"; shift 2;;
+    --workdir) WORKDIR="$2"; shift 2;;
+    --log) LOG="$2"; shift 2;;
+    --ramp-secs) RAMP_SECS="$2"; shift 2;;
+    --rpc) RPC="$2"; shift 2;;
+    --dry-run) DRY_RUN=1; shift;;
+    -h|--help) usage;;
+    stop|status|resume) CMD="$1"; shift;;
+    *) usage;;
+  esac
+done
+[ -n "${CMD:-}" ] || usage
+
+case "$PRESET" in
+  4090) [ -n "$VRAM_FLOOR" ] || VRAM_FLOOR=2500;;
+  221)  [ -n "$VRAM_FLOOR" ] || VRAM_FLOOR=1000;;
+  "")   die "--preset 4090|221 required (or --vram-floor)" 2;;
+  *)    die "unknown preset '$PRESET'" 2;;
+esac
+
+# ---- anchored process find (exact image name; the tool never matches itself) ----
+find_miner_pids() {
+  case "$HOST_OS" in
+    Linux) pgrep -x "$EXE_NAME" 2>/dev/null || true;;
+    MINGW*|MSYS*|CYGWIN*)
+      # CSV rows: "mine_8b_net.exe","11404",... — split on '","' so the
+      # memory column's comma-groups can never bleed into the pid field
+      tasklist //FI "IMAGENAME eq $EXE_NAME" //FO CSV //NH 2>/dev/null \
+        | sed -n "s/^\"$EXE_NAME\",\"\\([0-9][0-9]*\\)\".*/\\1/p" \
+        | sort -u;;
+    *) die "unsupported host os: $HOST_OS" 2;;
+  esac
+}
+
+vram_used_mib() {
+  nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d '[:space:]'
+}
+
+compute_pids() {  # one pid per line; empty output = zero CUDA compute processes
+  nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d '\r' | grep -v '^[[:space:]]*$' || true
+}
+
+heartbeat_age() {  # seconds since last write of the log file
+  [ -n "$LOG" ] && [ -f "$LOG" ] || { echo "-"; return; }
+  echo $(( $(date +%s) - $(stat -c %Y "$LOG") ))
+}
+
+tip_height() {  # line-JSON {"tip":null}; "-" on any failure (status never dies on RPC)
+  [ -n "$RPC" ] || { echo "-"; return; }
+  local host=${RPC%%:*} port=${RPC##*:}
+  case "$HOST_OS" in
+    Linux)
+      (exec 3<>"/dev/tcp/$host/$port" && printf '{"tip":null}\n' >&3 && timeout 5 head -1 <&3) 2>/dev/null \
+        | sed -n 's/.*"height":\([0-9]*\).*/\1/p' | head -1 || echo "-";;
+    MINGW*|MSYS*|CYGWIN*)
+      # real newline via [char]10 — a literal "\n" inside a PS string is
+      # two chars and the node would never see a line terminator
+      powershell -NoProfile -Command "\$c = New-Object Net.Sockets.TcpClient('$host', $port); \$s = \$c.GetStream(); \$b = [Text.Encoding]::ASCII.GetBytes('{\"tip\":null}' + [char]10); \$s.Write(\$b, 0, \$b.Length); \$r = New-Object IO.StreamReader(\$s); \$line = \$r.ReadLine(); \$c.Close(); if (\$line -match '\"height\":(\d+)') { Write-Output \$Matches[1] } else { Write-Output '-' }" 2>/dev/null | tail -1;;
+    *) echo "-";;
+  esac
+}
+
+confirm_exited() {  # miner pid gone + VRAM under the host floor
+  # Calibration note (window + 17:5x live read): the desktop's
+  # compute-apps list is NOT zero at baseline (the driver mixes graphics
+  # and CUDA entries — 22 observed with the miner up), so the universal
+  # exit test is "the miner's own pid is gone" + the VRAM floor. The
+  # all-zero face only holds on the headless 221 host.
+  local pids; pids=$(find_miner_pids)
+  [ -z "$pids" ] || return 1
+  local vram; vram=$(vram_used_mib)
+  [ -n "$vram" ] && [ "$vram" -lt "$VRAM_FLOOR" ] || return 1
+  return 0
+}
+
+case "$CMD" in
+  status)
+    pids=$(find_miner_pids)
+    vram=$(vram_used_mib)
+    hb=$(heartbeat_age)
+    tip=$(tip_height)
+    compute=$(compute_pids | tr '\n' ' ' )
+    stop_state="-"; [ -n "$STOP_FILE" ] && { [ -e "$STOP_FILE" ] && stop_state="PRESENT" || stop_state="absent"; }
+    echo "{\"tool\":\"miner-ctl\",\"cmd\":\"status\",\"preset\":\"$PRESET\",\"os\":\"$HOST_OS\",\"miner_pids\":\"${pids:-none}\",\"vram_mib\":\"${vram:-?}\",\"vram_floor\":$VRAM_FLOOR,\"compute_pids\":\"${compute:-none}\",\"heartbeat_age_s\":\"$hb\",\"tip_height\":\"$tip\",\"stop_file\":\"$stop_state\",\"dry_run\":$DRY_RUN}"
+    ;;
+
+  stop)
+    pids=$(find_miner_pids)
+    if [ -z "$pids" ]; then
+      if [ "$DRY_RUN" = 1 ]; then
+        echo "{\"tool\":\"miner-ctl\",\"cmd\":\"stop\",\"state\":\"dry-run: no miner pid found (self-test shape) — nothing to stop\",\"stop_file\":\"$STOP_FILE\",\"dry_run\":true}"
+        exit 0
+      fi
+      die "no miner process matched '$EXE_NAME' — nothing to stop (stop-file left untouched)" 4
+    fi
+    echo "miner-ctl: pids=[$(echo $pids | tr '\n' ' ')] — touching STOP sentinel $STOP_FILE (graceful exit only; no kill path exists)"
+    if [ "$DRY_RUN" = 1 ]; then
+      echo "{\"tool\":\"miner-ctl\",\"cmd\":\"stop\",\"state\":\"dry-run: would touch $STOP_FILE and wait ≤ ${TIMEOUT}s for exit (vram<$VRAM_FLOOR + miner pid gone)\",\"dry_run\":true}"
+      exit 0
+    fi
+    [ -n "$STOP_FILE" ] || die "--stop-file required for a real stop" 2
+    touch "$STOP_FILE"
+    deadline=$(( $(date +%s) + TIMEOUT ))
+    while :; do
+      if confirm_exited; then
+        rm -f "$STOP_FILE"   # runbook: sentinel dies with the miner (no resume insta-exit)
+        # honest compute-apps face: the desktop baseline is NOT zero (see the
+        # calibration note on confirm_exited) — print the real count instead
+        # of asserting a zero only the headless host can deliver
+        echo "miner-ctl: miner exited gracefully; vram=$(vram_used_mib)MiB (< $VRAM_FLOOR), compute-apps entries=$(compute_pids | wc -l | tr -d ' '); sentinel removed"
+        exit 0
+      fi
+      if [ "$(date +%s)" -ge "$deadline" ]; then
+        echo "miner-ctl: LOUD STOP-HAND — budget ${TIMEOUT}s exhausted, miner still up (pids $(echo $pids | tr '\n' ' ')). Report to the dispatcher; DO NOT force-kill (there is no kill path in this tool by design)." >&2
+        exit 3
+      fi
+      sleep "$POLL"
+    done
+    ;;
+
+  resume)
+    [ -n "$ENV_FILE" ] && [ -n "$EXE_PATH" ] && [ -n "$WORKDIR" ] && [ -n "$LOG" ] || die "resume needs --env-file --exe-path --workdir --log" 2
+    [ -f "$ENV_FILE" ] || die "env file not found: $ENV_FILE" 4
+    [ -x "$EXE_PATH" ] || die "exe not found/executable: $EXE_PATH" 4
+    [ -d "$WORKDIR" ] || die "workdir not found: $WORKDIR" 4
+    # preconditions, observed honestly in dry-run (a stale STOP would
+    # insta-exit the fresh miner; double-mount is refused)
+    stop_stale=0; already=""
+    if [ -n "$STOP_FILE" ] && [ -e "$STOP_FILE" ]; then stop_stale=1; fi
+    already=$(find_miner_pids)
+    envs=$(grep -v '^[[:space:]]*#' "$ENV_FILE" | grep -v '^[[:space:]]*$' | tr '\n' ' ')
+    if [ "$DRY_RUN" = 1 ]; then
+      echo "{\"tool\":\"miner-ctl\",\"cmd\":\"resume\",\"state\":\"dry-run: would launch detached and confirm ramp (pid + log freshens + vram climb ≤ ${RAMP_SECS}s)\",\"exe\":\"$EXE_PATH\",\"workdir\":\"$WORKDIR\",\"log\":\"$LOG\",\"env\":[$envs],\"precondition_miner_running\":$([ -n "$already" ] && echo true || echo false),\"precondition_stop_stale\":$stop_stale,\"dry_run\":true}"
+      exit 0
+    fi
+    [ "$stop_stale" = 0 ] || die "STOP sentinel still present at $STOP_FILE — the fresh miner would exit instantly; remove it first (stale-sentinel guard)" 4
+    [ -z "$already" ] || die "miner already running (pids $(echo $already | tr '\n' ' ')) — refuse to double-mount" 4
+    echo "miner-ctl: resume plan — exe=$EXE_PATH workdir=$WORKDIR log=$LOG env=[$envs] ramp≤${RAMP_SECS}s"
+    # launch detached from a parsed env file (KEY=VALUE lines only, no sourcing)
+    ( cd "$WORKDIR"
+      set -a
+      while IFS= read -r line; do
+        case "$line" in ''|\#*) continue;; esac
+        k=${line%%=*}
+        [ -n "$k" ] || continue
+        v=${line#*=}
+        export "$k=$v"
+      done < "$ENV_FILE"
+      set +a
+      nohup "$EXE_PATH" >> "$LOG" 2>&1 &
+      echo $! > "$WORKDIR/.miner-ctl-launch.pid"
+    )
+    deadline=$(( $(date +%s) + RAMP_SECS ))
+    while :; do
+      pids=$(find_miner_pids)
+      hb=$(heartbeat_age)
+      if [ -n "$pids" ] && [ "$hb" != "-" ] && [ "$hb" -lt 60 ]; then
+        echo "miner-ctl: miner up — pids=[$(echo $pids | tr '\n' ' ')] vram=$(vram_used_mib)MiB heartbeat=${hb}s (log fresh); ramp confirmed"
+        exit 0
+      fi
+      [ "$(date +%s)" -ge "$deadline" ] && die "ramp-up confirm failed within ${RAMP_SECS}s (pids=${pids:-none} heartbeat=${hb}s) — check the log tail; do NOT relaunch repeatedly" 5
+      sleep "$POLL"
+    done
+    ;;
+esac
