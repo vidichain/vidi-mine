@@ -316,6 +316,8 @@ fn q16quant(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (idx == 0u) { qstep[0] = step; }
     let step32 = cvt_f64_f32(step);   // builtin f64→f32 truncates; must use the correctly-rounded conversion (trap-1 patch)
     let q32 = div_f32(f32(qqin[idx]), step32);   // IEEE-exact division (double trap: trap-1 + Vulkan FDiv tolerance)
+    // diagnostic tap (idx 3446), non-consensus: writes a fixed element to the
+    // debug buffer only; no consensus output depends on it.
     if (idx == 3446u) { qdbg[0] = bitcast<u32>(q32); qdbg[1] = bitcast<u32>(rne_f32(q32)); qdbg[2] = bitcast<u32>(step32); qdbg[3] = bitcast<u32>(f32(qqin[idx])); }
     let a32 = clamp(rne_f32(q32), f32(-32767.0), f32(32767.0));
     qout[idx] = i32(a32);
@@ -1700,6 +1702,7 @@ fn main() {
         })
     };
     let mut pipelines = HashMap::new();
+    // KR-14-6: "embed" is registered but undispatched on this path (host-side embed_x0); kept for parity with the golden face, not a live path.
     for e in ["norm", "norm2", "q16amax", "q16amax2", "q16quant", "gemm", "gemm2", "gemm2i", "rope", "scores", "scores2", "softmax", "softmax2", "wsum", "wsum2", "silumul", "embed", "addres"] {
         pipelines.insert(e, mk_pipe(&device, &module, e));
     }
@@ -1981,6 +1984,7 @@ fn main() {
     let atan_b = storage_buf(&device, &atan.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
     let pos_b = storage_buf(&device, &(0..max_n as i64).collect::<Vec<_>>().iter().map(|v| *v as i32).collect::<Vec<_>>().iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
     let _emb_sb = storage_buf(&device, &s_bytes, wgpu::BufferUsages::empty());
+    // KR-14-6: registered-but-undispatched surface — kept for parity with the golden face; not a live path
     let idsb = storage_buf(&device, &vec![0u8; max_n * 4], wgpu::BufferUsages::empty());
 
     // per-layer tensor buffers (w8 i32 widening + s f64 + gains i64)
