@@ -2549,13 +2549,16 @@ fn main() {
     let mut fwd_fail_streak: u32 = 0;
     let mut fwd_stopped = false;
     // S2-b index-latency discipline: the pool's per-tx verification can only
-    // confirm a payment after it is mined and the index snapshot refreshes
-    // (one block plus up to one refresh window, ~130s). A refusal that merely
-    // says "not seen yet" is benign: park the height for one refresh window
-    // and retry; only a real timeout (the tx never lands) or a non-benign
-    // refusal counts toward the manual-intervention latch.
+    // confirm a payment after it is mined and the index snapshot refreshes.
+    // A refusal that merely says "not seen yet" is benign: park the height for
+    // one refresh window and retry; only a real timeout (the tx never lands)
+    // or a non-benign refusal counts toward the manual-intervention latch.
+    // The give-up bound must cover the legitimate worst case — one block
+    // interval (~7-9 min on the current chain) plus one index refresh (~2
+    // min) — or every round's forward is misread as a real failure; re-tune
+    // if the block cadence changes.
     const FWD_INDEX_RETRY_S: u64 = 130;
-    const FWD_INDEX_GIVEUP_S: u64 = 420;
+    const FWD_INDEX_GIVEUP_S: u64 = 900;
     let mut fwd_attempt_at: std::collections::HashMap<u64, std::time::Instant> =
         std::collections::HashMap::new();
     let mut fwd_retry_at: std::collections::HashMap<u64, std::time::Instant> =
