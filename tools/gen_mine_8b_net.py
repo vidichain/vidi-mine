@@ -147,8 +147,8 @@ def main() -> None:
     # print-pk injection below).
     assert out.count("fn main() {\n") == 1, "tls mod injection anchor must be unique"
     out = out.replace("fn main() {\n", TLS_MOD_BLOCK + "fn main() {\n", 1)
-    # Source-of-truth back-port (dispatcher ruling 2026-11-28, batch ):
-    # the --print-pk ops face was hand-added to the PRODUCT in batch 
+    # Source-of-truth back-port (dispatcher ruling 2026-11-28):
+    # the --print-pk ops face was hand-added to the PRODUCT
     # (commit 0300390) and the generator was never updated, so re-running the
     # generator silently dropped it. It lives in the cloned main() opening
     # region (between the judge loop and the main body), which the tail cannot
