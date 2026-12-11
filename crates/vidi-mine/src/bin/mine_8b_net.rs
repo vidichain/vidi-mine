@@ -939,9 +939,12 @@ fn softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Pathology: v1 walks the entire row serially per thread (norm: 1024-element i64 mul/div chain; softmax: 384-step exp2 chain + rne_div;
 // q16amax: 1024 serial max steps) — a latency bottleneck, not bandwidth. v2 = one row per workgroup (256-lane stride) +
 // workgroup tree reduction; serial depth ÷~100.
-// Bit-exactness basis: max/atomicMax are associative and order-independent (zero boundary); the i64 add tree order for ss/Σev vs the v1 serial order
-// does not wrap within the real value range (Σev≤2^38.3; spec §6 notes the wrap semantics as "untouched in practice") — the same
-// documented class of boundary as gemm2; out-of-range wrap semantics follow the spec verbatim (untouched).
+// Bit-exactness basis: max/atomicMax are associative and order-independent (zero boundary).
+// CANONICAL (owner ruling 2026-12-14): the production default is the norm2 workgroup tree
+// order — that i64 add order IS the consensus face. The env-selected scalar norm path is a
+// comparison face, never a consensus path. The tree order does not wrap within the real
+// value range (Σev≤2^38.3); out-of-range wrap semantics stay as specified, with the
+// defense-in-depth guards living at the engine/ref layer.
 var<workgroup> n2red: array<i64, 256>;
 @compute @workgroup_size(256)
 fn norm2(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
