@@ -699,7 +699,7 @@
                 let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
                 let gb = gain_bufs.get("model.norm.weight").unwrap();
                 if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
-                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b); // placeholder (lm does not consume step; cloned-segment semantics)
+                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b); // non-load-bearing here: the mode-3 lm gemm reads h_b (i32) directly; this q16 mirrors the reference stage order and its outputs a_b/step_b are not read on this path
                 gemm(&h_b, &h_b, n, h_dim, vocab, 3, 0, lm_wname, &dummy_b, &logits_b, &zero_f_b, &gain_f_b, &zero_f_b);
                 {
                     let eb = readback(&device, &queue, &err_b, 4);

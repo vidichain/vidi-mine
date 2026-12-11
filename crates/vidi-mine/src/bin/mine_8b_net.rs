@@ -437,7 +437,9 @@ fn gemm2(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) li
     // i32-path switch: IN_I64==0 and (mode 0 always true = contract domain; mode 3 consults the amax gate)
     let use32 = (IN_I64 == 0u) && ((MODE != 3u) || (h_amax[0] <= GATE));
     // m0 4-t batching: host flag h_prm[10] (P1_M0T4=0 falls back to the old path) + contract domain + full-block window + T%4==0
-    let fast4t = (IN_I64 == 0u) && (MODE == 0u) && (WIN == 512u) && ((T & 3u) == 0u) && (h_prm[10] == 1u);
+    // KR-14 tail-row guard: the 4-wide store block assumes ROWS is a multiple
+    // of 4; a non-aligned ROWS falls back to the old path (default-off flag).
+    let fast4t = (IN_I64 == 0u) && (MODE == 0u) && (WIN == 512u) && ((T & 3u) == 0u) && ((ROWS & 3u) == 0u) && (h_prm[10] == 1u);
     var tile = wid.x;
     loop {
         if (tile >= ntile) { break; }
@@ -1593,6 +1595,12 @@ fn main() {
         .iter()
         .map(|v| v.as_i64().unwrap_or_else(|| { eprintln!("mine_8b: json: freqs_q: missing or wrong type"); std::process::exit(1); }))
         .collect();
+    // KR-14: the rope frequency table length is bounded by hd/2 (negative-mod
+    // and out-of-range indexing are refused before any dispatch).
+    if freqs.len() != hd / 2 {
+        eprintln!("mine_8b: freqs_q length {} != hd/2 {}", freqs.len(), hd / 2);
+        std::process::exit(1);
+    }
     let chain = sqrt_chain_host();
     // 34zA2 K-1: every non-linear table constant comes from the ONE source
     // (vidi-kernels-ref/tables.rs); verify_tables below fingerprints them
@@ -2852,7 +2860,7 @@ fn main() {
                 let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
                 let gb = gain_bufs.get("model.norm.weight").unwrap();
                 if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
-                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b); // placeholder (lm does not consume step; cloned-segment semantics)
+                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b); // non-load-bearing here: the mode-3 lm gemm reads h_b (i32) directly; this q16 mirrors the reference stage order and its outputs a_b/step_b are not read on this path
                 gemm(&h_b, &h_b, n, h_dim, vocab, 3, 0, lm_wname, &dummy_b, &logits_b, &zero_f_b, &gain_f_b, &zero_f_b);
                 {
                     let eb = readback(&device, &queue, &err_b, 4);
