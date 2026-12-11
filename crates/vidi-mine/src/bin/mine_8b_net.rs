@@ -2563,6 +2563,12 @@ fn main() {
         std::collections::HashMap::new();
     let mut fwd_retry_at: std::collections::HashMap<u64, std::time::Instant> =
         std::collections::HashMap::new();
+    // Payment serialization: one funding tx in flight at a time. With an
+    // unmined predecessor the nonce has not advanced, so the next round's
+    // payment would be byte-identical (the SAME tx id) — a phantom payment
+    // that cannot pay a second round. Hold the following rounds until the
+    // predecessor confirms (the pool's fwd ack), then pay them in order.
+    let mut fwd_in_flight: Option<u64> = None;
 
     // ---- backend selection (B1b-2): wgsl is the default and the live-network
     // behavior; cuda is an explicit requirement (startup KAT gate, NO silent
@@ -3331,6 +3337,9 @@ fn main() {
                         fwd_fail_streak = 0;
                         fwd_attempt_at.remove(&ack_h);
                         fwd_retry_at.remove(&ack_h);
+                        if fwd_in_flight == Some(ack_h) {
+                            fwd_in_flight = None; // confirmed: the queue may advance
+                        }
                     } else {
                         let err = fw["err"].as_str().unwrap_or("?");
                         // Classification (S2-b index-latency discipline):
@@ -3349,6 +3358,9 @@ fn main() {
                             );
                             fwd_attempt_at.remove(&ack_h);
                             fwd_retry_at.remove(&ack_h);
+                            if fwd_in_flight == Some(ack_h) {
+                                fwd_in_flight = None; // the round is gone: release the queue
+                            }
                         } else {
                             let first = *fwd_attempt_at
                                 .entry(ack_h)
@@ -3645,6 +3657,7 @@ fn main() {
                             awaiting_fwd_ack.clear();
                             fwd_attempt_at.clear();
                             fwd_retry_at.clear();
+                            fwd_in_flight = None;
                             pool = Some(l);
                             tip = None; // the hello named a pool-side tip; refresh ours
                         }
@@ -3669,7 +3682,7 @@ fn main() {
         // coinbase − priced fee (pin 5), the fee must stay under
         // FWD_FEE_MARGIN, and one height per loop keeps the nonce/balance
         // arithmetic serial with FIFO ack resolution.
-        if !fwd_stopped {
+        if !fwd_stopped && fwd_may_send(fwd_in_flight) {
             if let Some(pl) = &pool {
                 if pl.committed && !pending_fwd.is_empty() {
                     let fwd_h = pending_fwd[0];
@@ -3704,6 +3717,7 @@ fn main() {
                                             fwd_attempt_at
                                                 .entry(fwd_h)
                                                 .or_insert_with(std::time::Instant::now);
+                                            fwd_in_flight = Some(fwd_h);
                                             awaiting_fwd_ack.push(fwd_h);
                                             pending_fwd.remove(0);
                                         }
@@ -4418,6 +4432,15 @@ fn stop_file_set() -> bool {
     std::env::var("TN_STOP_FILE").ok()
         .map(|p| std::fs::metadata(p).is_ok())
         .unwrap_or(false)
+}
+
+/// Payment serialization: at most one funding tx may be in flight. Until the
+/// predecessor confirms (the pool's fwd ack), a following round's payment
+/// would reuse the same nonce and identical payload — byte-identical, the
+/// SAME tx id — so it must wait in the queue (the 10h deadline is far longer
+/// than the block cadence; waiting does not strike).
+fn fwd_may_send(in_flight: Option<u64>) -> bool {
+    in_flight.is_none()
 }
 /// Trusted-face difficulty sentinel (S2-a pin 1): a node template's bits must
 /// sit inside the protocol domain [1, BITS_MAX]. Deliberately NOT
@@ -5411,6 +5434,41 @@ mod seal_memory_tests {
         merge_chain_pairs(&mut mined, &pairs, &mut corrected, &mut excluded).unwrap();
         assert_eq!(mined.first().unwrap().0, 10, "oldest seal candidate must be a tracked entry");
         assert_eq!(excluded, 2);
+    }
+}
+
+/// Batch 33f (32f F3): the atomic rewrite must keep the line format
+#[cfg(test)]
+mod fwd_serialization_tests {
+    use super::*;
+
+    #[test]
+    fn funding_payments_serialize_behind_the_in_flight_tx() {
+        assert!(fwd_may_send(None), "an idle queue may pay the next round");
+        assert!(
+            !fwd_may_send(Some(199)),
+            "a second payment waits for the first to confirm"
+        );
+    }
+
+    /// The root cause of the phantom second payment: the same nonce and
+    /// payload produce the same tx id (deterministic ML-DSA-87 signature),
+    /// so a second round's payment before the first confirms is not a second
+    /// funding at all.
+    #[test]
+    fn same_nonce_and_payload_is_the_same_transaction() {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x42u8; 32]);
+        let ops = vec![vidi_sdk::BatchOp::Send {
+            to: tnet_core::v03::addr_bytes_of_pk(&pk),
+            amount: 35,
+        }];
+        let t1 = vidi_sdk::TxBuilder::batch_v03(&sk, &pk, &ops, 7, None).expect("tx");
+        let t2 = vidi_sdk::TxBuilder::batch_v03(&sk, &pk, &ops, 7, None).expect("tx");
+        assert_eq!(
+            tnet_core::v03::tx_id_v03(&t1).unwrap(),
+            tnet_core::v03::tx_id_v03(&t2).unwrap(),
+            "same nonce + payload must be one tx id"
+        );
     }
 }
 
