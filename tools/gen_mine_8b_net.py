@@ -433,9 +433,10 @@ def main() -> None:
             + fn_head,
         )
 
-    OUT.write_text(out, encoding="utf-8")
-    print(f"mine_8b_net.rs generated: {len(out.splitlines())} lines")
-    # clone integrity spot checks: WGSL constants and key judge-loop fns in place
+    # clone integrity spot checks: WGSL constants and key judge-loop fns in place.
+    # Verify-then-write: every probe below runs BEFORE the product lands on
+    # disk — a tripped assert must never leave a broken (or leaking) miner
+    # source in the tree for the next cargo build to consume.
     for probe in ["fn rne_f64", "fn pow_seed(", "fn chacha20_block(", "fn draws_bytes(",
                   "fn smp1_rne_shift", "fn sampler(", "fn consume(", "embed_x0 = |",
                   "vidi/test/v0/pow/seed/v1", "vidi/test/v0/draws/v1", "vidi/test/v0/fx/v1|"]:
@@ -460,6 +461,10 @@ def main() -> None:
         "absolute machine path leaked into generated product"
     assert "/home/" not in out and "/Users/" not in out, \
         "absolute machine path leaked into generated product"
+
+    # all gates green — only now does the product land on disk
+    OUT.write_text(out, encoding="utf-8")
+    print(f"mine_8b_net.rs generated: {len(out.splitlines())} lines")
     print("clone integrity: all probes in place; domain substitution + hygiene checks passed")
 
 

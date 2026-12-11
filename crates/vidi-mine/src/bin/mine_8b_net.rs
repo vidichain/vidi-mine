@@ -1545,6 +1545,11 @@ fn main() {
     let kvh = man["config"]["kvh"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: kvh: missing or wrong type"); std::process::exit(1); }) as usize;
     let hd = man["config"]["hd"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: hd: missing or wrong type"); std::process::exit(1); }) as usize;
     let rep = man["config"]["rep"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: rep: missing or wrong type"); std::process::exit(1); }) as usize;
+    // The k-rope dispatch launches nh*(hd/2) threads while the kernel bounds
+    // k output by kvh*rep heads — a manifest where kvh*rep != nh would leave
+    // the tail heads holding stale bytes (silent wrong attention). Fail at
+    // parse, not two layers down.
+    assert_eq!(kvh * rep, nh, "config invariant kvh*rep must equal nh");
     let vocab = man["config"]["vocab"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: vocab: missing or wrong type"); std::process::exit(1); }) as usize;
     let inter = man["config"]["inter"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: inter: missing or wrong type"); std::process::exit(1); }) as usize;
     let n_man = man["n_tokens"].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: n_tokens: missing or wrong type"); std::process::exit(1); }) as usize; // 384-fixture convention (for anchoring/expected comparison)
