@@ -443,7 +443,7 @@ def main() -> None:
     # frozen norma domain strings must not appear in the new network-loop segment
     tail_pos = out.find("Network loop (mine_8b_net new segment")
     assert out.find('update(b"norma', tail_pos) == -1, "norma domain update leaked into new segment"
-    # hygiene: no internal archive paths anywhere in the generated product.
+    # hygiene: no private archive paths anywhere in the generated product.
     # Structural form: the product is English/ASCII-only Rust source, so ANY
     # CJK / fullwidth code point is a leak by construction — stronger than
     # banning specific directory names, and this generator file (public tree
