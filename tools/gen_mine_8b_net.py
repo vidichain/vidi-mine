@@ -155,7 +155,7 @@ def main() -> None:
     # express - so it is injected here, the same post-assembly mechanism as the
     # 221 rewrite below. The anchor must occur exactly once: a kernels change
     # that moves "fn main() {" trips this assert (it is the sentinel).
-    PRINT_PK_BLOCK = """    // 34z-40: --print-pk ops face — load TN_KEY, print the ML-DSA-87 public
+    PRINT_PK_BLOCK = """    // --print-pk ops face — load TN_KEY, print the ML-DSA-87 public
     // key hex + address, exit 0. Runs BEFORE any pack/model initialization
     // (key derivation needs none of it). The 34z-40 verify-map upgrade
     // (addr=pk=host:port) needs the pk hex; the key file itself never
@@ -191,7 +191,7 @@ def main() -> None:
     # exit code (2), same --backend/TN_BACKEND semantics; only the timing
     # moved. The tail's former late parse block was retired with this
     # injection (same post-assembly mechanism as the print-pk block above).
-    BACKEND_ARGS_BLOCK = """    // 34zP148: argument parsing is hoisted BEFORE pack/model/GPU-stack
+    BACKEND_ARGS_BLOCK = """    // argument parsing is hoisted BEFORE pack/model/GPU-stack
     // initialization — an unknown argument is judged in milliseconds, not
     // after the manifest, the gains and the whole wgpu pipeline have been
     // brought up. Same faces, same exit code (2), same --backend/TN_BACKEND
@@ -252,7 +252,7 @@ def main() -> None:
             mapped_at_creation: true,
         });
         if !bytes.is_empty() {
-            b.slice(0..bytes.len() as u64).get_mapped_range_mut().expect("buffer map").copy_from_slice(bytes); // 34zP16: wgpu 29+ write views are WriteOnly - map the sub-range instead
+            b.slice(0..bytes.len() as u64).get_mapped_range_mut().expect("buffer map").copy_from_slice(bytes); // wgpu 29+ write views are WriteOnly - map the sub-range instead
         }
         b.unmap();
         b
@@ -279,7 +279,7 @@ def main() -> None:
             });
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             if rx.recv().unwrap().is_ok() {
-                s.get_mapped_range_mut().expect("buffer map").copy_from_slice(chunk); // 34zP16: view covers exactly the mapped sub-range
+                s.get_mapped_range_mut().expect("buffer map").copy_from_slice(chunk); // view covers exactly the mapped sub-range
                 drop(s.get_mapped_range_mut().expect("buffer map"));
                 st.unmap();
                 mapped = true;

@@ -287,7 +287,7 @@ fn q16amax(@builtin(global_invocation_id) gid: vec3<u32>) {
     let base = row * K;
     var amax: u32 = 0u;
     for (var j: u32 = 0u; j < K; j++) {
-        // 34zA2 K-2: magnitude in the u32 domain. abs(i32) returns the
+        // K-2: magnitude in the u32 domain. abs(i32) returns the
         // negative at INT_MIN and the compare then skips it; the unsigned
         // two's-complement negation keeps |INT_MIN| = 2^31 exactly.
         let x = qin[base + j];
@@ -310,7 +310,7 @@ fn q16quant(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     let NE = qprm2[0];
     if (idx >= NE) { return; }
-    // 34zA2 K-2: qamax2 carries the u32 magnitude now; sign-extension via
+    // K-2: qamax2 carries the u32 magnitude now; sign-extension via
     // bitcast<i32> would turn |INT_MIN| into a negative step.
     let step: f64 = max(f64(qamax2[0]) / 32767.0, f64(1e-12));
     if (idx == 0u) { qstep[0] = step; }
@@ -1048,7 +1048,7 @@ fn q16amax2(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id)
     let base = row * K;
     var amax: u32 = 0u;
     for (var j = lid.x; j < K; j += 256u) {
-        // 34zA2 K-2: same u32 sign-magnitude rule as q16amax — see there.
+        // K-2: same u32 sign-magnitude rule as q16amax — see there.
         let x = qin[base + j];
         let ux = bitcast<u32>(x);
         let m = select(ux, 0u - ux, x < 0);
@@ -1460,7 +1460,7 @@ fn consume(p: &[i64], idx: &[usize], draw: u64, q: i32) -> usize {
 mod tls;
 
 fn main() {
-    // 34z-40: --print-pk ops face — load TN_KEY, print the ML-DSA-87 public
+    // --print-pk ops face — load TN_KEY, print the ML-DSA-87 public
     // key hex + address, exit 0. Runs BEFORE any pack/model initialization
     // (key derivation needs none of it). The 34z-40 verify-map upgrade
     // (addr=pk=host:port) needs the pk hex; the key file itself never
@@ -1487,7 +1487,7 @@ fn main() {
         println!("addr_v1={_addr_v1}");
         std::process::exit(0);
     }
-    // 34zP148: argument parsing is hoisted BEFORE pack/model/GPU-stack
+    // argument parsing is hoisted BEFORE pack/model/GPU-stack
     // initialization — an unknown argument is judged in milliseconds, not
     // after the manifest, the gains and the whole wgpu pipeline have been
     // brought up. Same faces, same exit code (2), same --backend/TN_BACKEND
@@ -1604,7 +1604,7 @@ fn main() {
         std::process::exit(1);
     }
     let chain = sqrt_chain_host();
-    // 34zA2 K-1: every non-linear table constant comes from the ONE source
+    // K-1: every non-linear table constant comes from the ONE source
     // (vidi-kernels-ref/tables.rs); verify_tables below fingerprints them
     // fail-closed before any of them is uploaded to the device.
     let atan: [i32; 32] =
@@ -1622,7 +1622,7 @@ fn main() {
     ));
 
     // ---- G1 constants gate: sqrt_chain recomputed in Rust == official export (same shape as SMP1 G1)
-    // 34zA2 K-1: the table fingerprint is checked FIRST; a mismatch refuses
+    // K-1: the table fingerprint is checked FIRST; a mismatch refuses
     // to start instead of mining wrong numbers.
     if let Err(e) = vidi_kernels_ref::tables::verify_tables() {
         println!("M8-FAIL G1 fx_tables: {e}");
@@ -1632,7 +1632,7 @@ fn main() {
         println!("M8-FAIL G1 sqrt_chain != fixture official export");
         std::process::exit(1);
     }
-    // 34zA2 K-1: the fixture's LOG2E and the table source must agree. Before
+    // K-1: the fixture's LOG2E and the table source must agree. Before
     // the fix this line printed both values but never compared them, so the
     // GPU softmax (table literal) and the host sampler (fixture value) could
     // silently diverge inside one run.
@@ -1643,18 +1643,18 @@ fn main() {
     println!("M8-G1 constants ACT_Q={act_q} Q={big_q} LOG2E={log2e_v} sqrt_chain==official: true");
 
     // ---- device
-    // 34zP16 (wgpu 30): headless InstanceDescriptor (Default removed at v28)
+    // (wgpu 30): headless InstanceDescriptor (Default removed at v28)
     // and the DX12 shader compiler pinned to Fxc - same shader codegen as
     // the 0.20 era; Auto would introduce a DXC/FXC fallback face (dispatch
     // ruling 2026-12-03: bit-exactness variable held fixed).
     let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
     instance_desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
-    let instance = wgpu::Instance::new(instance_desc); // 34zP16: wgpu 30 takes InstanceDescriptor by value
+    let instance = wgpu::Instance::new(instance_desc); // wgpu 30 takes InstanceDescriptor by value
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
-        apply_limit_buckets: false, // 34zP16: real adapter limits (0.20 behavior), no bucketing
+        apply_limit_buckets: false, // real adapter limits (0.20 behavior), no bucketing
     }))
     .unwrap_or_else(|e| {
             eprintln!("mine_8b: no adapter: {e}"); std::process::exit(1);
@@ -1680,7 +1680,7 @@ fn main() {
                 | if profiling_env { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
             required_limits: limits,
         
-            ..Default::default() // 34zP16: experimental_features/memory_hints/trace at wgpu 30 defaults
+            ..Default::default() // experimental_features/memory_hints/trace at wgpu 30 defaults
         }
     ))
     .unwrap_or_else(|e| {
@@ -1696,9 +1696,9 @@ fn main() {
             label: Some(entry),
             layout: None,
             module,
-            entry_point: Some(entry), // 34zP16: Option<&str> at wgpu 23+
+            entry_point: Some(entry), // Option<&str> at wgpu 23+
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None, // 34zP16: wgpu 22+ pipeline cache field
+            cache: None, // wgpu 22+ pipeline cache field
         })
     };
     let mut pipelines = HashMap::new();
@@ -1743,7 +1743,7 @@ fn main() {
             });
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             if rx.recv().unwrap().is_ok() {
-                s.get_mapped_range_mut().expect("buffer map").copy_from_slice(chunk); // 34zP16: view covers exactly the mapped sub-range
+                s.get_mapped_range_mut().expect("buffer map").copy_from_slice(chunk); // view covers exactly the mapped sub-range
                 drop(s.get_mapped_range_mut().expect("buffer map"));
                 st.unmap();
                 mapped = true;
