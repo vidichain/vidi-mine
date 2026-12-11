@@ -1562,7 +1562,7 @@ fn main() {
     }
     let w8_i8 = read(&dir.join("expected/pack/model.embed_tokens.weight.w8.bin"));
     let s_bytes = read(&dir.join("expected/pack/model.embed_tokens.weight.s.bin"));
-    // ---- U4 mining fixtures (pre-registered readout thresholds §1, in internal ops archive)
+    // ---- U4 mining fixtures (pre-registered readout thresholds §1)
     let u4dir = PathBuf::from(std::env::var("TN_U4DIR")
         .unwrap_or_else(|_| format!("{}/../../../vidi-kernels/vectors/u4-mining", env!("CARGO_MANIFEST_DIR"))));
     let mfix: serde_json::Value =
