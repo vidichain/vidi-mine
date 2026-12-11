@@ -2548,6 +2548,18 @@ fn main() {
     let mut awaiting_fwd_ack: Vec<u64> = Vec::new();
     let mut fwd_fail_streak: u32 = 0;
     let mut fwd_stopped = false;
+    // S2-b index-latency discipline: the pool's per-tx verification can only
+    // confirm a payment after it is mined and the index snapshot refreshes
+    // (one block plus up to one refresh window, ~130s). A refusal that merely
+    // says "not seen yet" is benign: park the height for one refresh window
+    // and retry; only a real timeout (the tx never lands) or a non-benign
+    // refusal counts toward the manual-intervention latch.
+    const FWD_INDEX_RETRY_S: u64 = 130;
+    const FWD_INDEX_GIVEUP_S: u64 = 420;
+    let mut fwd_attempt_at: std::collections::HashMap<u64, std::time::Instant> =
+        std::collections::HashMap::new();
+    let mut fwd_retry_at: std::collections::HashMap<u64, std::time::Instant> =
+        std::collections::HashMap::new();
 
     // ---- backend selection (B1b-2): wgsl is the default and the live-network
     // behavior; cuda is an explicit requirement (startup KAT gate, NO silent
@@ -3314,19 +3326,52 @@ fn main() {
                             fw["verified"].as_str().unwrap_or("?")
                         );
                         fwd_fail_streak = 0;
+                        fwd_attempt_at.remove(&ack_h);
+                        fwd_retry_at.remove(&ack_h);
                     } else {
-                        fwd_fail_streak += 1;
-                        eprintln!(
-                            "M8NET pool fwd refused h={ack_h}: {} (retry next block; streak {fwd_fail_streak})",
-                            fw["err"].as_str().unwrap_or("?")
-                        );
-                        if !pending_fwd.contains(&ack_h) {
-                            pending_fwd.push(ack_h);
-                        }
-                        if fwd_fail_streak >= 5 {
-                            eprintln!("M8NET pool fwd: 5 consecutive failures — stopping auto-fwd (manual intervention face)");
-                            fwd_stopped = true;
-                            pending_fwd.clear();
+                        let err = fw["err"].as_str().unwrap_or("?");
+                        // Classification (S2-b index-latency discipline):
+                        //  - unknown round (the pool restarted and its memory
+                        //    state is gone): discard silently, never strike;
+                        //  - our own payment still in flight (mined/index lag):
+                        //    park for one refresh window, never strike until a
+                        //    real timeout;
+                        //  - everything else is a real failure.
+                        let benign_absent = err.contains("no obligation for this round");
+                        let benign_inflight = err.contains("tx not found by the index")
+                            || err.contains("already pooled");
+                        if benign_absent {
+                            eprintln!(
+                                "M8NET pool fwd dropped h={ack_h}: {err} (benign: unknown round, discarded)"
+                            );
+                            fwd_attempt_at.remove(&ack_h);
+                            fwd_retry_at.remove(&ack_h);
+                        } else {
+                            let first = *fwd_attempt_at
+                                .entry(ack_h)
+                                .or_insert_with(std::time::Instant::now);
+                            let real = !benign_inflight
+                                || first.elapsed().as_secs() >= FWD_INDEX_GIVEUP_S;
+                            if real {
+                                fwd_fail_streak += 1;
+                            }
+                            eprintln!(
+                                "M8NET pool fwd refused h={ack_h}: {err} (retry in <= {FWD_INDEX_RETRY_S}s; streak {fwd_fail_streak}{})",
+                                if real { "" } else { "; benign in-flight, not counted" }
+                            );
+                            if !pending_fwd.contains(&ack_h) {
+                                pending_fwd.push(ack_h);
+                            }
+                            fwd_retry_at.insert(
+                                ack_h,
+                                std::time::Instant::now()
+                                    + std::time::Duration::from_secs(FWD_INDEX_RETRY_S),
+                            );
+                            if real && fwd_fail_streak >= 5 {
+                                eprintln!("M8NET pool fwd: 5 consecutive failures — stopping auto-fwd (manual intervention face)");
+                                fwd_stopped = true;
+                                pending_fwd.clear();
+                            }
                         }
                     }
                 }
@@ -3589,6 +3634,14 @@ fn main() {
                             }
                             pool_fail_streak = 0;
                             fwd_stopped = false; // a fresh session re-arms the forwarder
+                            // A new pool session has no memory of the old
+                            // rounds: drop every stale forwarding face with
+                            // the re-arm so old heights can never count as
+                            // failures against the fresh session.
+                            pending_fwd.clear();
+                            awaiting_fwd_ack.clear();
+                            fwd_attempt_at.clear();
+                            fwd_retry_at.clear();
                             pool = Some(l);
                             tip = None; // the hello named a pool-side tip; refresh ours
                         }
@@ -3617,6 +3670,14 @@ fn main() {
             if let Some(pl) = &pool {
                 if pl.committed && !pending_fwd.is_empty() {
                     let fwd_h = pending_fwd[0];
+                    // Index-aligned pacing: a benign "our tx is still in
+                    // flight" answer parks this height for one refresh window
+                    // instead of re-submitting every loop.
+                    let paced_out = fwd_retry_at
+                        .get(&fwd_h)
+                        .map(|at| std::time::Instant::now() < *at)
+                        .unwrap_or(false);
+                    if !paced_out {
                     let coin_m = tnet_core::v03::coinbase_for(fwd_h).0;
                     match node_acct_face(&node_rpc, &miner_addr_hex66) {
                         Some((balance, acct_nonce)) => {
@@ -3637,19 +3698,41 @@ fn main() {
                                             "height": fwd_h, "from": miner_addr_hex66}})
                                             .to_string();
                                         if pool_write_line(pl, &line) {
+                                            fwd_attempt_at
+                                                .entry(fwd_h)
+                                                .or_insert_with(std::time::Instant::now);
                                             awaiting_fwd_ack.push(fwd_h);
                                             pending_fwd.remove(0);
                                         }
                                     }
                                     Err(e) => {
-                                        fwd_fail_streak += 1;
-                                        eprintln!(
-                                            "M8NET fwd h={fwd_h} failed: {e} (streak {fwd_fail_streak})"
-                                        );
-                                        if fwd_fail_streak >= 5 {
-                                            eprintln!("M8NET pool fwd: 5 consecutive failures — stopping auto-fwd (manual intervention face)");
-                                            fwd_stopped = true;
-                                            pending_fwd.clear();
+                                        if e.contains("already pooled") {
+                                            // Our own earlier attempt is in
+                                            // flight (node dedupe): benign,
+                                            // retry after the refresh window.
+                                            eprintln!(
+                                                "M8NET fwd h={fwd_h}: {e} (benign: in flight; retry in <= {FWD_INDEX_RETRY_S}s)"
+                                            );
+                                            fwd_attempt_at
+                                                .entry(fwd_h)
+                                                .or_insert_with(std::time::Instant::now);
+                                            fwd_retry_at.insert(
+                                                fwd_h,
+                                                std::time::Instant::now()
+                                                    + std::time::Duration::from_secs(
+                                                        FWD_INDEX_RETRY_S,
+                                                    ),
+                                            );
+                                        } else {
+                                            fwd_fail_streak += 1;
+                                            eprintln!(
+                                                "M8NET fwd h={fwd_h} failed: {e} (streak {fwd_fail_streak})"
+                                            );
+                                            if fwd_fail_streak >= 5 {
+                                                eprintln!("M8NET pool fwd: 5 consecutive failures — stopping auto-fwd (manual intervention face)");
+                                                fwd_stopped = true;
+                                                pending_fwd.clear();
+                                            }
                                         }
                                     }
                                 }
@@ -3659,6 +3742,7 @@ fn main() {
                             // the miner's own documented risk (Stage 2 docs)
                         }
                         None => eprintln!("M8NET fwd: acct unreachable; retrying next block"),
+                    }
                     }
                 }
             }
