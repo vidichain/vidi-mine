@@ -1182,6 +1182,9 @@ fn embed(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tok = idx / H;
     let j = idx % H;
     let row = u32(eids[tok]);
+    // KR-3: an out-of-range token id must not index other memory; the host
+    // also validates ids and rejects (typed) before dispatch.
+    if (((row + 1u) * H) > arrayLength(&ew8)) { return; }
     let v = (f64(ew8[row * H + j]) * es[row]) * egain[0];
     ex[idx] = i64(rne_f64(v));
 }
@@ -2039,6 +2042,10 @@ fn main() {
         out.clear();
         // p0-8b embed = per-tensor quantization: s.bin is a single scalar; 0.6B per-row would be a per-row table
         for &sid in seq_ids.iter() {
+            if sid < 0 || (sid as usize) >= w8_i8.len() / h_dim {
+                eprintln!("mine_8b: token id {sid} out of embed range (rows {})", w8_i8.len() / h_dim);
+                std::process::exit(1);
+            }
             let row = sid as usize;
             let s_row = if s_emb.len() == 1 { s_emb[0] } else { s_emb[row] };
             for j in 0..h_dim {
@@ -2079,6 +2086,7 @@ fn main() {
     let u_rawb = empty_buf(&device, (max_n * inter * 4) as u64, wgpu::BufferUsages::empty());
     let d_outb = empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
     let err_b = empty_buf(&device, 4, wgpu::BufferUsages::empty());
+    queue.write_buffer(&err_b, 0, &[0u8; 4]); // KR-1: explicit zero
     let dummy_b = empty_buf(&device, 8, wgpu::BufferUsages::empty());
     let gdbg_b = empty_buf(&device, 64, wgpu::BufferUsages::empty());
     let qdbg_b = empty_buf(&device, 16, wgpu::BufferUsages::empty());
@@ -2721,6 +2729,7 @@ fn main() {
         let mut logits_digest = String::new();
         for step in 0..(4 + 1) {
             let n = seq.len(); // shadows n_run (384..388); applies to the cloned-segment layer loop
+            queue.write_buffer(&err_b, 0, &[0u8; 4]); // KR-1: clear the C5 overflow flag before this forward
             embed_x0(&seq, &mut x0_bytes);
             if step == 0 && b2c_trace {
                 let mut hh = Sha256::new();
@@ -2842,6 +2851,13 @@ fn main() {
                 if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
                 q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b); // placeholder (lm does not consume step; cloned-segment semantics)
                 gemm(&h_b, &h_b, n, h_dim, vocab, 3, 0, lm_wname, &dummy_b, &logits_b, &zero_f_b, &gain_f_b, &zero_f_b);
+                {
+                    let eb = readback(&device, &queue, &err_b, 4);
+                    if eb.iter().any(|&x| x != 0) {
+                        eprintln!("mine_8b_net: C5 overflow flag set by a WGSL kernel — reject (fail-closed)");
+                        std::process::exit(1);
+                    }
+                }
             }
             let need_full = step == 4;
             let row_off = ((n - 1) * vocab * 8) as u64;

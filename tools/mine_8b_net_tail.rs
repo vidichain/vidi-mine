@@ -579,6 +579,7 @@
         let mut logits_digest = String::new();
         for step in 0..(4 + 1) {
             let n = seq.len(); // shadows n_run (384..388); applies to the cloned-segment layer loop
+            queue.write_buffer(&err_b, 0, &[0u8; 4]); // KR-1: clear the C5 overflow flag before this forward
             embed_x0(&seq, &mut x0_bytes);
             if step == 0 && b2c_trace {
                 let mut hh = Sha256::new();
@@ -700,6 +701,13 @@
                 if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
                 q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b); // placeholder (lm does not consume step; cloned-segment semantics)
                 gemm(&h_b, &h_b, n, h_dim, vocab, 3, 0, lm_wname, &dummy_b, &logits_b, &zero_f_b, &gain_f_b, &zero_f_b);
+                {
+                    let eb = readback(&device, &queue, &err_b, 4);
+                    if eb.iter().any(|&x| x != 0) {
+                        eprintln!("mine_8b_net: C5 overflow flag set by a WGSL kernel — reject (fail-closed)");
+                        std::process::exit(1);
+                    }
+                }
             }
             let need_full = step == 4;
             let row_off = ((n - 1) * vocab * 8) as u64;
