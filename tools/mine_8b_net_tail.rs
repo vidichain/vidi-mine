@@ -42,7 +42,7 @@
             .unwrap_or_else(|_| "unknown".into())
     }
 
-    /// Batch 34i M2b: Σ base_fee × tx_weight over the included txs (checked) —
+    /// Σ base_fee × tx_weight over the included txs (checked) —
     /// the header's fee_burned claim, which acceptance's
     /// check_header_fee_burned verifies against the same sum.
     fn body_fee_burned(base_fee: u64, txs: &[tnet_core::v03::TxV03]) -> u64 {
@@ -60,7 +60,7 @@
         total
     }
 
-    /// Batch 34i M2b: the node's schedule demand for the next height
+    /// the node's schedule demand for the next height
     /// ({"status"}.base_fee_next). Returns None on ANY failure — the caller
     /// must skip the round rather than mine a base_fee 0 block into a
     /// paying chain (a wasted round is cheaper than a guaranteed
@@ -1640,7 +1640,7 @@
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        // Batch 34i M2b: the header's fee face comes FROM THE TEMPLATE (the
+        // the header's fee face comes FROM THE TEMPLATE (the
         // node prices the exact tx set under the same lock — no second RPC,
         // no tip race between a status poll and the template). The status
         // poll survives only as the fallback for pre-fee-face nodes
@@ -1712,7 +1712,7 @@
                 seals.push(tnet_core::v03::decode_seal_v03(&b)?);
                 seals_hex.push(hex);
             }
-            // vouches_echo (34u-2b-ii): the verified vouches riding this
+            // vouches_echo: the verified vouches riding this
             // draft — see vouches_of_template (DEFAULT EMPTY: a pre-vouch
             // template carries no field, byte-compatible both ways)
             let (vouches, vouches_hex) = vouches_of_template(t)?;
@@ -1721,7 +1721,7 @@
             if t["miner"].as_str().ok_or("template miner")? != hexs(&miner_addr) {
                 return Err("template miner is not us".into());
             }
-            // the fee face (batch 34i M2b): the schedule demand and the
+            // the fee face: the schedule demand and the
             // fee_burned claim for THIS tx set, priced under the same lock.
             // Options: absent on pre-fee-face nodes (the poll fallback
             // covers those).
@@ -1832,7 +1832,7 @@
                 // path). Protocol domain, not a monotonicity claim: bits 1-3
                 // are legitimate retargeted difficulty and must mine.
                 let tbits = require_template_bits(tbits);
-                // batch 34i M2b: echo the template's fee face verbatim — the
+                // echo the template's fee face verbatim — the
                 // node priced THIS tx set under the same lock, so there is
                 // no tip race and no second computation. Only a pre-fee-face
                 // node (fields absent) falls back to the status poll, and a
@@ -1897,7 +1897,7 @@
                     tip = None; // force a refresh; the chain may have moved past it
                     continue;
                 }
-                // batch 34i M2b: the interim path has no template face, so
+                // the interim path has no template face, so
                 // the status poll is the only source — and a failed poll
                 // skips the round (never mine base_fee 0 on a paying chain)
                 let interim_base = match status_base_fee_next(&node_rpc) {
@@ -1952,7 +1952,7 @@
                         };
                         match tnet_core::v03::decode_tx_v03(&bytes) {
                             Ok(tx) => {
-                                // batch 34i M2b: the base charge rides the
+                                // the base charge rides the
                                 // header's base_fee — a tx whose fee cannot
                                 // cover it would reject at acceptance and
                                 // waste the slot; skip it here
@@ -1981,7 +1981,7 @@
                         bits: tnet_core::START_BITS as u8,
                         miner: miner_addr,
                         state_root: None,
-                        // batch 34i M2b: schedule echo (interim_base above)
+                        // schedule echo (interim_base above)
                         base_fee: interim_base,
                         fee_burned: body_fee_burned(interim_base, &pool_txs),
                     },
@@ -2017,7 +2017,7 @@
                 "seal wire mismatch vs template echo"
             );
         }
-        // vouches_echo fidelity (34u-2b-ii): the body's vouches must be the
+        // vouches_echo fidelity: the body's vouches must be the
         // echo's vouches, face for face (same contract as the seals above)
         assert_eq!(
             block.body.vouches.len(),
@@ -2838,7 +2838,7 @@ fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// 34u-2b-ii: parse the template's vouch echo — wire hex faces to decoded
+/// per the recorded vouches_echo spec decision: parse the template's vouch echo — wire hex faces to decoded
 /// vouches, paired with their hex (the miner asserts face-for-face on
 /// re-encode). DEFAULT EMPTY: a pre-vouch template carries no field and the
 /// miner mines an empty vouch body, byte-compatible with old nodes in both
@@ -3008,7 +3008,7 @@ fn rewrite_mined_log(path: &std::path::Path, mined: &[(u64, String)]) {
     for (h, hash_hex) in mined {
         out.push_str(&format!("{{\"h\":{h},\"hash\":\"{hash_hex}\",\"sealed\":false}}\n"));
     }
-    // Atomic replace (batch 33f, 32f F3): the old truncate-in-place rewrite
+    // Atomic replace: the old truncate-in-place rewrite
     // had a crash window that left a torn log — and a torn log makes the next
     // boot panic ("refusing to mine on damaged seal memory"), i.e. the miner
     // sits down until a human repairs the file. tmp + fsync + rename (the
@@ -3272,7 +3272,7 @@ mod seal_memory_tests {
     }
 }
 
-/// Batch 33f (32f F3): the atomic rewrite must keep the line format
+/// the atomic rewrite must keep the line format
 #[cfg(test)]
 mod fwd_serialization_tests {
     use super::*;
@@ -3307,7 +3307,7 @@ mod fwd_serialization_tests {
     }
 }
 
-/// Batch 33f (32f F3): the atomic rewrite must keep the line format
+/// the atomic rewrite must keep the line format
 /// byte-identical (old readers / manual inspection) and leave no tmp residue.
 #[cfg(test)]
 mod mined_log_tests {
@@ -3330,7 +3330,7 @@ mod mined_log_tests {
         ];
         rewrite_mined_log(&path, &mined);
 
-        // byte-identical line format (pre-33f truncate-rewrite wrote the same)
+        // byte-identical line format (the earlier truncate-rewrite wrote the same)
         let got = std::fs::read_to_string(&path).expect("read back");
         let expected = "{\"h\":1,\"hash\":\"aa\",\"sealed\":false}\n\
                         {\"h\":2,\"hash\":\"bb\",\"sealed\":false}\n\
@@ -3379,7 +3379,7 @@ mod mined_log_tests {
 mod vouch_echo_tests {
     use super::*;
 
-    /// 34u-2b-ii: the miner's vouches_echo parse — a real signed face round
+    /// the miner's vouches_echo parse — a real signed face round
     /// trips (decode + hex passthrough), a MISSING field is an empty body
     /// (byte-compatible with pre-vouch templates), and any malformed entry
     /// fails the round fail-closed.
