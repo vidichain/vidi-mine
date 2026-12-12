@@ -3468,7 +3468,12 @@ fn main() {
                     // on file, so neither may ever count as a failure.
                     let already_funded = err_txt.contains("already funded");
                     let already_paid = err_txt.contains("already paid");
-                    if fw_ok || already_funded || already_paid {
+                    // Same-nonce collision across rounds: the pool names a
+                    // DIFFERENT round as the funded one and asks for a fresh
+                    // tx. That is not "this round is satisfied" — it must
+                    // retry once the nonce advances, or this round starves.
+                    let funded_other_round = err_txt.contains("already funded round h=");
+                    if fw_ok || (already_funded && !funded_other_round) || already_paid {
                         println!(
                             "M8NET pool fwd accepted h={ack_h} ({} ladder)",
                             fw["verified"]
@@ -3490,12 +3495,31 @@ fn main() {
                         //    park for one refresh window, never strike until a
                         //    real timeout;
                         //  - everything else is a real failure.
-                        let benign_absent = err_txt.contains("no obligation for this round");
+                        // Terminal-state refusals: the round can never be
+                        // funded by forwarding (deadline passed, escrow
+                        // burned, roster empty, commitment expired) or the
+                        // pool no longer knows it — drop the height: never a
+                        // strike, never another tx.
+                        let benign_absent = err_txt.contains("no obligation for this round")
+                            || err_txt.contains("round delinquent")
+                            || err_txt.contains("round burned")
+                            || err_txt.contains("round skipped")
+                            || err_txt.contains("round expired");
+                        // Transient refusals: the payment or the pool's view
+                        // of it is still in flight — the index has not seen
+                        // the tx yet, the node already has it, the finder's
+                        // liquidity clock has not opened on the pool's
+                        // follower, or the tx funded a DIFFERENT round and a
+                        // fresh one is required. All resolve on a later
+                        // retry; none may count toward the failure latch (a
+                        // follower-lag streak used to stop the forwarder).
                         let benign_inflight = err_txt.contains("tx not found by the index")
-                            || err_txt.contains("already pooled");
+                            || err_txt.contains("already pooled")
+                            || err_txt.contains("round still funding")
+                            || funded_other_round;
                         if benign_absent {
                             eprintln!(
-                                "M8NET pool fwd dropped h={ack_h}: {err_txt} (benign: unknown round, discarded)"
+                                "M8NET pool fwd dropped h={ack_h}: {err_txt} (benign: terminal/absent round, discarded)"
                             );
                             fwd_attempt_at.remove(&ack_h);
                             fwd_retry_at.remove(&ack_h);
