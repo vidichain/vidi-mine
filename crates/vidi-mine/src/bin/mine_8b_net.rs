@@ -2622,12 +2622,17 @@ fn main() {
     let mut pool_fail_streak: u32 = 0;
     let mut pool_last_try = std::time::Instant::now() - std::time::Duration::from_secs(3600);
     let mut pending_fwd: Vec<u64> = Vec::new();
-    // (height, tx_id): the pool acks forwards FIFO over one connection, and a
-    // reconnect loses the acks but not the pool's obligations (they are keyed
-    // off the miner pk, not the socket) — the tx id is kept so a reconnect can
-    // RE-REPORT the same payment instead of blind-clearing (see the reconnect
-    // arm and the fwd_rereport queue).
-    let mut awaiting_fwd_ack: Vec<(u64, String)> = Vec::new();
+    // (height, tx_id, reported_at): the pool acks forwards FIFO over one
+    // connection, and a reconnect loses the acks but not the pool's
+    // obligations (they are keyed off the miner pk, not the socket) — the tx
+    // id is kept so a reconnect can RE-REPORT the same payment instead of
+    // blind-clearing (see the reconnect arm and the fwd_rereport queue). The
+    // timestamp bounds the wait: the pool answers a forward report on the
+    // same socket, so an ack that never lands means a desynced FIFO (a stale
+    // reply drained after a reconnect shifts every match by one) — without a
+    // timeout that desync parked the forwarder forever and every later round
+    // went DELINQUENT in silence.
+    let mut awaiting_fwd_ack: Vec<(u64, String, std::time::Instant)> = Vec::new();
     // rounds whose report was written but whose ack died with the socket:
     // drained one per loop onto the fresh session (idempotent pool answers).
     let mut fwd_rereport: Vec<(u64, String)> = Vec::new();
@@ -2648,6 +2653,8 @@ fn main() {
         std::collections::HashMap::new();
     let mut fwd_retry_at: std::collections::HashMap<u64, std::time::Instant> =
         std::collections::HashMap::new();
+    // Rate limiter for the blocked-gate state lines: (state key, last print).
+    let mut fwd_note: Option<(String, std::time::Instant)> = None;
     // Payment serialization: one funding tx in flight at a time. With an
     // unmined predecessor the nonce has not advanced, so the next round's
     // payment would be byte-identical (the SAME tx id) — a phantom payment
@@ -3446,7 +3453,11 @@ fn main() {
                 }
             }
             if let Some(fw) = mv.get("fwd") {
-                if let Some((ack_h, _ack_tx)) = awaiting_fwd_ack.first().cloned() {
+                if awaiting_fwd_ack.is_empty() {
+                    eprintln!(
+                        "M8NET pool fwd ack with no outstanding report — ignored (state desync)"
+                    );
+                } else if let Some((ack_h, _ack_tx, _)) = awaiting_fwd_ack.first().cloned() {
                     awaiting_fwd_ack.remove(0);
                     let fw_ok = fw["ok"].as_bool().unwrap_or(false);
                     let err_txt = fw["err"].as_str().unwrap_or("?").to_string();
@@ -3881,7 +3892,9 @@ fn main() {
                             //    from funding a second round;
                             //  - the in-flight round re-reports too.
                             // Only the per-session pacing state is dropped.
-                            fwd_rereport.extend(awaiting_fwd_ack.drain(..));
+                            fwd_rereport.extend(
+                                awaiting_fwd_ack.drain(..).map(|(h, tx, _)| (h, tx)),
+                            );
                             if let Some(fh) = fwd_in_flight.take() {
                                 if let Some(ftx) = fwd_in_flight_tx.take() {
                                     if !fwd_rereport.iter().any(|(h, _)| *h == fh) {
@@ -3909,6 +3922,67 @@ fn main() {
                 }
             }
         }
+        // Ack-timeout sweep: the pool answers a forward report inline on the
+        // same socket, so an ack that never lands means the FIFO desynced
+        // (a stale reply drained after a reconnect shifts every match by
+        // one). Waiting forever used to park the single-in-flight gate and
+        // silently skip every later round — each one then went DELINQUENT at
+        // the pool. Move the overdue report back onto the re-report queue
+        // with its ORIGINAL tx id: first-binding keeps the same tx from
+        // funding a second round, and building a fresh tx here would
+        // double-pay the pool.
+        if let Some((oh, otx, oat)) = awaiting_fwd_ack.first().cloned() {
+            if fwd_ack_overdue(oat, std::time::Instant::now(), FWD_ACK_TIMEOUT_S) {
+                awaiting_fwd_ack.remove(0);
+                eprintln!(
+                    "M8NET pool fwd ack timeout h={oh} after {FWD_ACK_TIMEOUT_S}s — re-reporting the same tx (tx {}..)",
+                    &otx[..16.min(otx.len())]
+                );
+                if fwd_in_flight == Some(oh) {
+                    fwd_in_flight = None;
+                    fwd_in_flight_tx = None;
+                }
+                if !fwd_rereport.iter().any(|(h, _)| *h == oh) {
+                    fwd_rereport.push((oh, otx));
+                }
+            }
+        }
+        // Observable forwarder (policy: a silent wait is a bug). Whenever a
+        // round is queued and no fresh send can start, name the blocking
+        // gate; state changes log at once, steady states repeat once a
+        // minute. Fresh sends, refusals and drops keep their own lines.
+        if !fwd_stopped && !pending_fwd.is_empty() {
+            match pool.as_ref() {
+                None => note_fwd_blocked(
+                    &mut fwd_note,
+                    "no-pool",
+                    format!(
+                        "M8NET fwd pending h={} — no pool session; re-ring in progress",
+                        pending_fwd[0]
+                    ),
+                ),
+                Some(pl) if !pl.committed => note_fwd_blocked(
+                    &mut fwd_note,
+                    "not-committed",
+                    format!(
+                        "M8NET fwd pending h={} — pool session not committed; forwarder idle",
+                        pending_fwd[0]
+                    ),
+                ),
+                Some(_) => {
+                    if let Some(fh) = fwd_in_flight {
+                        note_fwd_blocked(
+                            &mut fwd_note,
+                            &format!("in-flight-{fh}"),
+                            format!(
+                                "M8NET fwd pending h={} — waiting on in-flight ack h={fh}",
+                                pending_fwd[0]
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         // S2-b §4: the liquidity-aware forwarder. An accepted (or chain-
         // recovered) block of ours opened an obligation above; once the
         // coinbase has matured into spendable balance — the pool's own
@@ -3930,7 +4004,7 @@ fn main() {
                             .to_string();
                         if pool_write_line(pl, &rline) {
                             fwd_rereport.remove(0);
-                            awaiting_fwd_ack.push((rh, rtx));
+                            awaiting_fwd_ack.push((rh, rtx, std::time::Instant::now()));
                         }
                     }
                 }
@@ -3980,7 +4054,11 @@ fn main() {
                                                 .or_insert_with(std::time::Instant::now);
                                             fwd_in_flight = Some(fwd_h);
                                             fwd_in_flight_tx = Some(tx_id.clone());
-                                            awaiting_fwd_ack.push((fwd_h, tx_id));
+                                            awaiting_fwd_ack.push((
+                                                fwd_h,
+                                                tx_id,
+                                                std::time::Instant::now(),
+                                            ));
                                             pending_fwd.remove(0);
                                         }
                                     }
@@ -4015,6 +4093,14 @@ fn main() {
                                         }
                                     }
                                 }
+                            } else {
+                                note_fwd_blocked(
+                                    &mut fwd_note,
+                                    &format!("not-liquid-{fwd_h}"),
+                                    format!(
+                                        "M8NET fwd pending h={fwd_h} — waiting for liquidity (balance {balance} < coinbase {coin_m})"
+                                    ),
+                                );
                             }
                             // else: not liquid yet — the pool's clock has not
                             // started either; the 64-block escrow burn line is
@@ -4022,6 +4108,14 @@ fn main() {
                         }
                         None => eprintln!("M8NET fwd: acct unreachable; retrying next block"),
                     }
+                    } else {
+                        note_fwd_blocked(
+                            &mut fwd_note,
+                            &format!("paced-{fwd_h}"),
+                            format!(
+                                "M8NET fwd pending h={fwd_h} — parked by index-latency pacing (retry in <= {FWD_INDEX_RETRY_S}s)"
+                            ),
+                        );
                     }
                 }
             }
@@ -4753,6 +4847,48 @@ fn stop_file_set() -> bool {
 /// than the block cadence; waiting does not strike).
 fn fwd_may_send(in_flight: Option<u64>) -> bool {
     in_flight.is_none()
+}
+/// Ack-timeout predicate for a pending forward report: the pool answers a
+/// report inline on the same socket, so a report older than the bound has
+/// lost its ack (a stale reply drained after a reconnect shifts the FIFO by
+/// one) and must be re-reported with its ORIGINAL tx id instead of wedging
+/// the single-in-flight gate forever.
+const FWD_ACK_TIMEOUT_S: u64 = 180;
+/// Blocked-gate state lines repeat at this cadence; state changes log at
+/// once. A silent forwarder is a bug by policy, an unthrottled one would
+/// flood the log at block cadence.
+const FWD_STATE_NOTE_S: u64 = 60;
+
+fn fwd_ack_overdue(
+    reported_at: std::time::Instant,
+    now: std::time::Instant,
+    timeout_s: u64,
+) -> bool {
+    now.duration_since(reported_at).as_secs() >= timeout_s
+}
+
+fn fwd_blocked_note_due(
+    last: Option<&(String, std::time::Instant)>,
+    state: &str,
+    now: std::time::Instant,
+    interval_s: u64,
+) -> bool {
+    match last {
+        None => true,
+        Some((key, at)) => key != state || now.duration_since(*at).as_secs() >= interval_s,
+    }
+}
+
+fn note_fwd_blocked(
+    last: &mut Option<(String, std::time::Instant)>,
+    state: &str,
+    msg: String,
+) {
+    let now = std::time::Instant::now();
+    if fwd_blocked_note_due(last.as_ref(), state, now, FWD_STATE_NOTE_S) {
+        eprintln!("{msg}");
+        *last = Some((state.to_string(), now));
+    }
 }
 /// Trusted-face difficulty sentinel (S2-a pin 1): a node template's bits must
 /// sit inside the protocol domain [1, BITS_MAX]. Deliberately NOT
@@ -5957,6 +6093,47 @@ mod fwd_serialization_tests {
             !fwd_may_send(Some(199)),
             "a second payment waits for the first to confirm"
         );
+    }
+
+    #[test]
+    fn ack_timeout_bounds_a_desynced_report() {
+        let now = std::time::Instant::now();
+        let fresh = now - std::time::Duration::from_secs(FWD_ACK_TIMEOUT_S - 1);
+        let stale = now - std::time::Duration::from_secs(FWD_ACK_TIMEOUT_S + 1);
+        assert!(!fwd_ack_overdue(fresh, now, FWD_ACK_TIMEOUT_S));
+        assert!(fwd_ack_overdue(stale, now, FWD_ACK_TIMEOUT_S));
+    }
+
+    #[test]
+    fn blocked_state_lines_change_immediately_and_steady_states_throttle() {
+        let now = std::time::Instant::now();
+        let last = (
+            "in-flight-199".to_string(),
+            now - std::time::Duration::from_secs(5),
+        );
+        // a state change must log at once
+        assert!(fwd_blocked_note_due(
+            Some(&last),
+            "in-flight-200",
+            now,
+            FWD_STATE_NOTE_S
+        ));
+        // the same state inside the window stays quiet
+        assert!(!fwd_blocked_note_due(
+            Some(&last),
+            "in-flight-199",
+            now,
+            FWD_STATE_NOTE_S
+        ));
+        // past the window it repeats
+        assert!(fwd_blocked_note_due(
+            Some(&last),
+            "in-flight-199",
+            now + std::time::Duration::from_secs(FWD_STATE_NOTE_S),
+            FWD_STATE_NOTE_S
+        ));
+        // no prior state always logs
+        assert!(fwd_blocked_note_due(None, "any", now, FWD_STATE_NOTE_S));
     }
 
     /// The root cause of the phantom second payment: the same nonce and
