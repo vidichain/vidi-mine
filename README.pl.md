@@ -151,7 +151,7 @@ Miner nasłuchuje na `TN_MINER_RPC` (domyślnie `127.0.0.1:9121`) i odpowiada na
 | `TN_POOL_WALLET` | portfel puli, do którego rozliczone coinbase przekazują się automatycznie (podpisane zobowiązanie jedzie w hello) |
 | `TN_NODE_TLS` | `1`/`true` dzwoni do węzła przez własny transport TLS węzła; nieustawione = plaintext; każda inna wartość wychodzi z kodem 2 |
 | `TN_NODE_PIN` | odciski certyfikatów rozdzielone przecinkami (SHA256, hex) wymagane przez ten interfejs TLS; puste = polityka tożsamości sieciowej transportu |
-| `TN_VERIFY_HEARTBEAT` | strumieniuj ramki postępu `{"vrb"}` podczas ponownego obliczenia verify (domyślnie wyłączone; węzeł ponownie uzbraja swoje ciche okno przy każdej ramce) |
+| `TN_VERIFY_HEARTBEAT` | strumieniuj ramki postępu `{"vrb"}` podczas ponownego obliczenia verify — **domyślnie włączone**; węzeł ponownie uzbraja swoje ciche okno przy każdej ramce (inaczej wolny GPU traci swój głos w cichym oknie 90s). Ustaw `0`/`false` tylko dla węzła sprzed line-loop, który nie potrafi pomijać linii postępu |
 | `M8NET_ALIVE_SECS` | interwał bicia serca liveness (domyślnie `300`): `M8NET alive tip=<h> hits=<n>` drukuje się na górze pętli **i wewnątrz odpływów verify/spotcheck**, więc mtime logu odzwierciedla żywotność nawet, gdy węzeł leży albo trafienie jest w locie |
 | `TN_BACKEND` | `wgsl` (domyślne) / `cuda` / `auto` — patrz Backendy wyżej |
 | `TN_SEAL_TRIGGER` | buduj seal co N wygranych bloków (domyślnie `16`, podłoga `1`) |

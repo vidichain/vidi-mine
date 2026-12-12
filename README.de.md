@@ -151,7 +151,7 @@ Der Miner lauscht auf `TN_MINER_RPC` (Default `127.0.0.1:9121`) und beantwortet 
 | `TN_POOL_WALLET` | Pool-Wallet, in die Ihre abgerechneten Coinbases automatisch forwarded werden (signiertes Versprechen reitet auf dem hello) |
 | `TN_NODE_TLS` | `1`/`true` wählt den Knoten über seinen eigenen TLS-Transport an; unset = Klartext; jeder andere Wert beendet mit Exit 2 |
 | `TN_NODE_PIN` | kommagetrennte Zertifikats-Fingerprints (SHA256, hex), die jenes TLS-Face verlangt; leer = die Netzwerk-Identitäts-Policy des Transports |
-| `TN_VERIFY_HEARTBEAT` | streamt `{"vrb"}`-Fortschrittsframes während der Verify-Neuberechnung (standardmäßig aus; der Knoten bewaffnet sein Quiet-Fenster bei jedem Frame neu) |
+| `TN_VERIFY_HEARTBEAT` | streamt `{"vrb"}`-Fortschrittsframes während der Verify-Neuberechnung — **standardmäßig aktiviert**; der Knoten bewaffnet sein Quiet-Fenster bei jedem Frame neu (andernfalls verliert eine langsame GPU ihre Stimme im 90-Sekunden-Stillefenster). Setzen Sie `0`/`false` nur für einen Knoten vor der Zeilenschleife, der keine Fortschrittszeilen überspringen kann |
 | `M8NET_ALIVE_SECS` | Intervall des Liveness-Heartbeats (Default `300`): `M8NET alive tip=<h> hits=<n>` druckt am Loop-Anfang **und innerhalb der verify-/spotcheck-Drains**, sodass die log-mtime Liveness spiegelt, selbst während der Knoten down ist oder ein Treffer unterwegs ist |
 | `TN_BACKEND` | `wgsl` (Default) / `cuda` / `auto` — siehe Backends oben |
 | `TN_SEAL_TRIGGER` | alle N gewonnenen Blöcke einen Seal bauen (Default `16`, Untergrenze `1`) |

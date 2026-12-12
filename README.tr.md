@@ -151,7 +151,7 @@ Madenci `TN_MINER_RPC` üzerinde dinler (varsayılan `127.0.0.1:9121`) ve `{"ver
 | `TN_POOL_WALLET` | ödenen coinbase'lerin otomatik iletildiği havuz cüzdanı (imzalı taahhüt hello'ya biner) |
 | `TN_NODE_TLS` | `1`/`true` düğüme, düğümün kendi TLS taşıması üzerinden bağlanır; ayarlanmamış = düz metin; başka her değer 2 ile çıkar |
 | `TN_NODE_PIN` | o TLS yüzünün gerektirdiği, virgülle ayrılmış sertifika parmak izleri (SHA256, hex); boş = taşımanın ağ-kimliği politikası |
-| `TN_VERIFY_HEARTBEAT` | verify yeniden-hesabı sırasında `{"vrb"}` ilerleme çerçeveleri akıtır (varsayılan kapalı; düğüm sessizlik penceresini her çerçevede yeniden kurar) |
+| `TN_VERIFY_HEARTBEAT` | verify yeniden-hesabı sırasında `{"vrb"}` ilerleme çerçeveleri akıtır — **varsayılan olarak açıktır**; düğüm sessizlik penceresini her çerçevede yeniden kurar (aksi takdirde yavaş bir GPU, 90s sessizlik penceresinde oyununu kaybeder). `0`/`false` değerini yalnızca ilerleme satırlarını atlayamayan, satır-döngüsü öncesi bir düğüm için ayarlayın |
 | `M8NET_ALIVE_SECS` | canlılık-nabız aralığı (varsayılan `300`): `M8NET alive tip=<h> hits=<n>`, döngü tepesinde **ve verify/spotcheck boşaltımlarının içinde** basılır; düğüm aşağıda ya da bir isabet yoldayken bile log mtime'ı canlılığı yansıtır |
 | `TN_BACKEND` | `wgsl` (varsayılan) / `cuda` / `auto` — yukarıdaki Backend'lere bakın |
 | `TN_SEAL_TRIGGER` | her N kazanılan blokta bir mühür kur (varsayılan `16`, taban `1`) |

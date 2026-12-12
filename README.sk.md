@@ -151,7 +151,7 @@ Miner počúva na `TN_MINER_RPC` (predvolené `127.0.0.1:9121`) a odpovedá na p
 | `TN_POOL_WALLET` | peňaženka poolu, do ktorej sa vyrovnané coinbase automaticky preposielajú (podpísaný záväzok cestuje v hello) |
 | `TN_NODE_TLS` | `1`/`true` volá uzol cez vlastný TLS transport uzla; nenastavené = plaintext; akákoľvek iná hodnota končí s kódom 2 |
 | `TN_NODE_PIN` | otlačky certifikátov oddelené čiarkou (SHA256, hex) vyžadované touto TLS tvárou; prázdne = network-identity politika transportu |
-| `TN_VERIFY_HEARTBEAT` | streamujte `{"vrb"}` progress rámce počas prepočtu verify (štandardne vypnuté; uzol znovu ozbrojuje svoje tiché okno pri každom rámci) |
+| `TN_VERIFY_HEARTBEAT` | streamujte `{"vrb"}` progress rámce počas prepočtu verify — **štandardne zapnuté**; uzol znovu ozbrojuje svoje tiché okno pri každom rámci (inak pomalý GPU prichádza o svoj hlas v tichom okne 90s). Nastavte `0`/`false` iba pre uzol z čias pred line-loop, ktorý nevie preskočiť progress riadky |
 | `M8NET_ALIVE_SECS` | interval liveness heartbeat (predvolené `300`): `M8NET alive tip=<h> hits=<n>` sa tlačí na vrchole slučky **a vnútri verify/spotcheck odpustov**, takže mtime logu odráža životnosť aj keď uzol leží alebo je zásah v letu |
 | `TN_BACKEND` | `wgsl` (predvolené) / `cuda` / `auto` — pozri Backendy vyššie |
 | `TN_SEAL_TRIGGER` | stavať seal každých N vyhraných blokov (predvolené `16`, podlaha `1`) |

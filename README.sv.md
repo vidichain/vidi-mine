@@ -151,7 +151,7 @@ Minern lyssnar på `TN_MINER_RPC` (standard `127.0.0.1:9121`) och svarar på `{"
 | `TN_POOL_WALLET` | poolplånboken som dina uppgjorda coinbase automatiskt vidarebefordras till (signerat åtagande rider med i hello:t) |
 | `TN_NODE_TLS` | `1`/`true` ringer noden via nodens egen TLS-transport; osatt = plaintext; alla andra värden avslutar med kod 2 |
 | `TN_NODE_PIN` | certifikatfingeravtryck separerade med komma (SHA256, hex) som den TLS-ytan kräver; tomt = transportens nätverksidentitetspolicy |
-| `TN_VERIFY_HEARTBEAT` | strömma `{"vrb"}`-progressramar under verify-omräkningen (av som standard; noden armar om sitt tysta fönster vid varje ram) |
+| `TN_VERIFY_HEARTBEAT` | strömma `{"vrb"}`-progressramar under verify-omräkningen — **på som standard**; noden armar om sitt tysta fönster vid varje ram (annars förlorar en långsam GPU sin röst i det tysta fönstret på 90s). Sätt `0`/`false` endast för en nod från före line-loop som inte kan hoppa över progressrader |
 | `M8NET_ALIVE_SECS` | liveness-heartbeat-intervall (standard `300`): `M8NET alive tip=<h> hits=<n>` skrivs vid looptoppen **och inne i verify/spotcheck-dräneringarna**, så loggens mtime speglar livheten även när noden är nere eller en träff är på väg |
 | `TN_BACKEND` | `wgsl` (standard) / `cuda` / `auto` — se Backender ovan |
 | `TN_SEAL_TRIGGER` | bygg ett seal var N vunna block (standard `16`, golv `1`) |

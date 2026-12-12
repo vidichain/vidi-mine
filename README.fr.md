@@ -216,7 +216,7 @@ sont plafonnées et les lignes sont plafonnées à 1 MiB.
 | `TN_POOL_WALLET` | portefeuille du pool vers lequel vos coinbases réglées sont réexpédiées automatiquement (l'engagement signé voyage dans le hello) |
 | `TN_NODE_TLS` | `1`/`true` appelle le nœud via le transport TLS propre du nœud ; non défini = texte brut ; toute autre valeur sort avec le code 2 |
 | `TN_NODE_PIN` | empreintes de certificat séparées par des virgules (SHA256, hex) exigées par cette face TLS ; vide = la politique d'identité réseau du transport |
-| `TN_VERIFY_HEARTBEAT` | diffuse des trames de progression `{"vrb"}` pendant le recalcul de vérification (désactivé par défaut ; le nœud réarme sa fenêtre de silence à chaque trame) |
+| `TN_VERIFY_HEARTBEAT` | diffuse des trames de progression `{"vrb"}` pendant le recalcul de vérification — **activé par défaut** ; le nœud réarme sa fenêtre de silence à chaque trame (sinon, un GPU lent perd son vote à la fenêtre de silence de 90s). Définissez `0`/`false` uniquement pour un nœud antérieur à la boucle de lignes qui ne peut pas ignorer les lignes de progression |
 | `M8NET_ALIVE_SECS` | intervalle du battement de vivacité (par défaut `300`) : `M8NET alive tip=<h> hits=<n>` s'imprime en tête de boucle **et dans les drainages verify/spotcheck**, si bien que le mtime du log reflète la vivacité même si le nœud est tombé ou qu'un succès est en vol |
 | `TN_BACKEND` | `wgsl` (par défaut) / `cuda` / `auto` — voir Backends ci-dessus |
 | `TN_SEAL_TRIGGER` | construit un sceau tous les N blocs gagnés (par défaut `16`, plancher `1`) |

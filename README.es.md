@@ -216,7 +216,7 @@ las conexiones están topadas y las líneas se limitan a 1 MiB.
 | `TN_POOL_WALLET` | billetera del pool a la que tus coinbases liquidadas se reenvían automáticamente (el compromiso firmado viaja en el hello) |
 | `TN_NODE_TLS` | `1`/`true` dializa el nodo a través del transporte TLS propio del nodo; sin definir = texto plano; cualquier otro valor sale con código 2 |
 | `TN_NODE_PIN` | huellas digitales de certificado separadas por comas (SHA256, hex) que exige esa cara TLS; vacío = la política de identidad de red del transporte |
-| `TN_VERIFY_HEARTBEAT` | transmite marcos de progreso `{"vrb"}` durante el recálculo de verificación (apagado por defecto; el nodo rearma su ventana de silencio con cada marco) |
+| `TN_VERIFY_HEARTBEAT` | transmite marcos de progreso `{"vrb"}` durante el recálculo de verificación — **activado por defecto**; el nodo rearma su ventana de silencio con cada marco (de lo contrario, una GPU lenta pierde su voto en la ventana de silencio de 90s). Establezca `0`/`false` solo para un nodo anterior al bucle de líneas que no puede omitir líneas de progreso |
 | `M8NET_ALIVE_SECS` | intervalo del latido de vivacidad (por defecto `300`): `M8NET alive tip=<h> hits=<n>` se imprime al inicio del bucle **y dentro de los drenajes de verify/spotcheck**, así que el mtime del log refleja vivacidad aunque el nodo esté caído o haya un acierto en vuelo |
 | `TN_BACKEND` | `wgsl` (por defecto) / `cuda` / `auto` — ver Backends arriba |
 | `TN_SEAL_TRIGGER` | construye un sello cada N bloques ganados (por defecto `16`, mínimo `1`) |

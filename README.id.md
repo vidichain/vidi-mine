@@ -151,7 +151,7 @@ Penambang mendengarkan pada `TN_MINER_RPC` (baku `127.0.0.1:9121`) dan menjawab 
 | `TN_POOL_WALLET` | wallet pool ke mana coinbase hasil settlement Anda diteruskan otomatis (komitmen bertanda tangan ikut dalam hello) |
 | `TN_NODE_TLS` | `1`/`true` mendial node melalui transport TLS milik node sendiri; kosong = plaintext; nilai lain apa pun keluar dengan kode 2 |
 | `TN_NODE_PIN` | fingerprint sertifikat terpisah koma (SHA256, hex) yang disyaratkan sisi TLS itu; kosong = kebijakan identitas jaringan milik transport |
-| `TN_VERIFY_HEARTBEAT` | alirkan frame progres `{"vrb"}` selama penghitungan ulang verify (mati secara baku; node memasang ulang jendela senyapnya pada setiap frame) |
+| `TN_VERIFY_HEARTBEAT` | alirkan frame progres `{"vrb"}` selama penghitungan ulang verify — **aktif secara baku**; node memasang ulang jendela senyapnya pada setiap frame (jika tidak, GPU yang lambat kehilangan suaranya pada jendela senyap 90s). Atur `0`/`false` hanya untuk node pra-line-loop yang tidak dapat melewati baris progres |
 | `M8NET_ALIVE_SECS` | interval heartbeat liveness (baku `300`): `M8NET alive tip=<h> hits=<n>` tercetak di puncak loop **dan di dalam drain verify/spotcheck**, sehingga mtime log mencerminkan liveness bahkan saat node sedang mati atau sebuah hit sedang berjalan |
 | `TN_BACKEND` | `wgsl` (baku) / `cuda` / `auto` — lihat bagian Backend di atas |
 | `TN_SEAL_TRIGGER` | bangun sebuah seal setiap N blok yang dimenangkan (baku `16`, dasar `1`) |

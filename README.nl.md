@@ -215,7 +215,7 @@ verbindingen zijn gemaximeerd en regels zijn gemaximeerd op 1 MiB.
 | `TN_POOL_WALLET` | pool-wallet waarnaar je vereffende coinbases automatisch worden doorgestuurd (de ondertekende verbintenis reist mee in de hello) |
 | `TN_NODE_TLS` | `1`/`true` belt de node via de eigen TLS-transportlaag van de node; niet ingesteld = platte tekst; elke andere waarde eindigt met code 2 |
 | `TN_NODE_PIN` | met komma's gescheiden certificaat-vingerafdrukken (SHA256, hex) die dat TLS-vlak vereist; leeg = het netwerkidentiteitsbeleid van de transportlaag |
-| `TN_VERIFY_HEARTBEAT` | streamt `{"vrb"}`-voortgangsframes tijdens de herberekening bij verificatie (standaard uit; de node herbewapent zijn stiltevenster bij elk frame) |
+| `TN_VERIFY_HEARTBEAT` | streamt `{"vrb"}`-voortgangsframes tijdens de herberekening bij verificatie — **standaard aan**; de node herbewapent zijn stiltevenster bij elk frame (anders verliest een trage GPU zijn stem in het stiltevenster van 90s). Stel `0`/`false` alleen in voor een node van vóór de line-loop die geen voortgangsregels kan overslaan |
 | `M8NET_ALIVE_SECS` | interval van de levendigheidshartslag (standaard `300`): `M8NET alive tip=<h> hits=<n>` wordt bovenaan de lus afgedrukt **én binnen de verify/spotcheck-drains**, zodat de mtime van het log levendigheid weerspiegelt zelfs als de node neer is of een treffer onderweg is |
 | `TN_BACKEND` | `wgsl` (standaard) / `cuda` / `auto` — zie Backends hierboven |
 | `TN_SEAL_TRIGGER` | bouwt elke N gewonnen blokken een verzegeling (standaard `16`, minimum `1`) |

@@ -151,7 +151,7 @@ VRAM 运行时旋钮（由链接的 `kernels-cuda` 读取，默认全关，`=0`/
 | `TN_POOL_WALLET` | 已结算 coinbase 自动转发到的矿池钱包（签名承诺随 hello 携带） |
 | `TN_NODE_TLS` | `1`/`true` 经节点自身的 TLS 传输拨号连节点；不设 = 明文；任何其他值以退出码 2 退出 |
 | `TN_NODE_PIN` | 该 TLS 面要求的逗号分隔证书指纹（SHA256、hex）；为空 = 传输层的网络身份策略 |
-| `TN_VERIFY_HEARTBEAT` | 在验证重算期间流式发送 `{"vrb"}` 进度帧（默认关闭；节点在每个帧上重新武装其静默窗口） |
+| `TN_VERIFY_HEARTBEAT` | 在验证重算期间流式发送 `{"vrb"}` 进度帧——**默认开启**；节点在每个帧上重新武装其静默窗口（否则，慢速 GPU 将在 90 秒静默窗口内失去其投票）。仅为行循环机制引入前、无法跳过进度行的节点设置 `0`/`false` |
 | `M8NET_ALIVE_SECS` | 存活心跳间隔（默认 `300`）：`M8NET alive tip=<h> hits=<n>` 在循环顶部**以及验证/抽查清空过程内部**打印，因此即使节点宕机或有命中在途，日志 mtime 也能反映存活 |
 | `TN_BACKEND` | `wgsl`（默认）/ `cuda` / `auto`——见上文的「后端」 |
 | `TN_SEAL_TRIGGER` | 每赢 N 个区块构建一个 seal（默认 `16`，下限 `1`） |

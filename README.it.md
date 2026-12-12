@@ -212,7 +212,7 @@ le linee sono limitate a 1 MiB.
 | `TN_POOL_WALLET` | wallet del pool a cui le tue coinbase saldate vengono inoltrate automaticamente (l'impegno firmato viaggia nel hello) |
 | `TN_NODE_TLS` | `1`/`true` chiama il nodo attraverso il trasporto TLS proprio del nodo; non impostato = testo in chiaro; qualsiasi altro valore esce con codice 2 |
 | `TN_NODE_PIN` | impronte dei certificati separate da virgole (SHA256, hex) richieste da quella faccia TLS; vuoto = la policy di identità di rete del trasporto |
-| `TN_VERIFY_HEARTBEAT` | trasmette frame di avanzamento `{"vrb"}` durante il ricalcolo di verifica (spento per impostazione predefinita; il nodo riarma la sua finestra di silenzio a ogni frame) |
+| `TN_VERIFY_HEARTBEAT` | trasmette frame di avanzamento `{"vrb"}` durante il ricalcolo di verifica — **attivo per impostazione predefinita**; il nodo riarma la sua finestra di silenzio a ogni frame (in caso contrario, una GPU lenta perde il suo voto nella finestra di silenzio di 90s). Impostare `0`/`false` solo per un nodo precedente al ciclo di righe che non può saltare le righe di avanzamento |
 | `M8NET_ALIVE_SECS` | intervallo del battito di vitalità (predefinito `300`): `M8NET alive tip=<h> hits=<n>` viene stampato in cima al loop **e dentro i drenaggi verify/spotcheck**, così il mtime del log riflette la vitalità anche con il nodo giù o un colpo in volo |
 | `TN_BACKEND` | `wgsl` (predefinito) / `cuda` / `auto` — vedi Backend sopra |
 | `TN_SEAL_TRIGGER` | costruisce un sigillo ogni N blocchi vinti (predefinito `16`, minimo `1`) |

@@ -151,7 +151,7 @@ Minerul ascultă pe `TN_MINER_RPC` (implicit `127.0.0.1:9121`) și răspunde cer
 | `TN_POOL_WALLET` | portofelul pool-ului către care coinbase-urile settle-uite se înaintează automat (angajamentul semnat călărește în hello) |
 | `TN_NODE_TLS` | `1`/`true` formează numărul către nod prin transportul TLS propriu al nodului; nesetat = plaintext; orice altă valoare iese cu codul 2 |
 | `TN_NODE_PIN` | amprentele certificatelor separate prin virgulă (SHA256, hex) cerute de acea față TLS; gol = politica de identitate de rețea a transportului |
-| `TN_VERIFY_HEARTBEAT` | fluxuie cadre de progres `{"vrb"}` în timpul recalculării verify (oprit implicit; nodul își re-armează fereastra liniștită la fiecare cadru) |
+| `TN_VERIFY_HEARTBEAT` | fluxuie cadre de progres `{"vrb"}` în timpul recalculării verify — **pornit implicit**; nodul își re-armează fereastra liniștită la fiecare cadru (altfel un GPU lent își pierde votul la fereastra liniștită de 90s). Setează `0`/`false` doar pentru un nod de dinainte de line-loop care nu poate sări liniile de progres |
 | `M8NET_ALIVE_SECS` | intervalul de heartbeat de liveness (implicit `300`): `M8NET alive tip=<h> hits=<n>` se tipărește la vârful buclei **și în interiorul golirilor verify/spotcheck**, astfel încât mtime-ul logului reflectă liveness-ul chiar și când nodul e jos sau un hit e în zbor |
 | `TN_BACKEND` | `wgsl` (implicit) / `cuda` / `auto` — vezi Backenduri mai sus |
 | `TN_SEAL_TRIGGER` | construiește un seal la fiecare N blocuri câștigate (implicit `16`, podea `1`) |

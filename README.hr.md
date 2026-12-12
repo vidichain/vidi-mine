@@ -151,7 +151,7 @@ Rudar sluša na `TN_MINER_RPC` (zadano `127.0.0.1:9121`) i odgovara na zahtjeve 
 | `TN_POOL_WALLET` | pool-ov novčanik u koji se naplaćene coinbase-ove automatski prosljeđuju (potpisana obveza jaše na hello) |
 | `TN_NODE_TLS` | `1`/`true` bira čvor kroz čvorov vlastiti TLS prijenos; nepostavljeno = čisti tekst; svaka druga vrijednost izlazi s 2 |
 | `TN_NODE_PIN` | otisci certifikata odvojeni zarezima (SHA256, hex) koje to TLS sučelje traži; prazno = mrežno-identitetska politika prijenosa |
-| `TN_VERIFY_HEARTBEAT` | struji `{"vrb"}` okvire napretka tijekom ponovnog računanja provjere (zadano ugašeno; čvor ponovno naoružava svoje tiho okno na svaki okvir) |
+| `TN_VERIFY_HEARTBEAT` | struji `{"vrb"}` okvire napretka tijekom ponovnog računanja provjere — **zadano uključeno**; čvor ponovno naoružava svoje tiho okno na svaki okvir (inače spor GPU gubi svoj glas u tihom oknu od 90s). Postavite `0`/`false` samo za čvor koji prethodi petlji redaka i ne može preskočiti retke napretka |
 | `M8NET_ALIVE_SECS` | razmak otkucaja živosti (zadano `300`): `M8NET alive tip=<h> hits=<n>` ispisuje se na vrhu petlje **i unutar iscrpljivanja verify/spotcheck**, pa log mtime odražava živost i dok je čvor dolje ili je pogodak u letu |
 | `TN_BACKEND` | `wgsl` (zadano) / `cuda` / `auto` — vidi Backendi gore |
 | `TN_SEAL_TRIGGER` | gradite pečat svakih N osvojenih blokova (zadano `16`, pod `1`) |
