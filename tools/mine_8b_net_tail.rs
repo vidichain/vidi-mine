@@ -1343,6 +1343,20 @@
                                 std::time::Instant::now()
                                     + std::time::Duration::from_secs(FWD_INDEX_RETRY_S),
                             );
+                            // The refusal is an ANSWER: the report is
+                            // resolved (not accepted), so the single-
+                            // in-flight gate must reopen or the paced retry
+                            // below can never fire — the forwarder wedged
+                            // here with no log line at all. The 130s pacing
+                            // window keeps the retry from hot-looping; a
+                            // rebuilt tx over the same nonce is byte-
+                            // identical (the pool's first-binding credits
+                            // that one payment, the node's dedupe answers
+                            // "already pooled" benignly).
+                            if fwd_in_flight == Some(ack_h) {
+                                fwd_in_flight = None;
+                                fwd_in_flight_tx = None;
+                            }
                             if real && fwd_fail_streak >= 5 {
                                 eprintln!("M8NET pool fwd: 5 consecutive failures — stopping auto-fwd (manual intervention face)");
                                 fwd_stopped = true;
