@@ -1,4 +1,6 @@
-# vidi-mine — GPU miner for VIDI
+# vidi-mine — the GPU miner for VIDI
+
+**English** · [العربية](README.ar.md) · [Bahasa Indonesia](README.id.md) · [Deutsch](README.de.md) · [Ελληνικά](README.el.md) · [Español](README.es.md) · [简体中文](README.zh.md) · [Hrvatski](README.hr.md) · [עברית](README.he.md) · [Français](README.fr.md) · [Italiano](README.it.md) · [日本語](README.ja.md) · [Nederlands](README.nl.md) · [한국어](README.ko.md) · [Polski](README.pl.md) · [Português](README.pt.md) · [Русский](README.ru.md) · [Română](README.ro.md) · [Türkçe](README.tr.md) · [Slovenčina](README.sk.md) · [Svenska](README.sv.md)
 
 Mine VIDI on consumer GPUs: the mining work is a real int8 Transformer
 forward pass on the GPU, and every block is verified by peers recomputing it
@@ -6,9 +8,29 @@ bit-exactly. This is the miner application of the VIDI fair-launch project;
 the judge-loop kernel base lives in [`vidi-kernels/`](../vidi-kernels/) and
 the chain rules in [`vidi-node/`](../vidi-node/).
 
+> **Mine on the level. AI work, human vidi.**
+
 Testnet tokens have no value.
 
-## What mining actually is
+## The big picture
+
+VIDI launches fairly: no premine, no investors, no free coins. The only way
+new coins come into existence is that someone's GPU does a real piece of AI
+work — one int8 Transformer forward pass — and the network can re-run that
+exact work to confirm it. This repository contains the program that does
+that work on your GPU.
+
+Three facts define the design:
+
+- **The work is real.** A mining attempt is a genuine inference over a
+  deterministic prompt, not a hash loop with extra steps.
+- **Verification is the same computation.** A block is accepted only after
+  an independent verifier redoes the math bit-for-bit. There is nothing to
+  trust — only something to recompute.
+- **The block reward splits 70 / 30 / 0**: 70% to the miner who found the
+  block, 30% to stakers, 0% to developers. Forever.
+
+## How mining works
 
 One mining **unit** is one honest inference:
 
@@ -20,7 +42,16 @@ prev hash + miner id + nonce + height
         → difficulty check (leading zero bits ≥ target)
 ```
 
-Most units miss. On a hit, the miner assembles the block from the node's
+In plain language, one attempt runs like this:
+
+1. Mix the chain tip, your miner id, a nonce and the block height into a
+   deterministic prompt (PCG64 — plain integer math, no ML framework).
+2. Run the int8 forward pass on that prompt: 5 decoder steps, 4 tokens
+   committed.
+3. Draw the tokens and take their digests.
+4. Check the digest against the difficulty: enough leading zero bits?
+
+Most units miss. On a **hit**, the miner assembles the block from the node's
 template, signs it (ML-DSA-87), and submits it (submit-confirm: the node
 recomputes the forward — asking this GPU, when it is free, to help verify
 its own block). Verification is the same computation, not a spot check:
@@ -30,10 +61,43 @@ The same binary also serves a **verify RPC**: while waiting between units,
 this machine re-verifies remote blocks for the network. One GPU context,
 serial jobs — mining first, verification in the idle windows.
 
-## The program of programs (never hand-edit the miner)
+The miner talks to three network faces:
 
-`crates/vidi-mine/src/bin/mine_8b_net.rs` is a **generated artifact** —
-never touch it by hand. It is assembled mechanically by
+```mermaid
+flowchart LR
+    M["mine_8b_net<br/>(your GPU)"]
+    M -- "TN_NODE_RPC<br/>templates · hit submit" --> N["vidi-node"]
+    M -- "TN_POOL_ADDR<br/>shares · hit relay · settlement" --> P["vidi-pool"]
+    V["other verifiers"] -- "TN_MINER_RPC<br/>verify requests" --> M
+```
+
+## What is in this repo
+
+| path | contents |
+|---|---|
+| `crates/vidi-mine/src/bin/mine_8b_net.rs` | the miner binary source (generated artifact — never hand-edit) |
+| `tools/gen_mine_8b_net.py` | the generator — the single source of the miner |
+| `tools/mine_8b_net_tail.rs` | the network-loop segment the generator consumes |
+| `crates/vidi-mine/tests/p148_spawn_pins.rs` | pins: argument faces are judged before pack/GPU init |
+| `crates/vidi-mine/tests/gen_freshness.rs` | pins: the artifact is byte-fresh vs the generator |
+| `tools/miner-ctl` | fleet ops: start / stop / status (graceful-exit only, no kill path) |
+| `tools/gate_harness.py` | graceful-stop gate: stop detect <5s, clean exit, no panics |
+| `tools/summarize_r3.py` | streaming-state A/B summarizer (bit-exactness gate + verdict) |
+| `tools/drive_r3.sh` | drives the A/B states and feeds the summarizer |
+
+The miner binary is **generated, not written** — the one rule to remember
+about this codebase:
+
+```mermaid
+flowchart LR
+    A["vidi-kernels:<br/>mine_8b.rs<br/>(frozen judge loop)"] --> G["tools/gen_mine_8b_net.py<br/>(mechanical generator)"]
+    B["tools/mine_8b_net_tail.rs<br/>(network loop)"] --> G
+    G --> C["mine_8b_net.rs<br/>(generated miner)"]
+```
+
+### The generator discipline (why you never hand-edit the miner)
+
+`crates/vidi-mine/src/bin/mine_8b_net.rs` is assembled mechanically by
 [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) from two inputs:
 
 | input | what it is |
@@ -41,12 +105,14 @@ never touch it by hand. It is assembled mechanically by
 | `vidi-kernels/.../mine_8b.rs` | the frozen judge-loop base (WGSL kernels, sampler family, pow_seed, chacha20) — copied verbatim, unmodified |
 | [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) | the network-loop fragment that completes `main()`: node RPC, pool client, hit submit, verify server, seal memory, forwarding |
 
-The generator locates every segment by **content anchors**, asserts each
-anchor occurs exactly once inside its search window, runs clone-integrity
-probes and hygiene scans, and only then writes the product (verify-then-
-write: a tripped assert never leaves a broken miner source in the tree).
-Judge-loop drift breaks the generator loudly instead of silently changing
-what the miner computes.
+Why generate instead of writing? Because the judge loop must stay
+**bit-identical** between the miner that mines and every verifier that
+re-checks. The generator locates every segment by **content anchors**,
+asserts each anchor occurs exactly once inside its search window, runs
+clone-integrity probes and hygiene scans, and only then writes the product
+(verify-then-write: a tripped assert never leaves a broken miner source in
+the tree). Judge-loop drift breaks the generator loudly instead of silently
+changing what the miner computes.
 
 A regression test pins this mechanically:
 [`tests/gen_freshness.rs`](crates/vidi-mine/tests/gen_freshness.rs) runs the
@@ -62,24 +128,29 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-## Layout
-
-| path | contents |
-|---|---|
-| `crates/vidi-mine/src/bin/mine_8b_net.rs` | the miner binary source (generated artifact) |
-| `tools/gen_mine_8b_net.py` | the generator — the single source of the miner |
-| `tools/mine_8b_net_tail.rs` | the network-loop segment the generator consumes |
-| `crates/vidi-mine/tests/p148_spawn_pins.rs` | pins: argument faces are judged before pack/GPU init |
-| `crates/vidi-mine/tests/gen_freshness.rs` | pins: the artifact is byte-fresh vs the generator |
-| `tools/miner-ctl` | fleet ops: start / stop / status (graceful-exit only, no kill path) |
-| `tools/gate_harness.py` | graceful-stop gate: stop detect <5s, clean exit, no panics |
-| `tools/summarize_r3.py` | streaming-state A/B summarizer (bit-exactness gate + verdict) |
-| `tools/drive_r3.sh` | drives the A/B states and feeds the summarizer |
-
 Cross-workspace path dependencies (valid inside this monorepo): `tnet-core`
 (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` optional
 (`vidi-kernels`), `vidi-sdk` (the ONE payment builder face — fee pricing).
 The frozen base is read from `vidi-kernels` at generation time.
+
+## Quick start
+
+1. Fetch and verify the weight pack and fixtures with
+   [`vidi-models`](../vidi-models/) (`fetch`, then `verify`; both check
+   SHA256SUMS). The pack ships as a release artifact — never in git.
+2. Generate, then build (see above).
+3. Start a node and note its `--rpc` address. The node's default is
+   `127.0.0.1:9211` while this miner defaults to `127.0.0.1:9111` — set
+   `TN_NODE_RPC` explicitly unless you enjoy talking to nobody.
+4. Export `TN_PACK_DIR` and `TN_U4DIR`, then run
+   `./target/release/mine_8b_net`.
+5. The first run reads the whole pack and is I/O-bound before it is
+   GPU-bound — keep the pack on an SSD, or prewarm the page cache.
+
+Stop gracefully by touching the `TN_STOP_FILE` sentinel — the miner checks
+it at the loop top and at every queued-job boundary (verify and spotcheck
+drains re-probe, so a busy queue cannot hide a stop request) — and let the
+current unit finish. Never hard-kill a GPU process.
 
 ## Backends
 
@@ -103,43 +174,30 @@ miner). `VRAM_LOGITS_I32=1` halves the logits workspace. CUDA needs an
 NVIDIA Turing-class GPU or newer. The WGSL face has no streaming — it is the
 12 GB+ reference path.
 
-## Quick start
+## Mining solo vs mining into a pool
 
-1. Fetch and verify the weight pack and fixtures with
-   [`vidi-models`](../vidi-models/) (`fetch`, then `verify`; both check
-   SHA256SUMS). The pack ships as a release artifact — never in git.
-2. Generate, then build (see above).
-3. Start a node and note its `--rpc` address. The node's default is
-   `127.0.0.1:9211` while this miner defaults to `127.0.0.1:9111` — set
-   `TN_NODE_RPC` explicitly unless you enjoy talking to nobody.
-4. Export `TN_PACK_DIR` and `TN_U4DIR`, then run
-   `./target/release/mine_8b_net`.
-5. The first run reads the whole pack and is I/O-bound before it is
-   GPU-bound — keep the pack on an SSD, or prewarm the page cache.
+Solo: unset `TN_POOL_ADDR` and every found block pays the miner wallet
+directly — the loop is byte-identical with the pre-pool behavior.
 
-Stop gracefully by touching the `TN_STOP_FILE` sentinel — the miner checks
-it at the loop top and at every queued-job boundary (verify and spotcheck
-drains re-probe, so a busy queue cannot hide a stop request) — and let the
-current unit finish. Never hard-kill a GPU process.
+Pool: set `TN_POOL_ADDR` (a `host:port`) and the miner handles shares,
+hit relay, spot-check answers and settlement forwarding. In plain words:
 
-## Mining into a pool
+- each unit that clears the pool's share target is reported as a
+  **share** (pro-rata credit for the round's 70% miner coinbase);
+- a block **hit** is relayed through the pool, which opens a settlement
+  **obligation** — the miner then forwards that round's coinbase to the
+  pool wallet with one funding payment at a time, and reports it;
+- the obligation survives a connection blip: on reconnect the miner
+  re-reports in-flight payments with their original tx ids, and the pool's
+  answers are idempotent (already funded / already paid / unknown round are
+  all benign);
+- five consecutive real forwarding failures flip the forwarder into a
+  manual-intervention state — it stops rather than strikes its way into a
+  ban.
 
-Set `TN_POOL_ADDR` (a `host:port`) and the miner handles shares, hit relay,
-spot-check answers and settlement forwarding; unset = solo (the loop is
-byte-identical with the pre-pool behavior). With `TN_POOL_WALLET` the hello
-carries a signed forwarding commitment; if the pool refuses it, the miner
-retries without it and stays on solo accounting, loudly.
-
-In plain words: each unit that clears the pool's share target is reported as
-a share (pro-rata credit for the round's 70% miner coinbase). A block hit is
-relayed through the pool, which opens a settlement **obligation** — the
-miner then forwards that round's coinbase to the pool wallet with one
-funding payment at a time, and reports it. The obligation survives a
-connection blip: on reconnect the miner re-reports in-flight payments with
-their original tx ids, and the pool's answers are idempotent (already
-funded / already paid / unknown round are all benign). Five consecutive real
-forwarding failures flip the forwarder into a manual-intervention state —
-it stops rather than strikes its way into a ban.
+With `TN_POOL_WALLET` the hello carries a signed forwarding commitment; if
+the pool refuses it, the miner retries without it and stays on solo
+accounting, loudly.
 
 ## Verifying others (the verify RPC)
 
@@ -152,7 +210,7 @@ compare). Malformed requests get a typed refusal — they never kill the
 miner. The job queue is bounded (16; beyond it: a busy reply), connections
 are capped, and lines are capped at 1 MiB.
 
-## Running
+## Running reference
 
 | env | meaning |
 |---|---|
@@ -186,6 +244,46 @@ config (judged in milliseconds, before any GPU init); `3` CUDA KAT/load
 failure (explicit cuda never falls back); `4` key/ACL problem; `5`–`7`
 encode / wire-face / seal-build failures — all loud, all before or between
 rounds.
+
+## Glossary
+
+| term | meaning |
+|---|---|
+| unit | one mining attempt: one complete, honest int8 inference over a nonce-derived prompt |
+| prompt | the input the unit processes, derived deterministically from prev hash + miner id + nonce + height (PCG64) |
+| hit | a unit whose output digest clears the network difficulty (enough leading zero bits) |
+| difficulty | the number of leading zero bits a hit's digest must show; set by the chain and retargeted over time |
+| share | a unit that clears the pool's (lower) share target — proof of work contributed to the pool's round |
+| template | the block skeleton the node hands the miner; a winning unit is assembled into it |
+| coinbase | the block's new-coin output: 70% miner / 30% stakers / 0% developers, forever |
+| seal | the memory structure a miner builds every `TN_SEAL_TRIGGER` won blocks and the node checks |
+| escrow | coins a sealed block holds back until a later seal proves the mining memory is honest |
+| submit-confirm | the node accepts a hit only after recomputing the forward pass bit-exactly |
+| verify RPC | the miner's small server (`TN_MINER_RPC`) answering recompute requests with signed verdicts |
+| spot-check | a lightweight probe confirming a miner really runs the computation it claims |
+| forwarder | the component that settles a pooled hit by paying the round's coinbase to the pool wallet |
+| judge loop | the frozen computation core (in `vidi-kernels`) that defines what every miner and verifier computes |
+| weight pack | the int8 model weights — a release artifact via `vidi-models`, hash-anchored, never in git |
+| fixtures | the per-height mining inputs the chain derives (`TN_U4DIR`) |
+| KAT | known-answer test: fixed vectors backends must reproduce at startup or refuse to run |
+| fail-closed | refuse rather than guess: impossible input stops the operation loudly instead of improvising |
+
+## Reading path (if you want to learn the code)
+
+1. This README — the shape of the system.
+2. [`vidi-kernels/`](../vidi-kernels/) — the judge loop (`mine_8b.rs`): the
+   computation every miner and verifier must reproduce bit-exactly.
+3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — how the artifact
+   is assembled (read the header comments first).
+4. [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) — the network
+   loop: node RPC, pool client, hit submit, verify server, forwarding.
+5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — the pins that keep
+   the artifact honest (freshness + argument faces).
+6. Siblings: [`vidi-node/`](../vidi-node/) (chain rules),
+   [`vidi-models/`](../vidi-models/) (weights),
+   [`vidi-pool/`](../vidi-pool/) (pooled mining),
+   [`vidi-scan/`](../vidi-scan/) (watch the chain),
+   [`vidi-wallet/`](../vidi-wallet/) (keys and payments).
 
 ## What the miner refuses (fail-closed faces)
 
@@ -237,3 +335,9 @@ generator-frozen inputs are covered by the bundled
 VIDI in your product UI or marketing; the obligation attaches to the
 distributed code. You may not use the VIDI name or logo as if your product
 were official.
+
+---
+
+> Translation note: each [`README.<lang>.md`](README.md) in this directory is
+> synced to this English text (dated 2026-12-12). The English text is
+> canonical; translations follow it.
