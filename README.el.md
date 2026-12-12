@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Εξαρτήσεις διαδρομών μεταξύ workspaces (έγκυρα μέσα σε αυτό το monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` προαιρετικά (`vidi-kernels`), `vidi-sdk` (η μοναδική επιφάνεια δημιουργού πληρωμών — τιμολόγηση τελών). Η παγωμένη βάση διαβάζεται από το `vidi-kernels` τη στιγμή της παραγωγής.
+Εξαρτήσεις διαδρομών μεταξύ workspaces (έγκυρα μέσα σε αυτό το monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` προαιρετικά (`vidi-kernels`), `vidi-sdk` (dev-dependency: η επιφάνεια συμμόρφωσης ισότητας byte-προς-byte για τον αυτοτελή δημιουργό συναλλαγών προώθησης). Η παγωμένη βάση διαβάζεται από το `vidi-kernels` τη στιγμή της παραγωγής.
 
 ## Γρήγορη εκκίνηση
 

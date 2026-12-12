@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-跨 workspace 的路径依赖（在本 monorepo 内有效）：`tnet-core`（`vidi-node`）、`pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda`（可选，`vidi-kernels`）、`vidi-sdk`（唯一的支付构建面——费率定价）。冻结基础在生成时从 `vidi-kernels` 读取。
+跨 workspace 的路径依赖（在本 monorepo 内有效）：`tnet-core`（`vidi-node`）、`pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda`（可选，`vidi-kernels`）、`vidi-sdk`（dev-dependency：面向自包含 forward-tx 构建器的字节等同性符合面）。冻结基础在生成时从 `vidi-kernels` 读取。
 
 ## 快速开始
 

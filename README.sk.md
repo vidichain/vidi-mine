@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Závislosti ciest naprieč workspace (platné v tomto monorepozitári): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` voliteľné (`vidi-kernels`), `vidi-sdk` (jedina tvár zostavovača platieb — oceňovanie poplatkov). Zamrznutá základňa sa číta z `vidi-kernels` v čase generovania.
+Závislosti ciest naprieč workspace (platné v tomto monorepozitári): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` voliteľné (`vidi-kernels`), `vidi-sdk` (dev-dependency: tvár zhody bajtovej rovnosti pre samostatného zostavovača preposielacích transakcií). Zamrznutá základňa sa číta z `vidi-kernels` v čase generovania.
 
 ## Rýchly štart
 

@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Među-prostorni putni ovisnosti (važeće unutar ovog monorepo-a): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` neobavezno (`vidi-kernels`), `vidi-sdk` (jedino sučelje graditelja plaćanja — cijenjenje naknada). Smrznuta baza čita se iz `vidi-kernels` u trenutku generiranja.
+Među-prostorni putni ovisnosti (važeće unutar ovog monorepo-a): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` neobavezno (`vidi-kernels`), `vidi-sdk` (dev-dependency: sučelje sukladnosti jednakosti bajt-po-bajt za samodovoljni graditelj transakcija prosljeđivanja). Smrznuta baza čita se iz `vidi-kernels` u trenutku generiranja.
 
 ## Brzi početak
 

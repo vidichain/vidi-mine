@@ -126,7 +126,7 @@ cargo build --release --features cuda
 
 Dépendances de chemins inter-workspace (valables dans ce monorepo) : `tnet-core`
 (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` optionnel (`vidi-kernels`),
-`vidi-sdk` (l'UNIQUE face de construction de paiements — tarification des fees). La base figée est
+`vidi-sdk` (dev-dependency : la face de conformité d'égalité d'octets pour le constructeur forward-tx autonome). La base figée est
 lue depuis `vidi-kernels` au moment de la génération.
 
 ## Démarrage rapide

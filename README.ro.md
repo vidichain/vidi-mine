@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Dependențe de căi între workspace-uri (valabile în acest monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opțional (`vidi-kernels`), `vidi-sdk` (singura față de constructor de plăți — prețuirea comisioanelor). Baza înghețată este citită din `vidi-kernels` la momentul generării.
+Dependențe de căi între workspace-uri (valabile în acest monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opțional (`vidi-kernels`), `vidi-sdk` (dev-dependency: fața de conformitate a egalității byte cu byte pentru constructorul autosuficient de tranzacții de înaintare). Baza înghețată este citită din `vidi-kernels` la momentul generării.
 
 ## Pornire rapidă
 

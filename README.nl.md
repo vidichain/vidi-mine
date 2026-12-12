@@ -126,7 +126,7 @@ cargo build --release --features cuda
 
 Padafhankelijkheden tussen workspaces (geldig binnen deze monorepo): `tnet-core`
 (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` optioneel (`vidi-kernels`),
-`vidi-sdk` (het ENIGE betaalbouwer-vlak — fee-prijsstelling). De bevroren basis wordt bij de
+`vidi-sdk` (dev-dependency: het byte-gelijkheid-conformiteits-vlak voor de zelfstandige forward-tx-builder). De bevroren basis wordt bij de
 generatie uit `vidi-kernels` gelezen.
 
 ## Snelstart

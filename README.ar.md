@@ -97,7 +97,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-اعتماديات مسارات عبر مساحات العمل (صالحة داخل هذا المونوريبو): `tnet-core` (`vidi-node`)، و`pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` اختيارية (`vidi-kernels`)، و`vidi-sdk` (واجهة بانِي المدفوعات الوحيدة — تسعير الرسوم). تُقرأ القاعدة المجمَّدة من `vidi-kernels` وقت التوليد.
+اعتماديات مسارات عبر مساحات العمل (صالحة داخل هذا المونوريبو): `tnet-core` (`vidi-node`)، و`pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` اختيارية (`vidi-kernels`)، و`vidi-sdk` (dev-dependency: واجهة امتثال للمطابقة بايتًا ببايت لبانِي معاملات إعادة التوجيه المُكتفِي ذاتيًا). تُقرأ القاعدة المجمَّدة من `vidi-kernels` وقت التوليد.
 
 ## البداية السريعة
 

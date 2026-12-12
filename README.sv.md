@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Sökvägsberoenden över workspace (giltiga inuti detta monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` valfria (`vidi-kernels`), `vidi-sdk` (den ENDA betalningsbyggarytan — avgiftsprissättning). Den frysta basen läses från `vidi-kernels` vid genereringstidpunkten.
+Sökvägsberoenden över workspace (giltiga inuti detta monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` valfria (`vidi-kernels`), `vidi-sdk` (dev-dependency: bytejämlikhetens överensstämmelseyta för den självständiga byggaren av vidarebefordringstransaktioner). Den frysta basen läses från `vidi-kernels` vid genereringstidpunkten.
 
 ## Snabbstart
 

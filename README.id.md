@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Dependensi path lintas-workspace (berlaku di dalam monorepo ini): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opsional (`vidi-kernels`), `vidi-sdk` (satu-satunya sisi pembangun pembayaran — penetapan biaya). Basis beku dibaca dari `vidi-kernels` pada saat generasi.
+Dependensi path lintas-workspace (berlaku di dalam monorepo ini): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opsional (`vidi-kernels`), `vidi-sdk` (dev-dependency: sisi kesesuaian kesetaraan byte demi byte untuk pembangun transaksi penerusan yang mandiri). Basis beku dibaca dari `vidi-kernels` pada saat generasi.
 
 ## Mulai cepat
 

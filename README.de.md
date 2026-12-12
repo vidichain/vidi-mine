@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Workspace-übergreifende Pfadabhängigkeiten (innerhalb dieses Monorepos gültig): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + optional `kernels-cuda` (`vidi-kernels`), `vidi-sdk` (das EINE Payment-Builder-Face — Fee-Preisgestaltung). Die eingefrorene Basis wird zur Generierungszeit aus `vidi-kernels` gelesen.
+Workspace-übergreifende Pfadabhängigkeiten (innerhalb dieses Monorepos gültig): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + optional `kernels-cuda` (`vidi-kernels`), `vidi-sdk` (Dev-Dependency: das Byte-Gleichheits-Konformitäts-Face für den eigenständigen Forward-Tx-Builder). Die eingefrorene Basis wird zur Generierungszeit aus `vidi-kernels` gelesen.
 
 ## Schnellstart
 

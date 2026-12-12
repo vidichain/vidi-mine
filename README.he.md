@@ -97,7 +97,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-תלויות נתיב בין-מרחבי-עבודה (תקפות בתוך המונוריפו הזה): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` אופציונלי (`vidi-kernels`), `vidi-sdk` (משטח בונה-התשלומים היחיד — תמחור עמלות). הבסיס הקפוא נקרא מ-`vidi-kernels` בזמן החולל.
+תלויות נתיב בין-מרחבי-עבודה (תקפות בתוך המונוריפו הזה): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` אופציונלי (`vidi-kernels`), `vidi-sdk` (dev-dependency: משטח התאמה לשוויון בייט-בייט עבור בונה עסקאות-העברה העצמאי). הבסיס הקפוא נקרא מ-`vidi-kernels` בזמן החולל.
 
 ## התחלה מהירה
 

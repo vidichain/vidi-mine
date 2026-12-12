@@ -127,7 +127,7 @@ cargo build --release --features cuda
 
 Dependencias de ruta entre workspaces (válidas dentro de este monorepo): `tnet-core`
 (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opcional (`vidi-kernels`),
-`vidi-sdk` (la ÚNICA cara de construcción de pagos — precio de fees). La base congelada se lee de
+`vidi-sdk` (dev-dependency: la cara de conformidad de igualdad de bytes para el constructor forward-tx autocontenido). La base congelada se lee de
 `vidi-kernels` en el momento de la generación.
 
 ## Inicio rápido

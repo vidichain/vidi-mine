@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Zależności ścieżkowe między workspace'ami (ważne wewnątrz tego monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opcjonalne (`vidi-kernels`), `vidi-sdk` (jedyny interfejs budowniczego płatności — wycena opłat). Zamrożona baza jest czytana z `vidi-kernels` w czasie generowania.
+Zależności ścieżkowe między workspace'ami (ważne wewnątrz tego monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opcjonalne (`vidi-kernels`), `vidi-sdk` (dev-dependency: interfejs zgodności równości bajt po bajcie dla samowystarczalnego budowniczego transakcji przekazania). Zamrożona baza jest czytana z `vidi-kernels` w czasie generowania.
 
 ## Szybki start
 

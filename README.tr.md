@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Çalışma-alanı-üstü yol bağımlılıkları (bu monorepo içinde geçerli): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` isteğe bağlı (`vidi-kernels`), `vidi-sdk` (tek ödeme kurucu yüzü — ücret fiyatlandırması). Donmuş taban, üretim zamanında `vidi-kernels`'tan okunur.
+Çalışma-alanı-üstü yol bağımlılıkları (bu monorepo içinde geçerli): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` isteğe bağlı (`vidi-kernels`), `vidi-sdk` (dev-dependency: kendi kendine yeterli iletim işlemi kurucusu için bayt-bayt eşitlik uyum yüzü). Donmuş taban, üretim zamanında `vidi-kernels`'tan okunur.
 
 ## Hızlı başlangıç
 

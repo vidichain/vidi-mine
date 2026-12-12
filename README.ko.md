@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-워크스페이스 간 경로 의존성(이 모노레포 안에서 유효): `tnet-core`(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda`(선택, `vidi-kernels`), `vidi-sdk`(유일한 결제 빌더 면 — 수수료 가격 책정). 동결된 기반은 생성 시점에 `vidi-kernels`에서 읽힙니다.
+워크스페이스 간 경로 의존성(이 모노레포 안에서 유효): `tnet-core`(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda`(선택, `vidi-kernels`), `vidi-sdk`(dev-dependency: 자체 완결형 forward-tx 빌더를 위한 바이트 동등성 적합성 면). 동결된 기반은 생성 시점에 `vidi-kernels`에서 읽힙니다.
 
 ## 빠른 시작
 

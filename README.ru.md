@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Межворкспейсные путевые зависимости (действуют внутри этого монорепо): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + опциональный `kernels-cuda` (`vidi-kernels`), `vidi-sdk` (ЕДИНОКРАТНАЯ сторона сборщика платежей — ценообразование комиссий). Замороженная база читается из `vidi-kernels` во время генерации.
+Межворкспейсные путевые зависимости (действуют внутри этого монорепо): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + опциональный `kernels-cuda` (`vidi-kernels`), `vidi-sdk` (dev-dependency: сторона побайтового соответствия для самодостаточного конструктора forward-tx). Замороженная база читается из `vidi-kernels` во время генерации.
 
 ## Быстрый старт
 

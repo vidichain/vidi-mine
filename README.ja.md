@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-ワークスペースをまたぐパス依存（このモノレポ内で有効）：`tnet-core`（`vidi-node`）、`pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda`（オプション、`vidi-kernels`）、`vidi-sdk`（唯一の支払いビルダー面——手数料の価格付け）。凍結された基盤は、生成時に `vidi-kernels` から読み込まれます。
+ワークスペースをまたぐパス依存（このモノレポ内で有効）：`tnet-core`（`vidi-node`）、`pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda`（オプション、`vidi-kernels`）、`vidi-sdk`（dev-dependency：自己完結型 forward-tx ビルダーのためのバイト等価適合面）。凍結された基盤は、生成時に `vidi-kernels` から読み込まれます。
 
 ## クイックスタート
 
