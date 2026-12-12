@@ -1,0 +1,11 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: vidi-mine
+Upstream-Contact: vidichain <dev@vidichain.com>
+Source: https://vidichain.com
+
+Files: *
+Copyright: 2026 The VIDI Project Authors
+License: Apache-2.0
+ The full Apache-2.0 text ships inside this package as
+ /usr/share/doc/vidi-mine/LICENSE; third-party attributions live in
+ /usr/share/doc/vidi-mine/NOTICE.

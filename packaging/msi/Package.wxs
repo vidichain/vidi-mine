@@ -1,0 +1,54 @@
+<!-- Windows Installer database for the VIDI GPU miner (WiX v5, driven by
+     tools/make_release_packages.ps1).
+
+     The package ships the self-contained miner binary (the WGSL reference
+     backend is always present; the CUDA performance backend's
+     sm_86/sm_89/sm_120 kernels are embedded in the executable at build
+     time, fail-closed on other compute capabilities) plus its docs and
+     license. Model weights are deliberately NOT bundled: they are
+     versioned and hash-anchored separately through vidi-models
+     (SHA256SUMS discipline).
+
+     Variables supplied by the build script:
+       $(var.Version)    crate version, e.g. 0.1.0
+       $(var.StagingDir) directory holding the files listed below -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package
+      Name="VIDI Miner"
+      Manufacturer="vidichain"
+      Version="$(var.Version)"
+      UpgradeCode="06f6dce6-35e4-4f38-aee4-a141c6f07521"
+      Scope="perMachine"
+      Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="vidi-mine" />
+    </StandardDirectory>
+    <Feature Id="Main" Title="VIDI Miner" Level="1">
+      <ComponentGroupRef Id="MinerFiles" />
+    </Feature>
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="MinerFiles">
+      <Component Directory="INSTALLFOLDER">
+        <File Id="MinerExe" Name="mine_8b_net.exe" Source="$(var.StagingDir)\mine_8b_net.exe" KeyPath="yes" />
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Id="ReadmeMd" Name="README.md" Source="$(var.StagingDir)\README.md" />
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Id="LicenseFile" Name="LICENSE" Source="$(var.StagingDir)\LICENSE" />
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Id="NoticeFile" Name="NOTICE" Source="$(var.StagingDir)\NOTICE" />
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Id="BuildInfo" Name="BUILD-INFO.txt" Source="$(var.StagingDir)\BUILD-INFO.txt" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

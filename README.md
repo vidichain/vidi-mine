@@ -204,6 +204,25 @@ rounds.
 - A template whose seals/vouches do not re-encode byte-for-byte: typed round
   skip (encoder skew is a version problem, not a crash).
 
+## Release packages
+
+`tools/make_release_packages.ps1` (Windows) and `tools/make_release_packages.sh`
+(Linux) each produce one installer from a CUDA-enabled release build:
+
+- `vidi-mine-<version>-x64.msi` — Windows Installer database (x64), installs
+  to `Program Files\vidi-mine` via a standard wizard.
+- `vidi-mine_<version>-1_amd64.deb` — Debian package (amd64), installs
+  `/usr/bin/mine_8b_net` plus docs under `/usr/share/doc/vidi-mine/`.
+
+Every installer ships a `BUILD-INFO.txt` (git commit, toolchain versions,
+backend matrix) so each download can be traced to the exact tree that built
+it. The model weights are **not** part of any installer — they are versioned
+and hash-anchored separately through [`vidi-models`](../vidi-models/)
+(`fetch`, then `verify`) before the miner starts. The CUDA kernels cover
+sm_86 / sm_89 / sm_120 (RTX 30 / 40 / 50 series); anything else fails closed
+at startup rather than guessing, and the WGSL reference backend remains the
+portable fallback.
+
 ## License
 
 Apache-2.0 — see [`LICENSE`](LICENSE) and the third-party [`NOTICE`](NOTICE).

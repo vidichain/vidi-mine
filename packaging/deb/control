@@ -1,0 +1,20 @@
+Package: vidi-mine
+Version: @DEB_VERSION@
+Section: net
+Priority: optional
+Architecture: amd64
+Maintainer: vidichain <dev@vidichain.com>
+Depends: libc6 (>= 2.32)
+Recommends: nvidia-driver | mesa-vulkan-drivers
+Suggests: vidi-models
+Installed-Size: @INSTALLED_SIZE@
+Description: GPU miner for the VIDI testnet
+ Real int8 LLM forward passes as proof-of-work, accepted only after a
+ bit-exact re-run by the network. One binary, two backends: the WGSL
+ reference backend is always present, the CUDA performance backend serves
+ sm_86/sm_89/sm_120 GPUs with its kernels embedded at build time (other
+ compute capabilities fail closed). Model weights are not part of this
+ package; fetch and verify them with vidi-models before mining.
+ .
+ Runtime configuration is environment-driven; see
+ /usr/share/doc/vidi-mine/README.md after install.

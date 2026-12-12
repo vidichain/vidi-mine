@@ -1,0 +1,59 @@
+#!/usr/bin/env sh
+# Build the Linux release package (.deb) for the VIDI miner.
+#
+# Produces build/release/vidi-mine_<version>-1_amd64.deb from a CUDA-enabled
+# release build of crates/vidi-mine. Requires on PATH: cargo, rustc, nvcc
+# (>= 12.8 so sm_120 is covered), dpkg-deb; and a checkout of the full
+# monorepo, since the miner depends on sibling repos via relative paths.
+#
+# The glibc floor of the binary equals the build host's glibc; BUILD-INFO.txt
+# records it so release pages can state the requirement honestly.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT"
+
+VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/vidi-mine/Cargo.toml | head -1)
+[ -n "$VERSION" ] || { echo "cannot read crate version" >&2; exit 1; }
+DEB_VERSION="$VERSION-1"
+
+# 1. CUDA-enabled release build (sm_86/sm_89/sm_120 SASS embedded via build.rs)
+cargo build --release --features cuda -p vidi-mine
+BIN=target/release/mine_8b_net
+[ -x "$BIN" ] || { echo "build did not produce $BIN" >&2; exit 1; }
+
+# 2. staging tree
+PKG=build/pkg-deb
+rm -rf "$PKG"
+mkdir -p "$PKG/usr/bin" "$PKG/usr/share/doc/vidi-mine" "$PKG/DEBIAN"
+install -m 0755 "$BIN" "$PKG/usr/bin/mine_8b_net"
+install -m 0644 README.md LICENSE NOTICE "$PKG/usr/share/doc/vidi-mine/"
+
+# 3. build provenance record shipped inside the package
+GIT_SHA=$(git rev-parse HEAD)
+RUSTC_V=$(rustc --version)
+NVCC_V=$(nvcc --version | tail -1)
+GLIBC_V=$(ldd --version | head -1 | sed 's/^ldd //')
+INSTALLED_SIZE=$(du -sk --exclude=DEBIAN "$PKG" | cut -f1)
+{
+    echo "VIDI miner release package (Linux)"
+    echo "version: $VERSION"
+    echo "git commit: $GIT_SHA"
+    echo "built: $(date -Is)"
+    echo "host: linux/amd64, deb"
+    echo "rustc: $RUSTC_V"
+    echo "nvcc: $NVCC_V"
+    echo "glibc: built against $GLIBC_V - the deb requires at least this glibc"
+    echo "backends: wgsl (reference) + cuda (performance; sm_86/sm_89/sm_120 SASS embedded, other compute capabilities fail closed)"
+    echo "weights: NOT bundled - fetch and verify them with vidi-models (SHA256SUMS) before mining"
+} > "$PKG/usr/share/doc/vidi-mine/BUILD-INFO.txt"
+
+# 4. debian control file from the template
+sed -e "s|@DEB_VERSION@|$DEB_VERSION|" \
+    -e "s|@INSTALLED_SIZE@|$INSTALLED_SIZE|" \
+    packaging/deb/control > "$PKG/DEBIAN/control"
+install -m 0644 packaging/deb/copyright "$PKG/usr/share/doc/vidi-mine/copyright"
+
+# 5. build the archive (--root-owner-group keeps uid/gid sane when built unprivileged)
+mkdir -p build/release
+dpkg-deb --build --root-owner-group "$PKG" "build/release/vidi-mine_${DEB_VERSION}_amd64.deb"
+echo "OK build/release/vidi-mine_${DEB_VERSION}_amd64.deb"
