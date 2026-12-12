@@ -39,6 +39,10 @@ GIT_SHA=$(git rev-parse HEAD)
 RUSTC_V=$(rustc --version)
 NVCC_V=$(nvcc --version | tail -1)
 GLIBC_V=$(ldd --version | head -1 | sed 's/^ldd //')
+# The honest dependency floor: the highest glibc symbol version the binary
+# actually references. A hand-written floor invites install-then-segfault.
+GLIBC_FLOOR=$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 | cut -d_ -f2)
+[ -n "$GLIBC_FLOOR" ] || { echo "cannot derive glibc floor" >&2; exit 1; }
 INSTALLED_SIZE=$(du -sk --exclude=DEBIAN "$PKG" | cut -f1)
 {
     echo "VIDI miner release package (Linux)"
@@ -55,6 +59,7 @@ INSTALLED_SIZE=$(du -sk --exclude=DEBIAN "$PKG" | cut -f1)
 
 # 4. debian control file from the template
 sed -e "s|@DEB_VERSION@|$DEB_VERSION|" \
+    -e "s|@GLIBC_FLOOR@|$GLIBC_FLOOR|" \
     -e "s|@INSTALLED_SIZE@|$INSTALLED_SIZE|" \
     packaging/deb/control > "$PKG/DEBIAN/control"
 install -m 0644 packaging/deb/copyright "$PKG/usr/share/doc/vidi-mine/copyright"

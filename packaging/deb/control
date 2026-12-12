@@ -4,7 +4,7 @@ Section: net
 Priority: optional
 Architecture: amd64
 Maintainer: vidichain <dev@vidichain.com>
-Depends: libc6 (>= 2.32)
+Depends: libc6 (>= @GLIBC_FLOOR@)
 Recommends: nvidia-driver | mesa-vulkan-drivers
 Suggests: vidi-models
 Installed-Size: @INSTALLED_SIZE@
