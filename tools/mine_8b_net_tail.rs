@@ -1881,7 +1881,7 @@
                     if !paced_out {
                     let coin_m = tnet_core::v03::coinbase_for(fwd_h).0;
                     match node_acct_face(&node_rpc, &miner_addr_hex66) {
-                        Some((balance, acct_nonce)) => {
+                        Some((balance, acct_nonce, registered)) => {
                             // the tx debits amount + fee == coin exactly, so
                             // the gate must test the FULL debit: the old
                             // coin−margin gate admitted balances inside the
@@ -1896,6 +1896,7 @@
                                     &miner_pk_bytes,
                                     coin_m,
                                     acct_nonce,
+                                    registered,
                                 ) {
                                     Ok((tx_id, amount)) => {
                                         println!(
@@ -3232,7 +3233,7 @@ impl std::io::Write for NodeLink {
     }
 }
 
-fn node_acct_face(node_rpc: &str, addr_hex66: &str) -> Option<(u64, u64)> {
+fn node_acct_face(node_rpc: &str, addr_hex66: &str) -> Option<(u64, u64, bool)> {
     use std::io::Write as _;
     let mut link = dial_node(node_rpc, None).ok()?;
     link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
@@ -3243,12 +3244,19 @@ fn node_acct_face(node_rpc: &str, addr_hex66: &str) -> Option<(u64, u64)> {
     read_line_capped(&mut r, &mut line).ok()?;
     let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
     let a = v.get("acct")?;
-    // missing / wrong-type balance or nonce = a garbled answer, not a
-    // zero balance: return None (unreachable) like every other face —
-    // zero-defaults used to silently stall forwarding (balance 0) or
-    // feed nonce 0 into tx builds that then strike the forwarder dead
-    match (a["balance"].as_u64(), a["nonce"].as_u64()) {
-        (Some(b), Some(n)) => Some((b, n)),
+    // missing / wrong-type balance, nonce or registry bit = a garbled
+    // answer, not a zero balance: return None (unreachable) like every
+    // other face — zero-defaults used to silently stall forwarding
+    // (balance 0) or feed nonce 0 into tx builds that then strike the
+    // forwarder dead. The registry bit rides along because an
+    // unregistered account's FIRST spend must carry the pk witness; the
+    // 221's every forward was rejected without it.
+    match (
+        a["balance"].as_u64(),
+        a["nonce"].as_u64(),
+        a["registered"].as_bool(),
+    ) {
+        (Some(b), Some(n), Some(reg)) => Some((b, n, reg)),
         _ => None,
     }
 }
@@ -3278,6 +3286,7 @@ fn fwd_build_and_submit(
     miner_pk: &[u8],
     coinbase_miner_share: u64,
     acct_nonce: u64,
+    registered: bool,
 ) -> Result<(String, u64), String> {
     use std::io::Write as _;
     let pool_wallet_hex = std::env::var("TN_POOL_WALLET")
@@ -3294,7 +3303,12 @@ fn fwd_build_and_submit(
         to: to33,
         amount: coinbase_miner_share,
     }];
-    let mut probe = vidi_sdk::TxBuilder::batch_v03(miner_sk, miner_pk, &ops0, acct_nonce, None)
+    // An unregistered account's FIRST spend must carry the pk witness or
+    // the node refuses it (doomed spend: no registration, no forward ever —
+    // the 221 sat at nonce 0 with every forward rejected). Once registered
+    // the witness is dropped: a later spend must not pretend to be first.
+    let witness: Option<&[u8]> = if registered { None } else { Some(miner_pk) };
+    let mut probe = vidi_sdk::TxBuilder::batch_v03(miner_sk, miner_pk, &ops0, acct_nonce, witness)
         .map_err(|e| e.to_string())?;
     let fee = vidi_sdk::TxBuilder::fee_from_status(&status, &mut probe, 2)
         .map_err(|e| e.to_string())?;
@@ -3305,7 +3319,7 @@ fn fwd_build_and_submit(
         return Err("forward amount rounds to zero — refusing".into());
     }
     let ops = [vidi_sdk::BatchOp::Send { to: to33, amount }];
-    let tx = vidi_sdk::TxBuilder::batch_v03_with_fee(miner_sk, miner_pk, &ops, fee, acct_nonce, None)
+    let tx = vidi_sdk::TxBuilder::batch_v03_with_fee(miner_sk, miner_pk, &ops, fee, acct_nonce, witness)
         .map_err(|e| e.to_string())?;
     let face = tnet_core::v03::encode_tx_v03(&tx).map_err(|e| e.to_string())?;
     // submit (the pool's submit_payout face: a duplicate ack is success —
