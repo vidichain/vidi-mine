@@ -2641,12 +2641,17 @@ fn main() {
     // S2-b index-latency discipline: the pool's per-tx verification can only
     // confirm a payment after it is mined and the index snapshot refreshes.
     // A refusal that merely says "not seen yet" is benign: park the height for
-    // one refresh window and retry; only a real timeout (the tx never lands)
-    // or a non-benign refusal counts toward the manual-intervention latch.
-    // The give-up bound must cover the legitimate worst case — one block
-    // interval (~7-9 min on the current chain) plus one index refresh (~2
-    // min) — or every round's forward is misread as a real failure; re-tune
-    // if the block cadence changes.
+    // one refresh window and retry; only a non-benign refusal counts toward
+    // the manual-intervention latch. An in-flight answer never becomes a
+    // failure by the clock alone: the coinbase a forward spends sits in
+    // mining escrow until the miner seals it, so a legitimate payment can
+    // stay unmined far past any local threshold (the 900s give-up used to
+    // escalate escrow lag into five straight "failures" and killed the
+    // forwarder on a tx that mined minutes later). The pool's own forward
+    // deadline is the only legitimate bound — it arrives as a terminal-state
+    // answer ("round delinquent"), which the benign_absent arm discards
+    // without a strike. The give-up constant now only paces the diagnostic
+    // line that says the payment is still parking.
     const FWD_INDEX_RETRY_S: u64 = 130;
     const FWD_INDEX_GIVEUP_S: u64 = 900;
     let mut fwd_attempt_at: std::collections::HashMap<u64, std::time::Instant> =
@@ -3531,8 +3536,24 @@ fn main() {
                             let first = *fwd_attempt_at
                                 .entry(ack_h)
                                 .or_insert_with(std::time::Instant::now);
-                            let real = !benign_inflight
-                                || first.elapsed().as_secs() >= FWD_INDEX_GIVEUP_S;
+                            // In-flight answers never arm the latch, however
+                            // long they have been pending: escrow/seal lag is
+                            // the pool's clock to judge, not ours (the pool's
+                            // deadline answer is benign_absent above). The
+                            // give-up mark only raises the diagnostic voice.
+                            let real = fwd_refusal_counts(benign_inflight);
+                            if benign_inflight
+                                && first.elapsed().as_secs() >= FWD_INDEX_GIVEUP_S
+                            {
+                                eprintln!(
+                                    "M8NET pool fwd h={ack_h}: still unverified after \
+                                     {FWD_INDEX_GIVEUP_S}s ({err_txt}) — parking, not \
+                                     striking (escrow/seal lag; the pool watcher binds \
+                                     the tx when it mines)"
+                                );
+                                // one note per give-up window, not every retry
+                                fwd_attempt_at.insert(ack_h, std::time::Instant::now());
+                            }
                             if real {
                                 fwd_fail_streak += 1;
                             }
@@ -4906,6 +4927,18 @@ fn fwd_ack_overdue(
     now.duration_since(reported_at).as_secs() >= timeout_s
 }
 
+/// Whether a forward refusal advances the five-strike latch. Only a
+/// refusal that names a REAL fault does; an in-flight answer (payment not
+/// yet in the pool's index because escrow/seal has not released the
+/// coinbase, the round's liquidity clock is unopened on the pool's
+/// follower, or a same-nonce tx funded a sibling round) stays benign
+/// without a time bound. The pool's forwarding deadline is the sole
+/// legitimate clock and it answers as a terminal state, which the
+/// benign_absent arm drops without a strike.
+fn fwd_refusal_counts(benign_inflight: bool) -> bool {
+    !benign_inflight
+}
+
 fn fwd_blocked_note_due(
     last: Option<&(String, std::time::Instant)>,
     state: &str,
@@ -6186,6 +6219,17 @@ mod fwd_serialization_tests {
         ));
         // no prior state always logs
         assert!(fwd_blocked_note_due(None, "any", now, FWD_STATE_NOTE_S));
+    }
+
+    #[test]
+    fn in_flight_refusals_never_arm_the_latch_but_real_faults_do() {
+        // Escrow/seal lag can hold a legitimate payment unmined far past
+        // any local give-up (the 900s escalation killed the forwarder on a
+        // tx that mined minutes later). Only a named real fault may count
+        // toward the five-strike latch; the pool's deadline answer arrives
+        // as a terminal state and is discarded without a strike.
+        assert!(!fwd_refusal_counts(true));
+        assert!(fwd_refusal_counts(false));
     }
 
     /// The root cause of the phantom second payment: the same nonce and
