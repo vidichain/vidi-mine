@@ -225,7 +225,7 @@ are capped, and lines are capped at 1 MiB.
 | `TN_POOL_WALLET` | pool wallet your settled coinbases auto-forward to (signed commitment rides the hello) |
 | `TN_NODE_TLS` | `1`/`true` dials the node through the node's own TLS transport; unset = plaintext; any other value exits 2 |
 | `TN_NODE_PIN` | comma-separated cert fingerprints (SHA256, hex) required by that TLS face; empty = the transport's network-identity policy |
-| `TN_VERIFY_HEARTBEAT` | stream `{"vrb"}` progress frames during verify recompute (off by default; the node re-arms its quiet window on each frame) |
+| `TN_VERIFY_HEARTBEAT` | stream `{"vrb"}` progress frames during verify recompute — **on by default**; the node re-arms its quiet window on each frame (a slow GPU otherwise loses its vote at the 90s silent window). Set `0`/`false` only for a pre-line-loop node that cannot skip progress lines |
 | `M8NET_ALIVE_SECS` | liveness-heartbeat interval (default `300`): `M8NET alive tip=<h> hits=<n>` prints at the loop top **and inside the verify/spotcheck drains**, so the log mtime reflects liveness even while the node is down or a hit is in flight |
 | `TN_BACKEND` | `wgsl` (default) / `cuda` / `auto` — see Backends above |
 | `TN_SEAL_TRIGGER` | build a seal every N won blocks (default `16`, floor `1`) |

@@ -2641,6 +2641,47 @@ fn main() {
     // rounds whose report was written but whose ack died with the socket:
     // drained one per loop onto the fresh session (idempotent pool answers).
     let mut fwd_rereport: Vec<(u64, String)> = Vec::new();
+    // Batch B: forwarder state must survive a process restart. The pool keys
+    // obligations off the miner pk, so a restarted miner that forgot its
+    // unreported rounds (and the tx ids already built for them) left those
+    // rounds to age into DELINQUENT in silence. Journal next to the key:
+    // `P <h>` pending funding, `A <h> <tx>` built and awaiting the ack —
+    // reloaded as re-reports so the pool's idempotent answers close them.
+    let fwd_journal = {
+        let mut p = key_path.clone().into_os_string();
+        p.push(".fwd.journal");
+        std::path::PathBuf::from(p)
+    };
+    if let Ok(text) = std::fs::read_to_string(&fwd_journal) {
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            match (it.next(), it.next(), it.next()) {
+                (Some("P"), Some(h), None) => {
+                    if let Ok(h) = h.parse::<u64>() {
+                        if !pending_fwd.contains(&h) {
+                            pending_fwd.push(h);
+                        }
+                    }
+                }
+                (Some("A"), Some(h), Some(tx)) => {
+                    if let Ok(h) = h.parse::<u64>() {
+                        if !fwd_rereport.iter().any(|(x, _)| *x == h) {
+                            fwd_rereport.push((h, tx.to_string()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !pending_fwd.is_empty() || !fwd_rereport.is_empty() {
+            println!(
+                "M8NET fwd journal: {} pending round(s), {} re-report(s) reloaded",
+                pending_fwd.len(),
+                fwd_rereport.len()
+            );
+        }
+    }
+    let mut fwd_journal_last = String::new();
     let mut fwd_fail_streak: u32 = 0;
     let mut fwd_stopped = false;
     // S2-b index-latency discipline: the pool's per-tx verification can only
@@ -3156,6 +3197,31 @@ fn main() {
     let mut pool_hit_ack: Option<serde_json::Value> = None;
 
     loop {
+        // Persist forwarder state at the loop top (batched: rewrite only when
+        // the serialized face changed). A crash between a push and this point
+        // loses at most the current iteration; the pool's answers are
+        // idempotent, so a re-reported duplicate is benign.
+        {
+            let mut snap = String::new();
+            for h in &pending_fwd {
+                snap.push_str(&format!("P {h}\n"));
+            }
+            for (h, tx, _) in &awaiting_fwd_ack {
+                snap.push_str(&format!("A {h} {tx}\n"));
+            }
+            for (h, tx) in &fwd_rereport {
+                snap.push_str(&format!("A {h} {tx}\n"));
+            }
+            if snap != fwd_journal_last {
+                let tmp =
+                    std::path::PathBuf::from(format!("{}.tmp", fwd_journal.display()));
+                if std::fs::write(&tmp, snap.as_bytes()).is_ok()
+                    && std::fs::rename(&tmp, &fwd_journal).is_ok()
+                {
+                    fwd_journal_last = snap;
+                }
+            }
+        }
         // liveness heartbeat at the loop top — the node-down retry
         // ring, the hit-in-flight poll and the normal round all pass here,
         // so the log always moves and `M8NET alive` is externally
