@@ -39,7 +39,7 @@ prev hash + miner id + nonce + height
         → difficulty check (leading zero bits ≥ target)
 ```
 
-In parole semplici, un tentativo funziona così:
+Un tentativo procede come segue:
 
 1. Mescola la punta della catena, il tuo miner id, un nonce e l'altezza del blocco in un prompt
    deterministico (PCG64 — pura matematica intera, niente framework di ML).
@@ -81,7 +81,7 @@ flowchart LR
 | `tools/summarize_r3.py` | riassuntore A/B dello stato di streaming (porta di esattezza bit per bit + verdetto) |
 | `tools/drive_r3.sh` | guida gli stati A/B e alimenta il riassuntore |
 
-Il binario del miner è **generato, non scritto** — l'unica regola da ricordare di questo codebase:
+Il binario del miner è **generato, non scritto** — il vincolo che governa questo codebase:
 
 ```mermaid
 flowchart LR
@@ -100,7 +100,7 @@ flowchart LR
 | `vidi-kernels/.../mine_8b.rs` | la base congelata del judge loop (kernel WGSL, famiglia di sampler, pow_seed, chacha20) — copiata alla lettera, senza modifiche |
 | [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) | il frammento di loop di rete che completa `main()`: RPC del nodo, client del pool, invio dei colpi, server di verifica, memoria dei sigilli, inoltro |
 
-Perché generare invece di scrivere? Perché il judge loop deve restare **identico bit per bit** tra
+La generazione impone l'invariante centrale: il judge loop deve restare **identico bit per bit** tra
 il miner che mina e ogni verificatore che ricontrolla. Il generatore individua ogni segmento tramite
 **ancore di contenuto**, verifica che ogni ancora compaia esattamente una volta dentro la sua
 finestra di ricerca, esegue sonde di integrità dei cloni e scansioni di igiene, e solo allora
@@ -134,7 +134,7 @@ viene letta da `vidi-kernels` al momento della generazione.
 2. Genera, poi compila (vedi sopra).
 3. Avvia un nodo e annota il suo indirizzo `--rpc`. Il valore predefinito del nodo è
    `127.0.0.1:9211`, mentre questo miner usa per impostazione predefinita `127.0.0.1:9111` —
-   imposta `TN_NODE_RPC` esplicitamente, a meno che tu non abbia piacere di parlare nel vuoto.
+   imposta `TN_NODE_RPC` esplicitamente; i due valori predefiniti non coincidono.
 4. Esporta `TN_PACK_DIR` e `TN_U4DIR`, poi esegui `./target/release/mine_8b_net`.
 5. La prima esecuzione legge tutto il pacchetto ed è limitata dall'I/O prima di essere limitata
    dalla GPU — tieni il pacchetto su un SSD, o preriscalda la cache delle pagine.
@@ -171,7 +171,7 @@ Solo: senza `TN_POOL_ADDR` (non impostato), ogni blocco trovato paga direttament
 miner — il loop è identico byte per byte al comportamento precedente al pool.
 
 Pool: imposta `TN_POOL_ADDR` (un `host:port`) e il miner gestisce share, ritrasmissione dei colpi,
-risposte agli spot-check e inoltro dei saldi. In parole povere:
+risposte agli spot-check e inoltro dei saldi. La meccanica:
 
 - ogni unità che supera l'obiettivo di share del pool viene riportata come uno **share** (credito
   pro-rata sul 70% di coinbase per i miner della round);
@@ -182,7 +182,7 @@ risposte agli spot-check e inoltro dei saldi. In parole povere:
   pagamenti in volo con i loro tx id originali, e le risposte del pool sono idempotenti (già
   finanziata / già pagata / round sconosciuta sono tutte benigne);
 - cinque veri fallimenti di inoltro consecutivi mandano l'inoltratore in uno stato di intervento
-  manuale — si ferma invece di guadagnarsi un ban a colpi di strike.
+  manuale — si ferma invece di accumulare ulteriori strike.
 
 Con `TN_POOL_WALLET`, il saluto iniziale (hello) porta un impegno di inoltro firmato; se il pool lo
 rifiuta, il miner riprova senza e resta sulla contabilità solo, rumorosamente.

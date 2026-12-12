@@ -30,7 +30,7 @@ prev hash + miner id + nonce + height
         → difficulty check (leading zero bits ≥ target)
 ```
 
-I vanligt språk går ett försök till så här:
+Ett försök går till på följande sätt:
 
 1. Blanda samman kedjans spets, ditt miner-id, en nonce och blockhöjden till en deterministisk prompt (PCG64 — ren heltalsmatematik, inget ML-ramverk).
 2. Kör int8-forward pass på den prompten: 5 dekaratorsteg, 4 committade token.
@@ -65,7 +65,7 @@ flowchart LR
 | `tools/summarize_r3.py` | A/B-sammanställare för streamingtillstånd (bitexakthetsport + dom) |
 | `tools/drive_r3.sh` | kör A/B-tillstånden och matar sammanställaren |
 
-Minerbinären är **genererad, inte skriven** — den enda regeln att komma ihåg om den här kodbasen:
+Minerbinären är **genererad, inte skriven** — den styrande begränsningen för den här kodbasen:
 
 ```mermaid
 flowchart LR
@@ -83,7 +83,7 @@ flowchart LR
 | `vidi-kernels/.../mine_8b.rs` | den frysta judge-loop-basen (WGSL-kärnor, samplerfamiljen, pow_seed, chacha20) — kopierad ordagrant, omodifierad |
 | [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) | nätverksloop-fragmentet som fullbordar `main()`: nod-RPC, poolklient, träffinlämning, verifieringsserver, seal-minne, vidarebefordran |
 
-Varför generera i stället för att skriva? För att judge-loopen måste förbli **bitidentisk** mellan minern som gräver och varje verifierare som kontrollerar om. Generatorn lokaliserar varje segment via **innehållsankare**, intygar med assertioner att varje ankare förekommer exakt en gång i sitt sökfönster, kör klonintegritetsprober och hygienskanningar och skriver först därefter produkten (verify-then-write: en utlösd assertion lämnar aldrig en trasig minerkälla i trädet). Drift i judge-loopen bryter generatorn högljutt i stället för att i tysthet ändra vad minern beräknar.
+Genereringen tvingar fram den centrala invarianten: judge-loopen måste förbli **bitidentisk** mellan minern som gräver och varje verifierare som kontrollerar om. Generatorn lokaliserar varje segment via **innehållsankare**, intygar med assertioner att varje ankare förekommer exakt en gång i sitt sökfönster, kör klonintegritetsprober och hygienskanningar och skriver först därefter produkten (verify-then-write: en utlösd assertion lämnar aldrig en trasig minerkälla i trädet). Drift i judge-loopen bryter generatorn högljutt i stället för att i tysthet ändra vad minern beräknar.
 
 Ett regressionstest pinnar detta mekaniskt: [`tests/gen_freshness.rs`](crates/vidi-mine/tests/gen_freshness.rs) kör generatorn in i en scratch-katalog och bytejämför utdata mot den incheckade artefakten — en inaktuell artefakt gör testsviten röd i stället för att åka genom git obemärkt.
 
@@ -101,7 +101,7 @@ Sökvägsberoenden över workspace (giltiga inuti detta monorepo): `tnet-core` (
 
 1. Hämta och verifiera viktpaketet och fixtures med [`vidi-models`](../vidi-models/) (`fetch`, sedan `verify`; båda kontrollerar SHA256SUMS). Paketet levereras som en release-artefakt — aldrig i git.
 2. Generera, sedan bygg (se ovan).
-3. Starta en nod och notera dess `--rpc`-adress. Nodens standard är `127.0.0.1:9211` medan denna miner har standard `127.0.0.1:9111` — sätt `TN_NODE_RPC` explicit om du inte njuter av att prata med ingen.
+3. Starta en nod och notera dess `--rpc`-adress. Nodens standard är `127.0.0.1:9211` medan denna miner har standard `127.0.0.1:9111` — sätt `TN_NODE_RPC` explicit; de två standardvärdena stämmer inte överens.
 4. Exportera `TN_PACK_DIR` och `TN_U4DIR`, kör sedan `./target/release/mine_8b_net`.
 5. Den första körningen läser hela paketet och är I/O-bunden innan den är GPU-bunden — håll paketet på en SSD, eller värm upp page cachen i förväg.
 
@@ -123,12 +123,12 @@ VRAM-runtimeknoppar (lästa av den länkade `kernels-cuda`, alla av som standard
 
 Solo: sätt inte `TN_POOL_ADDR` och varje hittat block betalar direkt till minerplånboken — loopen är byteidentisk med beteendet före poolen.
 
-Pool: sätt `TN_POOL_ADDR` (en `host:port`) och minern hanterar shares, träffrelä, spotcheck-svar och uppgörelsevidarebefordran. I klarspråk:
+Pool: sätt `TN_POOL_ADDR` (en `host:port`) och minern hanterar shares, träffrelä, spotcheck-svar och uppgörelsevidarebefordran. Mekaniken:
 
 - varje enhet som klarar poolens share-mål rapporteras som en **share** (pro-rata-kredit för rondens 70 % miner-coinbase);
 - en block-**träff** vidarebefordras genom poolen, vilket öppnar ett uppgörelses**åtagande** — minern vidarebefordrar sedan rondens coinbase till poolplånboken med en finansieringsbetalning i taget och rapporterar det;
 - åtagandet överlever ett anslutningshack: vid återanslutning rapporterar minern om pågående betalningar med sina ursprungliga tx-id:n, och poolens svar är idempotenta (already funded / already paid / unknown round är alla benigna);
-- fem riktiga vidarebefordringsfel i rad vänder vidarebefordraren till ett tillstånd av manuellt ingripande — den stannar i stället för att slå sig fram till ett bann.
+- fem riktiga vidarebefordringsfel i rad vänder vidarebefordraren till ett tillstånd av manuellt ingripande — den stannar i stället för att ackumulera ytterligare överträdelser.
 
 Med `TN_POOL_WALLET` bär hello:t ett signerat vidarebefordringsåtagande; om poolen avslår det försöker minern igen utan det och stannar kvar på solo-redovisning, högljutt.
 

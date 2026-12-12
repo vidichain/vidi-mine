@@ -42,7 +42,7 @@ prev hash + miner id + nonce + height
         → difficulty check (leading zero bits ≥ target)
 ```
 
-In plain language, one attempt runs like this:
+One attempt proceeds as follows:
 
 1. Mix the chain tip, your miner id, a nonce and the block height into a
    deterministic prompt (PCG64 — plain integer math, no ML framework).
@@ -85,8 +85,8 @@ flowchart LR
 | `tools/summarize_r3.py` | streaming-state A/B summarizer (bit-exactness gate + verdict) |
 | `tools/drive_r3.sh` | drives the A/B states and feeds the summarizer |
 
-The miner binary is **generated, not written** — the one rule to remember
-about this codebase:
+The miner binary is **generated, not written** — the governing constraint
+of this codebase:
 
 ```mermaid
 flowchart LR
@@ -105,7 +105,7 @@ flowchart LR
 | `vidi-kernels/.../mine_8b.rs` | the frozen judge-loop base (WGSL kernels, sampler family, pow_seed, chacha20) — copied verbatim, unmodified |
 | [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) | the network-loop fragment that completes `main()`: node RPC, pool client, hit submit, verify server, seal memory, forwarding |
 
-Why generate instead of writing? Because the judge loop must stay
+Generation enforces the central invariant: the judge loop must stay
 **bit-identical** between the miner that mines and every verifier that
 re-checks. The generator locates every segment by **content anchors**,
 asserts each anchor occurs exactly once inside its search window, runs
@@ -141,7 +141,7 @@ The frozen base is read from `vidi-kernels` at generation time.
 2. Generate, then build (see above).
 3. Start a node and note its `--rpc` address. The node's default is
    `127.0.0.1:9211` while this miner defaults to `127.0.0.1:9111` — set
-   `TN_NODE_RPC` explicitly unless you enjoy talking to nobody.
+   `TN_NODE_RPC` explicitly; the two defaults do not match.
 4. Export `TN_PACK_DIR` and `TN_U4DIR`, then run
    `./target/release/mine_8b_net`.
 5. The first run reads the whole pack and is I/O-bound before it is
@@ -180,7 +180,7 @@ Solo: unset `TN_POOL_ADDR` and every found block pays the miner wallet
 directly — the loop is byte-identical with the pre-pool behavior.
 
 Pool: set `TN_POOL_ADDR` (a `host:port`) and the miner handles shares,
-hit relay, spot-check answers and settlement forwarding. In plain words:
+hit relay, spot-check answers and settlement forwarding. The mechanics:
 
 - each unit that clears the pool's share target is reported as a
   **share** (pro-rata credit for the round's 70% miner coinbase);
@@ -192,8 +192,8 @@ hit relay, spot-check answers and settlement forwarding. In plain words:
   answers are idempotent (already funded / already paid / unknown round are
   all benign);
 - five consecutive real forwarding failures flip the forwarder into a
-  manual-intervention state — it stops rather than strikes its way into a
-  ban.
+  manual-intervention state — it halts rather than accumulating further
+  strikes.
 
 With `TN_POOL_WALLET` the hello carries a signed forwarding commitment; if
 the pool refuses it, the miner retries without it and stays on solo

@@ -30,7 +30,7 @@ prev hash + miner id + nonce + height
         → difficulty check (leading zero bits ≥ target)
 ```
 
-Prostym językiem jedna próba przebiega tak:
+Jedna próba przebiega następująco:
 
 1. Zmieszaj czubek łańcucha, swój identyfikator minera, nonce i wysokość bloku w deterministyczny prompt (PCG64 — zwykła matematyka całkowitoliczbowa, bez frameworka ML).
 2. Wykonaj przebieg w przód int8 na tym prompcie: 5 kroków dekodera, 4 zatwierdzone tokeny.
@@ -65,7 +65,7 @@ flowchart LR
 | `tools/summarize_r3.py` | podsumowywacz stanów streamingu A/B (brama bit-dokładności + werdykt) |
 | `tools/drive_r3.sh` | napędza stany A/B i karmi podsumowywacz |
 
-Binarka minera jest **generowana, nie pisana** — jedyna reguła do zapamiętania o tej bazie kodu:
+Binarka minera jest **generowana, nie pisana** — rządzące ograniczenie tej bazy kodu:
 
 ```mermaid
 flowchart LR
@@ -83,7 +83,7 @@ flowchart LR
 | `vidi-kernels/.../mine_8b.rs` | zamrożona baza pętli sędziowskiej (kernele WGSL, rodzina samplerów, pow_seed, chacha20) — kopiowana verbatim, bez modyfikacji |
 | [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) | fragment pętli sieciowej, który dopełnia `main()`: RPC węzła, klient puli, zgłaszanie trafień, serwer weryfikacji, pamięć seal, przekazywanie |
 
-Dlaczego generować zamiast pisać? Bo pętla sędziowska musi pozostać **bit-identyczna** między minerem, który wydobywa, a każdym weryfikatorem, który sprawdza ponownie. Generator lokalizuje każdy segment po **kotwicach zawartości**, asercją twierdzi, że każda kotwica występuje dokładnie raz w swoim oknie wyszukiwania, uruchamia próby integralności klonu i skany higieny, a dopiero potem zapisuje produkt (verify-then-write: zadziałana asercja nigdy nie zostawia złamanego źródła minera w drzewie). Dryf pętli sędziowskiej psuje generator głośno, zamiast po cichu zmieniać to, co miner oblicza.
+Generowanie wymusza centralny inwariant: pętla sędziowska musi pozostać **bit-identyczna** między minerem, który wydobywa, a każdym weryfikatorem, który sprawdza ponownie. Generator lokalizuje każdy segment po **kotwicach zawartości**, asercją twierdzi, że każda kotwica występuje dokładnie raz w swoim oknie wyszukiwania, uruchamia próby integralności klonu i skany higieny, a dopiero potem zapisuje produkt (verify-then-write: zadziałana asercja nigdy nie zostawia złamanego źródła minera w drzewie). Dryf pętli sędziowskiej psuje generator głośno, zamiast po cichu zmieniać to, co miner oblicza.
 
 Test regresji pinezkuje to mechanicznie: [`tests/gen_freshness.rs`](crates/vidi-mine/tests/gen_freshness.rs) uruchamia generator do katalogu tymczasowego i porównuje wyjście bajt po bajcie z zapisanym artefaktem — nieświeży artefakt czyni zestaw testów czerwonym, zamiast przejechać przez gita niezauważony.
 
@@ -101,7 +101,7 @@ Zależności ścieżkowe między workspace'ami (ważne wewnątrz tego monorepo):
 
 1. Pobierz (fetch) i zweryfikuj pakiet wag oraz fixtures przez [`vidi-models`](../vidi-models/) (`fetch`, potem `verify`; oba sprawdzają SHA256SUMS). Pakiet jest dostarczany jako artefakt wydania — nigdy w gicie.
 2. Wygeneruj, potem zbuduj (patrz wyżej).
-3. Uruchom węzeł i zanotuj jego adres `--rpc`. Domyślna wartość węzła to `127.0.0.1:9211`, podczas gdy ten miner ma domyślnie `127.0.0.1:9111` — ustaw `TN_NODE_RPC` jawnie, chyba że lubisz rozmawiać z nikim.
+3. Uruchom węzeł i zanotuj jego adres `--rpc`. Domyślna wartość węzła to `127.0.0.1:9211`, podczas gdy ten miner ma domyślnie `127.0.0.1:9111` — ustaw `TN_NODE_RPC` jawnie; dwie wartości domyślne się nie zgadzają.
 4. Wyeksportuj `TN_PACK_DIR` i `TN_U4DIR`, potem uruchom `./target/release/mine_8b_net`.
 5. Pierwsze uruchomienie czyta cały pakiet i jest ograniczone przez I/O, zanim stanie się ograniczone przez GPU — trzymaj pakiet na SSD albo wcześniej rozgrzej page cache.
 
@@ -123,12 +123,12 @@ Pokrętła runtime VRAM (czytane przez linkowany `kernels-cuda`, wszystkie domy�
 
 Solo: nie ustawiaj `TN_POOL_ADDR`, a każdy znaleziony blok płaci bezpośrednio portfelowi minera — pętla jest bajt-identyczna z zachowaniem sprzed ery puli.
 
-Pula: ustaw `TN_POOL_ADDR` (`host:port`) i miner obsługuje share'y, retransmisję trafień, odpowiedzi spot-check oraz przekazywanie rozliczeń. Prostymi słowami:
+Pula: ustaw `TN_POOL_ADDR` (`host:port`) i miner obsługuje share'y, retransmisję trafień, odpowiedzi spot-check oraz przekazywanie rozliczeń. Mechanizm:
 
 - każda jednostka, która przeskoczy próg share'ów puli, jest zgłaszana jako **share** (kredyt pro-rata do 70% coinbase górnika w tej rundzie);
 - **trafienie** bloku jest retransmitowane przez pulę, co otwiera **zobowiązanie** rozliczeniowe — miner następnie przekazuje coinbase tej rundy do portfela puli jedną płatnością finansującą na raz i zgłasza to;
 - zobowiązanie przeżywa zacięcie połączenia: po ponownym połączeniu miner zgłasza ponownie płatności w locie z ich oryginalnymi id tx, a odpowiedzi puli są idempotentne (already funded / already paid / unknown round — wszystkie łagodne);
-- pięć kolejnych prawdziwych porażek przekazywania przewraca forwardera w stan interwencji ręcznej — zatrzymuje się, zamiast uderzać aż do bana.
+- pięć kolejnych prawdziwych porażek przekazywania przewraca forwardera w stan interwencji ręcznej — zatrzymuje się, zamiast kumulować kolejne przewinienia.
 
 Z `TN_POOL_WALLET` hello niesie podpisane zobowiązanie przekazania; jeśli pula je odrzuca, miner ponawia bez niego i zostaje przy księgowości solo, głośno.
 

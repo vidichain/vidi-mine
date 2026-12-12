@@ -30,7 +30,7 @@ prev hash + miner id + nonce + height
         → difficulty check (leading zero bits ≥ target)
 ```
 
-În limbaj simplu, o încercare rulează așa:
+O încercare rulează după cum urmează:
 
 1. Amestecă vârful lanțului, id-ul minerului tău, un nonce și înălțimea blocului într-un prompt determinist (PCG64 — matematică pură pe numere întregi, fără framework ML).
 2. Rulează trecerea înainte int8 pe acel prompt: 5 pași de decoder, 4 tokeni confirmați.
@@ -65,7 +65,7 @@ flowchart LR
 | `tools/summarize_r3.py` | rezumator A/B al stărilor de streaming (poarta bit-exactității + verdict) |
 | `tools/drive_r3.sh` | conduce stările A/B și hrănește rezumatorul |
 
-Binarul minerului este **generat, nu scris** — singura regulă de reținut despre această bază de cod:
+Binarul minerului este **generat, nu scris** — constrângerea conducătoare a acestei baze de cod:
 
 ```mermaid
 flowchart LR
@@ -83,7 +83,7 @@ flowchart LR
 | `vidi-kernels/.../mine_8b.rs` | baza înghețată a buclei judge (kerneluri WGSL, familia de samplere, pow_seed, chacha20) — copiată verbatim, nemodificată |
 | [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) | fragmentul buclei de rețea care completează `main()`: RPC nod, client de pool, trimitere de hit-uri, server de verificare, memorie de seal, înaintare |
 
-De ce să generezi în loc să scrii? Pentru că bucla judge trebuie să rămână **identică bit cu bit** între minerul care minează și fiecare verificator care reverifică. Generatorul localizează fiecare segment după **ancore de conținut**, afirmă prin aserțiuni că fiecare ancoră apare exact o dată în fereastra sa de căutare, rulează sonde de integritate a clonelor și scanări de igienă, și abia apoi scrie produsul (verify-then-write: o aserțiune declanșată nu lasă niciodată o sursă de miner ruptă în arbore). Deriva buclei judge rupe generatorul zgomotos în loc să schimbe în tăcere ce calculează minerul.
+Generarea impune invariantul central: bucla judge trebuie să rămână **identică bit cu bit** între minerul care minează și fiecare verificator care reverifică. Generatorul localizează fiecare segment după **ancore de conținut**, afirmă prin aserțiuni că fiecare ancoră apare exact o dată în fereastra sa de căutare, rulează sonde de integritate a clonelor și scanări de igienă, și abia apoi scrie produsul (verify-then-write: o aserțiune declanșată nu lasă niciodată o sursă de miner ruptă în arbore). Deriva buclei judge rupe generatorul zgomotos în loc să schimbe în tăcere ce calculează minerul.
 
 Un test de regresie fixează asta mecanic: [`tests/gen_freshness.rs`](crates/vidi-mine/tests/gen_freshness.rs) rulează generatorul într-un director de lucru temporar și compară byte cu byte ieșirea cu artefactul comis — un artefact învechit face suita de test roșie în loc să treacă prin git neobservată.
 
@@ -101,7 +101,7 @@ Dependențe de căi între workspace-uri (valabile în acest monorepo): `tnet-co
 
 1. Descarcă (fetch) și verifică pachetul de ponderi și fixture-urile cu [`vidi-models`](../vidi-models/) (`fetch`, apoi `verify`; ambele verifică SHA256SUMS). Pachetul vine ca artefact de release — niciodată în git.
 2. Generează, apoi compilează (vezi mai sus).
-3. Pornește un nod și notează-i adresa `--rpc`. Implicitul nodului este `127.0.0.1:9211`, în timp ce acest miner are implicit `127.0.0.1:9111` — setează `TN_NODE_RPC` explicit dacă nu te bucuri să vorbești cu nimeni.
+3. Pornește un nod și notează-i adresa `--rpc`. Implicitul nodului este `127.0.0.1:9211`, în timp ce acest miner are implicit `127.0.0.1:9111` — setează `TN_NODE_RPC` explicit; cele două valori implicite nu coincid.
 4. Exportă `TN_PACK_DIR` și `TN_U4DIR`, apoi rulează `./target/release/mine_8b_net`.
 5. Prima rulare citește tot pachetul și este limitată de I/O înainte de a fi limitată de GPU — ține pachetul pe un SSD sau preîncălzește page cache-ul.
 
@@ -123,12 +123,12 @@ Butonașele runtime VRAM (citite de `kernels-cuda` legat, toate oprite implicit,
 
 Solo: lasă `TN_POOL_ADDR` nesetat și fiecare bloc găsit plătește direct portofelul minerului — bucla este identică byte cu byte cu comportamentul dinainte de pool.
 
-Pool: setează `TN_POOL_ADDR` (un `host:port`) și minerul gestionează share-uri, retransmisia hit-urilor, răspunsurile spot-check și înaintarea settlement-urilor. Pe scurt:
+Pool: setează `TN_POOL_ADDR` (un `host:port`) și minerul gestionează share-uri, retransmisia hit-urilor, răspunsurile spot-check și înaintarea settlement-urilor. Mecanismul:
 
 - fiecare unitate care trece de ținta de share a pool-ului este raportată ca un **share** (credit pro-rata la coinbase-ul de 70% al minerului din runda respectivă);
 - un **hit** de bloc este retransmis prin pool, ceea ce deschide o **obligație** de settlement — minerul apoi înaintează coinbase-ul rundei către portofelul pool-ului cu o singură plată de finanțare odată, și o raportează;
 - obligația supraviețuiește unei întreruperi de conexiune: la reconectare minerul re-raportează plățile în zbor cu id-urile tx originale, iar răspunsurile pool-ului sunt idempotente (already funded / already paid / unknown round — toate benigne);
-- cinci eșecuri reale consecutive de înaintare răsturnacă forwarderul într-o stare de intervenție manuală — se oprește în loc să lovească până la ban.
+- cinci eșecuri reale consecutive de înaintare răsturnacă forwarderul într-o stare de intervenție manuală — se oprește în loc să acumuleze lovituri suplimentare.
 
 Cu `TN_POOL_WALLET`, hello-ul poartă un angajament de înaintare semnat; dacă pool-ul îl refuză, minerul reîncearcă fără el și rămâne pe contabilitate solo, zgomotos.
 

@@ -30,7 +30,7 @@ prev hash + miner id + nonce + height
         → difficulty check (leading zero bits ≥ target)
 ```
 
-Jednoducho povedané, jeden pokus prebieha takto:
+Jeden pokus prebieha nasledovne:
 
 1. Zmiešajte špičku reťazca, svoje id minera, nonce a výšku bloku do deterministického promptu (PCG64 — čistá celočíselná matematika, žiadny ML framework).
 2. Spustite int8 forward priechod na tomto prompte: 5 krokov dekodéra, 4 potvrdené tokeny.
@@ -65,7 +65,7 @@ flowchart LR
 | `tools/summarize_r3.py` | zhrňovač A/B streamingových stavov (brána bit-exactnosti + verdikt) |
 | `tools/drive_r3.sh` | riadi A/B stavy a kŕmi zhrňovač |
 
-Binárka minera je **generovaná, nie písaná** — jediné pravidlo, ktoré si treba zapamätať o tejto kódovej základni:
+Binárka minera je **generovaná, nie písaná** — riadiace obmedzenie tejto kódovej základne:
 
 ```mermaid
 flowchart LR
@@ -83,7 +83,7 @@ flowchart LR
 | `vidi-kernels/.../mine_8b.rs` | zamrznutá základňa judge-slučky (WGSL kernele, rodina samplerov, pow_seed, chacha20) — kopírovaná verbatim, bez úprav |
 | [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) | fragment sieťovej slučky, ktorý dopĺňa `main()`: RPC uzla, klient poolu, odosielanie zásahov, verify server, pamäť sealov, preposielanie |
 
-Prečo generovať namiesto písania? Lebo judge-slučka musí zostať **bit identická** medzi minerom, ktorý ťaží, a každým overovačom, ktorý znovu kontroluje. Generátor lokalizuje každý segment podľa **kotiev obsahu**, asertuje, že každá kotva sa objaví presne raz vo svojom vyhľadávacom okne, spúšťa sondy integrity klonovania a hygienické skeny, a až potom zapíše produkt (verify-then-write: spustený assert nikdy nenechá pokazený zdroj minera v strome). Odchýlka judge-slučky rozbije generátor nahlas namiesto toho, aby potichu zmenila, čo miner počíta.
+Generovanie vynucuje centrálny invariant: judge-slučka musí zostať **bit identická** medzi minerom, ktorý ťaží, a každým overovačom, ktorý znovu kontroluje. Generátor lokalizuje každý segment podľa **kotiev obsahu**, asertuje, že každá kotva sa objaví presne raz vo svojom vyhľadávacom okne, spúšťa sondy integrity klonovania a hygienické skeny, a až potom zapíše produkt (verify-then-write: spustený assert nikdy nenechá pokazený zdroj minera v strome). Odchýlka judge-slučky rozbije generátor nahlas namiesto toho, aby potichu zmenila, čo miner počíta.
 
 Regresný test to pinuje mechanicky: [`tests/gen_freshness.rs`](crates/vidi-mine/tests/gen_freshness.rs) spustí generátor do šrotového adresára a bajtovo porovná výstup s uloženým artefaktom — zatuchnutý artefakt zafarbí testovaciu sadu na červeno namiesto toho, aby prešiel gitom nepovšimnutý.
 
@@ -101,7 +101,7 @@ Závislosti ciest naprieč workspace (platné v tomto monorepozitári): `tnet-co
 
 1. Stiahnite (fetch) a overte balík váh a fixtures cez [`vidi-models`](../vidi-models/) (`fetch`, potom `verify`; obe kontrolujú SHA256SUMS). Balík sa dodáva ako release artefakt — nikdy v gite.
 2. Generujte, potom zostavte (pozri vyššie).
-3. Spustite uzol a zapíšte si jeho `--rpc` adresu. Predvolená hodnota uzla je `127.0.0.1:9211`, kým tento miner má predvolené `127.0.0.1:9111` — nastavte `TN_NODE_RPC` explicitne, pokiaľ si neužívate rozprávanie s nikým.
+3. Spustite uzol a zapíšte si jeho `--rpc` adresu. Predvolená hodnota uzla je `127.0.0.1:9211`, kým tento miner má predvolené `127.0.0.1:9111` — nastavte `TN_NODE_RPC` explicitne; obe predvolené hodnoty sa nezhodujú.
 4. Exportujte `TN_PACK_DIR` a `TN_U4DIR`, potom spustite `./target/release/mine_8b_net`.
 5. Prvý beh číta celý balík a je viazaný na I/O skôr, než je viazaný na GPU — držte balík na SSD alebo vopred zohrejte page cache.
 
@@ -123,12 +123,12 @@ VRAM runtime gombíky (čítané linkovaným `kernels-cuda`, všetky štandardne
 
 Solo: nenastavujte `TN_POOL_ADDR` a každý nájdený blok platí priamo peňaženke minera — slučka je bajtovo identická so správaním pred poolom.
 
-Pool: nastavte `TN_POOL_ADDR` (`host:port`) a miner obsluhuje sharey, relé zásahov, odpovede spot-check a preposielanie vyrovnaní. Jednoducho:
+Pool: nastavte `TN_POOL_ADDR` (`host:port`) a miner obsluhuje sharey, relé zásahov, odpovede spot-check a preposielanie vyrovnaní. Mechanizmus:
 
 - každá jednotka, ktorá prekročí share cieľ poolu, sa hlási ako **share** (pro-rata kredit k 70 % coinbase minera v danom kole);
 - **zásah** bloku sa preposieta cez pool, čo otvára **záväzok** vyrovnania — miner potom preposieta coinbase toho kola do peňaženky poolu jednou financujúcou platbou naraz a hlási to;
 - záväzok prežije zaváhanie spojenia: po opätovnom pripojení miner znovu hlási platby v letu s ich pôvodnými tx id a odpovede poolu sú idempotentné (already funded / already paid / unknown round — všetky benígne);
-- päť po sebe idúcich skutočných zlyhaní preposielania prevráti forwardera do stavu manuálnej intervencie — zastaví sa namiesto toho, aby si udlžal cestu do banu.
+- päť po sebe idúcich skutočných zlyhaní preposielania prevráti forwardera do stavu manuálnej intervencie — zastaví sa namiesto toho, aby hromadil ďalšie tresty.
 
 S `TN_POOL_WALLET` nesie hello podpísaný záväzok preposielania; ak pool ho odmietne, miner skúša znova bez neho a zostáva na solo účtovníctve, nahlas.
 

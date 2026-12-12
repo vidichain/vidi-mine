@@ -41,7 +41,7 @@ prev hash + miner id + nonce + height
         → difficulty check (leading zero bits ≥ target)
 ```
 
-Em linguagem simples, uma tentativa funciona assim:
+Uma tentativa procede da seguinte forma:
 
 1. Mistura a ponta da cadeia, o seu id de minerador, um nonce e a altura do bloco em um prompt
    determinístico (PCG64 — matemática inteira pura, sem framework de ML).
@@ -84,7 +84,7 @@ flowchart LR
 | `tools/summarize_r3.py` | sumarizador A/B do estado de streaming (porta de exatidão bit a bit + veredito) |
 | `tools/drive_r3.sh` | conduz os estados A/B e alimenta o sumarizador |
 
-O binário do minerador é **gerado, não escrito** — a única regra a lembrar sobre este código:
+O binário do minerador é **gerado, não escrito** — a restrição que governa este código:
 
 ```mermaid
 flowchart LR
@@ -103,7 +103,7 @@ flowchart LR
 | `vidi-kernels/.../mine_8b.rs` | a base congelada do loop de julgamento (kernels WGSL, família de samplers, pow_seed, chacha20) — copiada literalmente, sem modificar |
 | [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) | o fragmento do loop de rede que completa `main()`: RPC do nó, cliente de pool, envio de acertos, servidor de verificação, memória de selos, encaminhamento |
 
-Por que gerar em vez de escrever? Porque o loop de julgamento deve permanecer **bit a bit idêntico**
+A geração impõe a invariante central: o loop de julgamento deve permanecer **bit a bit idêntico**
 entre o minerador que minera e cada verificador que reconfere. O gerador
 localiza cada segmento por **âncoras de conteúdo**, verifica que cada âncora ocorre exatamente uma
 vez dentro de sua janela de busca, roda sondas de integridade de clones e varreduras de higiene, e
@@ -136,8 +136,7 @@ lida de `vidi-kernels` no momento da geração.
    de release — nunca no git.
 2. Gere e depois compile (veja acima).
 3. Inicie um nó e anote o endereço `--rpc` dele. O padrão do nó é `127.0.0.1:9211`, enquanto este
-   minerador usa por padrão `127.0.0.1:9111` — defina `TN_NODE_RPC` explicitamente, a menos que
-   você goste de falar com ninguém.
+   minerador usa por padrão `127.0.0.1:9111` — defina `TN_NODE_RPC` explicitamente; os dois valores padrão não coincidem.
 4. Exporte `TN_PACK_DIR` e `TN_U4DIR`, e então execute `./target/release/mine_8b_net`.
 5. A primeira execução lê o pacote inteiro e é limitada por I/O antes de ser limitada pela GPU —
    mantenha o pacote em um SSD, ou pré-aqueça o cache de páginas.
@@ -174,7 +173,7 @@ Solo: sem `TN_POOL_ADDR` (não definido), cada bloco encontrado paga diretamente
 minerador — o loop é idêntico byte a byte ao comportamento anterior ao pool.
 
 Pool: defina `TN_POOL_ADDR` (um `host:port`) e o minerador cuida de shares, retransmissão de
-acertos, respostas a spot-checks e encaminhamento de liquidações. Em palavras simples:
+acertos, respostas a spot-checks e encaminhamento de liquidações. A mecânica:
 
 - cada unidade que supera o alvo de share do pool é reportada como uma **participação (share)**
   (crédito pro-rata sobre os 70% da coinbase de minerador da rodada);
@@ -185,7 +184,7 @@ acertos, respostas a spot-checks e encaminhamento de liquidações. Em palavras 
   em voo com seus tx ids originais, e as respostas do pool são idempotentes (já custeada / já paga /
   rodada desconhecida são todas benignas);
 - cinco falhas reais de encaminhamento consecutivas colocam o encaminhador em um estado de
-  intervenção manual — ele para em vez de acumular strikes até ganhar um banimento.
+  intervenção manual — ele para em vez de acumular mais strikes.
 
 Com `TN_POOL_WALLET`, a saudação inicial (hello) carrega um compromisso de encaminhamento assinado;
 se o pool o recusar, o minerador tenta de novo sem ele e fica na contabilidade solo, de forma

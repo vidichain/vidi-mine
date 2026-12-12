@@ -42,7 +42,7 @@ prev hash + miner id + nonce + height
         → difficulty check (leading zero bits ≥ target)
 ```
 
-En langage clair, une tentative se déroule ainsi :
+Une tentative se déroule ainsi :
 
 1. Mélange la pointe de la chaîne, votre id de mineur, un nonce et la hauteur du bloc en un prompt
    déterministe (PCG64 — math entière pure, pas de framework de ML).
@@ -84,7 +84,7 @@ flowchart LR
 | `tools/summarize_r3.py` | synthétiseur A/B de l'état de streaming (porte d'exactitude bit pour bit + verdict) |
 | `tools/drive_r3.sh` | pilote les états A/B et alimente le synthétiseur |
 
-Le binaire du mineur est **généré, pas écrit** — la seule règle à retenir sur ce code :
+Le binaire du mineur est **généré, pas écrit** — la contrainte directrice de ce code :
 
 ```mermaid
 flowchart LR
@@ -103,7 +103,7 @@ flowchart LR
 | `vidi-kernels/.../mine_8b.rs` | la base figée de la boucle de jugement (kernels WGSL, famille de samplers, pow_seed, chacha20) — copiée telle quelle, sans modification |
 | [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) | le fragment de boucle réseau qui complète `main()` : RPC du nœud, client de pool, soumission des succès, serveur de vérification, mémoire des sceaux, réexpédition |
 
-Pourquoi générer plutôt qu'écrire ? Parce que la boucle de jugement doit rester **identique bit
+La génération impose l'invariant central : la boucle de jugement doit rester **identique bit
 pour bit** entre le mineur qui mine et chaque vérificateur qui recontrôle. Le générateur localise
 chaque segment par **ancres de contenu**, vérifie que chaque ancre apparaît exactement une fois
 dans sa fenêtre de recherche, exécute des sondes d'intégrité de clones et des scans d'hygiène, et
@@ -137,7 +137,7 @@ lue depuis `vidi-kernels` au moment de la génération.
 2. Générez, puis compilez (voir ci-dessus).
 3. Démarrez un nœud et notez son adresse `--rpc`. La valeur par défaut du nœud est
    `127.0.0.1:9211`, tandis que ce mineur utilise par défaut `127.0.0.1:9111` — définissez
-   `TN_NODE_RPC` explicitement, sauf si vous aimez parler dans le vide.
+   `TN_NODE_RPC` explicitement ; les deux valeurs par défaut ne correspondent pas.
 4. Exportez `TN_PACK_DIR` et `TN_U4DIR`, puis lancez `./target/release/mine_8b_net`.
 5. La première exécution lit tout le pack et est limitée par l'I/O avant d'être limitée par le GPU
    — gardez le pack sur un SSD, ou préchauffez le cache de pages.
@@ -175,7 +175,7 @@ mineur — la boucle est identique à l'octet près au comportement d'avant le p
 
 Pool : définissez `TN_POOL_ADDR` (un `host:port`) et le mineur gère les parts (shares), la
 retransmission des succès, les réponses aux contrôles ponctuels et la réexpédition des
-règlements. En termes simples :
+règlements. Le mécanisme :
 
 - chaque unité qui dépasse la cible de share du pool est rapportée comme une **part (share)**
   (crédit au prorata sur les 70 % de coinbase mineur de la manche) ;
@@ -186,7 +186,7 @@ règlements. En termes simples :
   les paiements en vol avec leurs tx ids d'origine, et les réponses du pool sont idempotentes (déjà
   financée / déjà payée / manche inconnue sont toutes bénignes) ;
 - cinq échecs réels de réexpédition consécutifs basculent le réexpéditeur dans un état
-  d'intervention manuelle — il s'arrête plutôt que de se faire bannir à coups de strikes.
+  d'intervention manuelle — il s'arrête plutôt que d'accumuler des strikes supplémentaires.
 
 Avec `TN_POOL_WALLET`, le hello porte un engagement de réexpédition signé ; si le pool le refuse,
 le mineur réessaie sans et reste en comptabilité solo, bruyamment.

@@ -41,7 +41,7 @@ prev hash + miner id + nonce + height
         → difficulty check (leading zero bits ≥ target)
 ```
 
-In gewone taal verloopt een poging zo:
+Een poging verloopt als volgt:
 
 1. Meng de ketentip, je miner-id, een nonce en de blokhoogte tot een deterministische prompt
    (PCG64 — gewone rekenkunde met gehele getallen, geen ML-framework).
@@ -83,7 +83,7 @@ flowchart LR
 | `tools/summarize_r3.py` | A/B-samenvatter voor de streaming-status (poort voor bit-exactheid + oordeel) |
 | `tools/drive_r3.sh` | bestuurt de A/B-statussen en voedt de samenvatter |
 
-De miner-binary is **gegenereerd, niet geschreven** — de enige regel om te onthouden bij deze
+De miner-binary is **gegenereerd, niet geschreven** — de bepalende randvoorwaarde van deze
 codebase:
 
 ```mermaid
@@ -103,7 +103,7 @@ flowchart LR
 | `vidi-kernels/.../mine_8b.rs` | de bevroren basis van de beoordelingslus (WGSL-kernels, samplerfamilie, pow_seed, chacha20) — woordelijk gekopieerd, ongewijzigd |
 | [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) | het netwerklus-fragment dat `main()` voltooit: node-RPC, pool-client, hit-aanbieding, verify-server, verzegelgeheugen, doorsturen |
 
-Waarom genereren in plaats van schrijven? Omdat de beoordelingslus **bit-identiek** moet blijven
+Genereren dwingt de centrale invariant af: de beoordelingslus **bit-identiek** moet blijven
 tussen de miner die mijnt en elke verifier die opnieuw controleert. De generator lokaliseert elk
 segment via **inhoudsankers**, stelt vast dat elke anker exact één keer voorkomt binnen zijn
 zoekvenster, draait kloon-integriteitsproeven en hygiënescans, en pas daarna schrijft hij het
@@ -136,8 +136,8 @@ generatie uit `vidi-kernels` gelezen.
    Het pakket wordt geleverd als release-artefact — nooit in git.
 2. Genereer en bouw daarna (zie boven).
 3. Start een node en noteer het `--rpc`-adres. De standaard van de node is `127.0.0.1:9211`,
-   terwijl deze miner standaard `127.0.0.1:9111` gebruikt — stel `TN_NODE_RPC` expliciet in,
-   tenzij je er plezier in hebt tegen niemand te praten.
+   terwijl deze miner standaard `127.0.0.1:9111` gebruikt — stel `TN_NODE_RPC` expliciet in;
+   de twee standaardwaarden komen niet overeen.
 4. Exporteer `TN_PACK_DIR` en `TN_U4DIR`, en voer daarna `./target/release/mine_8b_net` uit.
 5. De eerste run leest het hele pakket en is I/O-gebonden voordat hij GPU-gebonden is — houd het
    pakket op een SSD, of verwarm de page cache voor.
@@ -174,7 +174,7 @@ Solo: stel `TN_POOL_ADDR` niet in en elk gevonden blok betaalt direct uit aan de
 mijnwerker — de lus is byte-identiek aan het gedrag van vóór de pool.
 
 Pool: stel `TN_POOL_ADDR` in (een `host:port`) en de miner regelt shares, hit-doorgifte,
-antwoorden op spot-checks en het doorsturen van vereffeningen. In gewone woorden:
+antwoorden op spot-checks en het doorsturen van vereffeningen. De werking:
 
 - elke eenheid die de share-doelwaarde van de pool haalt, wordt gerapporteerd als een
   **aandeel (share)** (pro-rata credit op de 70% mijnwerker-coinbase van de ronde);
@@ -185,7 +185,7 @@ antwoorden op spot-checks en het doorsturen van vereffeningen. In gewone woorden
   betalingen onderweg opnieuw met hun oorspronkelijke tx ids, en de antwoorden van de pool zijn
   idempotent (al gefinancierd / al betaald / onbekende ronde zijn allemaal goedaardig);
 - vijf opeenvolgende echte doorstuurfouten zetten de doorstuurder in een staat van handmatige
-  ingreep — hij stopt in plaats van zich via strikes een ban te verdienen.
+  ingreep — hij stopt in plaats van verder strikes te accumuleren.
 
 Met `TN_POOL_WALLET` draagt de hello een ondertekende doorstuurverbintenis; als de pool die
 weigert, probeert de miner het zonder opnieuw en blijft hij luidruchtig op solo-boekhouding.

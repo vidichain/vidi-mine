@@ -30,7 +30,7 @@ prev hash + miner id + nonce + height
         → difficulty check (leading zero bits ≥ target)
 ```
 
-Na običnom jeziku, jedan pokušaj teče ovako:
+Jedan pokušaj teče na sljedeći način:
 
 1. Pomiješajte vrh lanca, svoj rudarski id, nonce i visinu bloka u deterministički prompt (PCG64 — čista cjelobrojna matematika, bez ML okvira).
 2. Pokrenite int8 prolaz unaprijed nad tim promptom: 5 koraka dekodera, 4 predana tokena.
@@ -65,7 +65,7 @@ flowchart LR
 | `tools/summarize_r3.py` | sažimač A/B stanja strujanja (kapija bit-točnosti + presuda) |
 | `tools/drive_r3.sh` | pogoni A/B stanja i hrani sažimača |
 
-Rudarska binarna datoteka je **generirana, ne napisana** — jedino pravilo koje valja zapamtiti o ovoj bazi koda:
+Rudarska binarna datoteka je **generirana, ne napisana** — upravljačko ograničenje ove baze koda:
 
 ```mermaid
 flowchart LR
@@ -83,7 +83,7 @@ flowchart LR
 | `vidi-kernels/.../mine_8b.rs` | smrznuta baza suditeljske petlje (WGSL kerneli, obitelj sampler, pow_seed, chacha20) — kopira se doslovno, neizmijenjena |
 | [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) | segment mrežne petlje koji dovršava `main()`: RPC čvora, klijent poola, predaja pogodaka, poslužitelj provjere, pečatna memorija, prosljeđivanje |
 
-Zašto generirati umjesto pisati? Jer suditeljska petlja mora ostati **bit-identična** između rudara koji rudari i svakog provjeravatelja koji ponovno provjerava. Generator svaki segment locira **sidrima sadržaja**, tvrdi da se svako sidro pojavljuje točno jednom unutar svog prozora pretraživanja, izvodi probe integriteta klona i higijenske skenove, i tek onda piše proizvod (provjeri-pa-piši: pala tvrdnja nikad ne ostavlja pokvaren rudarski izvor u stablu). Odmetanje suditeljske petlje razbija generator naglas umjesto da tiho mijenja što rudar računa.
+Generiranje nameće središnju invarijantu: suditeljska petlja mora ostati **bit-identična** između rudara koji rudari i svakog provjeravatelja koji ponovno provjerava. Generator svaki segment locira **sidrima sadržaja**, tvrdi da se svako sidro pojavljuje točno jednom unutar svog prozora pretraživanja, izvodi probe integriteta klona i higijenske skenove, i tek onda piše proizvod (provjeri-pa-piši: pala tvrdnja nikad ne ostavlja pokvaren rudarski izvor u stablu). Odmetanje suditeljske petlje razbija generator naglas umjesto da tiho mijenja što rudar računa.
 
 Regresijski test to mehanički pribija: [`tests/gen_freshness.rs`](crates/vidi-mine/tests/gen_freshness.rs) pokreće generator u radnu privremenu mapu i bajt-po-bajt uspoređuje izlaz s predanim artefaktom — zastarjeli artefakt oboji testnu garnituru crveno umjesto da jaha po gitu neopažen.
 
@@ -101,7 +101,7 @@ Među-prostorni putni ovisnosti (važeće unutar ovog monorepo-a): `tnet-core` (
 
 1. Dohvatite i provjerite paket težina i fiksature pomoću [`vidi-models`](../vidi-models/) (`fetch`, pa `verify`; oba provjeravaju SHA256SUMS). Paket se isporučuje kao artefakt izdanja — nikad u gitu.
 2. Generirajte, pa gradite (vidi gore).
-3. Pokrenite čvor i zabilježite njegovu `--rpc` adresu. Uobičajeno čvora je `127.0.0.1:9211`, dok ovaj rudar ima zadanu `127.0.0.1:9111` — postavite `TN_NODE_RPC` izričito, osim ako uživate razgovarati s nikim.
+3. Pokrenite čvor i zabilježite njegovu `--rpc` adresu. Uobičajeno čvora je `127.0.0.1:9211`, dok ovaj rudar ima zadanu `127.0.0.1:9111` — postavite `TN_NODE_RPC` izričito; dvije zadane vrijednosti se ne podudaraju.
 4. Izvezite `TN_PACK_DIR` i `TN_U4DIR`, pa pokrenite `./target/release/mine_8b_net`.
 5. Prvi rad čita cijeli paket i ograničen je na I/O prije nego postane ograničen na GPU — držite paket na SSD-ju ili prethodno ugrijte predmemoriju stranica.
 
@@ -123,12 +123,12 @@ VRAM upravljački elementi rada (čita ih povezani `kernels-cuda`, svi su zadano
 
 Solo: maknite postavljanje `TN_POOL_ADDR` i svaki nađeni blok isplaćuje izravno rudarski novčanik — petlja je bajt-identična ponašanju prije poola.
 
-Pool: postavite `TN_POOL_ADDR` (u obliku `host:port`) i rudar upravlja udjelima, prosljeđivanjem pogodaka, odgovorima spot-check i naplatnim prosljeđivanjem. Na običnom jeziku:
+Pool: postavite `TN_POOL_ADDR` (u obliku `host:port`) i rudar upravlja udjelima, prosljeđivanjem pogodaka, odgovorima spot-check i naplatnim prosljeđivanjem. Mehanika:
 
 - svaka jedinica koja prijeđe share cilj poola prijavljuje se kao **udjel** (proporcionalni kredit na rudar-coinbase runde od 70%);
 - **pogodak** bloka prosljeđuje se kroz pool, čime se otvara **obveza** naplate — rudar tada prosljeđuje coinbase te runde u pool-ov novčanik jednim plaćanjem financiranja u jednom trenutku, i prijavljuje ga;
 - obveza preživi trzaj veze: po ponovnom spajanju rudar ponovno prijavljuje plaćanja u letu s njihovim izvornim tx id-ovima, a odgovori poola idempotentni su (već financirano / već plaćeno / nepoznata runda — sve su bezopasne);
-- pet uzastopnih pravih kvarova prosljeđivanja prevrće prosljeđivača u stanje ručne intervencije — zastaje umjesto da udarcima putuje prema zabrani.
+- pet uzastopnih pravih kvarova prosljeđivanja prevrće prosljeđivača u stanje ručne intervencije — zastaje umjesto da dodatno nagomilava udarce.
 
 S `TN_POOL_WALLET` hello nosi potpisanu obvezu prosljeđivanja; ako je pool odbije, rudar ponavlja bez nje i ostaje na solo računovodstvu, glasno.
 

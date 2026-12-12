@@ -30,7 +30,7 @@ prev hash + miner id + nonce + height
         → difficulty check (leading zero bits ≥ target)
 ```
 
-Sade dilde, bir deneme şöyle akar:
+Bir deneme şöyle ilerler:
 
 1. Zincir ucu, madenci kimliğiniz, bir nonce ve blok yüksekliğini deterministik bir prompta harmanlayın (PCG64 — düz tamsayı matematiği, ML çerçevesi yok).
 2. O prompt üzerinde int8 ileri geçişini koşturun: 5 kod çözücü adımı, 4 taahhüt edilmiş token.
@@ -65,7 +65,7 @@ flowchart LR
 | `tools/summarize_r3.py` | akış-durumu A/B özetleyici (bit-tamlık kapısı + hüküm) |
 | `tools/drive_r3.sh` | A/B durumlarını sürer ve özetleyiciyi besler |
 
-Madenci ikili dosyası **üretilir, yazılmaz** — bu kod tabanı hakkında hatırlanacak tek kural:
+Madenci ikili dosyası **üretilir, yazılmaz** — bu kod tabanını yöneten kısıt:
 
 ```mermaid
 flowchart LR
@@ -83,7 +83,7 @@ flowchart LR
 | `vidi-kernels/.../mine_8b.rs` | donmuş hakem döngüsü tabanı (WGSL kernel'ları, sampler ailesi, pow_seed, chacha20) — kelimesi kelimesine kopyalanır, değiştirilmez |
 | [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) | `main()`'i tamamlayan ağ döngüsü parçası: düğüm RPC'si, pool istemcisi, isabet sunumu, doğrulama sunucusu, mühür belleği, iletme |
 
-Neden yazmak yerine üretmek? Çünkü hakem döngüsü, maden çıkaran madenci ile yeniden kontrol eden her doğrulayıcı arasında **bit-düzeyinde özdeş** kalmalıdır. Üreteci her parçayı **içerik çapalarıyla** konumlar, her çapanın arama penceresi içinde tam bir kez gerçekleştiğini doğrular, klon-bütünlüğü prob'ları ve hijyen taramaları çalıştırır, ancak ondan sonra ürünü yazar (doğrula-sonra-yaz: tetiklenen bir onaylama, ağaçta kırık bir madenci kaynağı bırakmaz). Hakem döngüsü kayması, üreteci gürültüyle kırar; madencinin hesapladığını sessizce değiştirmez.
+Üretim, merkezi değişmezi uygular: hakem döngüsü, maden çıkaran madenci ile yeniden kontrol eden her doğrulayıcı arasında **bit-düzeyinde özdeş** kalmalıdır. Üreteci her parçayı **içerik çapalarıyla** konumlar, her çapanın arama penceresi içinde tam bir kez gerçekleştiğini doğrular, klon-bütünlüğü prob'ları ve hijyen taramaları çalıştırır, ancak ondan sonra ürünü yazar (doğrula-sonra-yaz: tetiklenen bir onaylama, ağaçta kırık bir madenci kaynağı bırakmaz). Hakem döngüsü kayması, üreteci gürültüyle kırar; madencinin hesapladığını sessizce değiştirmez.
 
 Bir regresyon testi bunu mekanik olarak sabitler: [`tests/gen_freshness.rs`](crates/vidi-mine/tests/gen_freshness.rs), üreteci geçici bir dizinde koşturur ve çıktıyı işlenen artefaktla bayt-bayt karşılaştırır — bayat bir artefakt, git'te fark edilmeden gezmek yerine test süitini kızartır.
 
@@ -101,7 +101,7 @@ cargo build --release --features cuda
 
 1. Ağırlık paketini ve fixture'ları [`vidi-models`](../vidi-models/) ile çekin ve doğrulayın (`fetch`, sonra `verify`; ikisi de SHA256SUMS'u denetler). Paket bir sürüm artefaktı olarak gelir — asla git'te değil.
 2. Üretin, sonra derleyin (yukarıya bakın).
-3. Bir düğüm başlatın ve `--rpc` adresini not edin. Düğümün varsayılanı `127.0.0.1:9211` iken bu madencinin varsayılanı `127.0.0.1:9111`'dir — kimseyle konuşmaktan zevk almadıkça `TN_NODE_RPC`'yi açıkça ayarlayın.
+3. Bir düğüm başlatın ve `--rpc` adresini not edin. Düğümün varsayılanı `127.0.0.1:9211` iken bu madencinin varsayılanı `127.0.0.1:9111`'dir — iki varsayılan birbirini tutmaz; `TN_NODE_RPC`'yi açıkça ayarlayın.
 4. `TN_PACK_DIR` ve `TN_U4DIR`'i dışa aktarın, sonra `./target/release/mine_8b_net` koşturun.
 5. İlk koşum tüm paketi okur ve GPU'ya bağımlı olmadan önce G/Ç'ye bağımlıdır — paketi SSD'de tutun ya da sayfa önbelleğini önceden ısıtın.
 
@@ -123,12 +123,12 @@ VRAM çalışma-zamanı düğmeleri (bağlı `kernels-cuda` okur; tümü varsay�
 
 Solo: `TN_POOL_ADDR`'i kaldırın ve bulunan her blok doğrudan madenci cüzdanını öder — döngü, havuz-öncesi davranışla bayt-bayt özdeştir.
 
-Havuz: `TN_POOL_ADDR`'i ayarlayın (bir `host:port`) ve madenci payları, isabet aktarımını, spot-check yanıtlarını ve ödeme iletmesini yönetir. Sade dilde:
+Havuz: `TN_POOL_ADDR`'i ayarlayın (bir `host:port`) ve madenci payları, isabet aktarımını, spot-check yanıtlarını ve ödeme iletmesini yönetir. Mekanizma:
 
 - havuzun pay hedefini geçen her birim bir **pay (share)** olarak raporlanır (turun %70'lik madenci coinbase'ine orantılı kredi);
 - bir blok **isabeti** havuz üzerinden aktarılır, bu da bir ödeme **yükümlülüğü** açar — madenci sonra o turun coinbase'ini havuz cüzdanına bir seferde bir finansman ödemesiyle iletir ve raporlar;
 - yükümlülük bir bağlantı çakmasından sağ çıkar: yeniden bağlanınca madenci, uçuştaki ödemeleri özgün tx id'leriyle yeniden raporlar ve havuzun yanıtları idempotenttir (zaten finanse edildi / zaten ödendi / bilinmeyen tur — hepsi zararsız);
-- üst üste beş gerçek iletme başarısızlığı, ileteci manuel müdahale durumuna çevirir — yasaklamaya vuruşlarla yürümek yerine durur.
+- üst üste beş gerçek iletme başarısızlığı, ileteci manuel müdahale durumuna çevirir — daha fazla vuruş biriktirmek yerine durur.
 
 `TN_POOL_WALLET` ile hello, imzalı bir iletme taahhüdü taşır; havuz onu reddederse madenci onsuz yeniden dener ve solo muhasebede kalır, yüksek sesle.
 

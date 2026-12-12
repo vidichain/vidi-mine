@@ -30,7 +30,7 @@ prev hash + miner id + nonce + height
         → difficulty check (leading zero bits ≥ target)
 ```
 
-Dalam bahasa sederhana, satu upaya berjalan seperti ini:
+Satu upaya berjalan sebagai berikut:
 
 1. Campur chain tip, id penambang Anda, sebuah nonce, dan tinggi blok menjadi sebuah prompt deterministik (PCG64 — matematika integer murni, tanpa framework ML).
 2. Jalankan forward pass int8 pada prompt itu: 5 langkah decoder, 4 token yang dikomit.
@@ -65,7 +65,7 @@ flowchart LR
 | `tools/summarize_r3.py` | perangkum A/B keadaan streaming (gerbang bit-exactness + vonis) |
 | `tools/drive_r3.sh` | menjalankan keadaan A/B dan memberi makan perangkum |
 
-Biner penambang **dihasilkan, bukan ditulis** — satu aturan yang perlu diingat tentang basis kode ini:
+Biner penambang **dihasilkan, bukan ditulis** — kendala yang mengatur basis kode ini:
 
 ```mermaid
 flowchart LR
@@ -83,7 +83,7 @@ flowchart LR
 | `vidi-kernels/.../mine_8b.rs` | basis judge-loop beku (kernel WGSL, keluarga sampler, pow_seed, chacha20) — disalin verbatim, tanpa modifikasi |
 | [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) | fragmen loop jaringan yang melengkapi `main()`: RPC node, klien pool, submit hit, server verify, memori seal, penerusan |
 
-Mengapa menghasilkan, bukan menulis? Karena judge loop harus tetap **bit-identik** antara penambang yang menambang dan setiap verifier yang memeriksa ulang. Generator menemukan setiap segmen dengan **jangkar konten**, menegaskan (assert) bahwa setiap jangkar muncul tepat satu kali di dalam jendela pencariannya, menjalankan probe integritas klon dan pemindaian higiene, dan hanya setelah itu menulis produknya (verify-then-write: assert yang terpicu tidak pernah meninggalkan kode sumber penambang yang rusak di dalam pohon). Drift pada judge loop mematahkan generator dengan keras, bukan mengubah diam-diam apa yang dihitung penambang.
+Generasi menegakkan invarian utama: judge loop harus tetap **bit-identik** antara penambang yang menambang dan setiap verifier yang memeriksa ulang. Generator menemukan setiap segmen dengan **jangkar konten**, menegaskan (assert) bahwa setiap jangkar muncul tepat satu kali di dalam jendela pencariannya, menjalankan probe integritas klon dan pemindaian higiene, dan hanya setelah itu menulis produknya (verify-then-write: assert yang terpicu tidak pernah meninggalkan kode sumber penambang yang rusak di dalam pohon). Drift pada judge loop mematahkan generator dengan keras, bukan mengubah diam-diam apa yang dihitung penambang.
 
 Sebuah tes regresi mematok ini secara mekanis: [`tests/gen_freshness.rs`](crates/vidi-mine/tests/gen_freshness.rs) menjalankan generator ke direktori goresan dan membandingkan keluarannya byte demi byte dengan artefak yang di-commit — artefak yang basi membuat suite tes menjadi merah, bukan lewat di git tanpa terlihat.
 
@@ -101,7 +101,7 @@ Dependensi path lintas-workspace (berlaku di dalam monorepo ini): `tnet-core` (`
 
 1. Ambil (fetch) dan verifikasi paket bobot serta fixtures dengan [`vidi-models`](../vidi-models/) (`fetch`, lalu `verify`; keduanya memeriksa SHA256SUMS). Paket dikirim sebagai artefak rilis — tidak pernah di git.
 2. Generasi, lalu bangun (lihat di atas).
-3. Jalankan sebuah node dan catat alamat `--rpc`-nya. Baku node adalah `127.0.0.1:9211` sedangkan penambang ini baku ke `127.0.0.1:9111` — atur `TN_NODE_RPC` secara eksplisit kecuali Anda menikmati berbicara dengan tidak ada siapa pun.
+3. Jalankan sebuah node dan catat alamat `--rpc`-nya. Baku node adalah `127.0.0.1:9211` sedangkan penambang ini baku ke `127.0.0.1:9111` — atur `TN_NODE_RPC` secara eksplisit; kedua nilai baku tidak cocok.
 4. Ekspor `TN_PACK_DIR` dan `TN_U4DIR`, lalu jalankan `./target/release/mine_8b_net`.
 5. Jalankan pertama membaca seluruh paket dan dibatasi I/O sebelum dibatasi GPU — simpan paket di SSD, atau hangatkan page cache lebih dulu.
 
@@ -123,12 +123,12 @@ Kenop runtime VRAM (dibaca oleh `kernels-cuda` yang ditautkan, semuanya mati sec
 
 Solo: kosongkan `TN_POOL_ADDR` dan setiap blok yang ditemukan membayar wallet penambang secara langsung — loop-nya identik byte demi byte dengan perilaku sebelum ada pool.
 
-Pool: atur `TN_POOL_ADDR` (sebuah `host:port`) dan penambang menangani share, relai hit, jawaban spot-check, dan penerusan settlement. Dalam bahasa sederhana:
+Pool: atur `TN_POOL_ADDR` (sebuah `host:port`) dan penambang menangani share, relai hit, jawaban spot-check, dan penerusan settlement. Mekanismenya:
 
 - setiap unit yang melampaui target share pool dilaporkan sebagai sebuah **share** (kredit pro-rata untuk coinbase 70% penambang pada ronde tersebut);
 - sebuah **hit** blok direlai melalui pool, yang membuka sebuah **kewajiban** settlement — penambang kemudian meneruskan coinbase ronde itu ke wallet pool dengan satu pembayaran pendanaan pada satu waktu, dan melaporkannya;
 - kewajiban itu bertahan melawan gangguan koneksi: saat tersambung kembali, penambang melaporkan ulang pembayaran yang sedang berjalan dengan id tx aslinya, dan jawaban pool bersifat idempoten (already funded / already paid / unknown round semuanya benign);
-- lima kegagalan penerusan yang sungguhan berturut-turut membalikkan forwarder ke keadaan intervensi manual — ia berhenti daripada melawan sampai kena ban.
+- lima kegagalan penerusan yang sungguhan berturut-turut membalikkan forwarder ke keadaan intervensi manual — ia berhenti daripada mengumpulkan pelanggaran tambahan.
 
 Dengan `TN_POOL_WALLET`, hello membawa komitmen penerusan yang ditandatangani; jika pool menolaknya, penambang mencoba lagi tanpa itu dan tetap pada pembukuan solo, dengan keras.
 

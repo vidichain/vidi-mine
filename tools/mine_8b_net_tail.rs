@@ -378,12 +378,17 @@
                         return;
                     }
                     // V2-2: stream {"vrb":...} progress lines while the job
-                    // runs (env TN_VERIFY_HEARTBEAT at the deploy window; OFF
-                    // by default — an old ordering reads ONE line and would
-                    // take the heartbeat as the answer). Heartbeats let the
-                    // ordering's line loop keep the session alive well past a
-                    // short quiet window instead of the blind 590s wait.
-                    let hb = std::env::var("TN_VERIFY_HEARTBEAT").is_ok();
+                    // runs. ON by default at release: the ordering's line loop
+                    // re-arms its quiet deadline on each frame, and a slow GPU
+                    // (228s observed on a 3060 under mining load) would
+                    // otherwise be cut at the 90s silent window even though
+                    // the peer is healthy and recomputing. `TN_VERIFY_HEARTBEAT=0`
+                    // (or `false`) restores the old one-line face for a
+                    // pre-line-loop ordering that cannot skip progress lines.
+                    let hb = match std::env::var("TN_VERIFY_HEARTBEAT") {
+                        Ok(v) => !(v == "0" || v.eq_ignore_ascii_case("false")),
+                        Err(_) => true,
+                    };
                     let answer = if hb {
                         let mut waited: u64 = 0;
                         loop {

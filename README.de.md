@@ -30,7 +30,7 @@ prev hash + miner id + nonce + height
         → difficulty check (leading zero bits ≥ target)
 ```
 
-In einfachen Worten läuft ein Versuch so ab:
+Ein Versuch läuft wie folgt ab:
 
 1. Vermische Chain-Tip, Ihre Miner-ID, eine Nonce und die Blockhöhe zu einem deterministischen Prompt (PCG64 — schlichte Integer-Mathematik, kein ML-Framework).
 2. Führe den int8-Forward-Pass auf diesem Prompt aus: 5 Decoder-Schritte, 4 committed Tokens.
@@ -65,7 +65,7 @@ flowchart LR
 | `tools/summarize_r3.py` | A/B-Summarizer für Streaming-Zustände (Bit-Exaktheits-Gate + Urteil) |
 | `tools/drive_r3.sh` | treibt die A/B-Zustände an und füttert den Summarizer |
 
-Das Miner-Binary ist **generiert, nicht geschrieben** — die eine Regel, die man sich zu dieser Codebasis merken muss:
+Das Miner-Binary ist **generiert, nicht geschrieben** — die maßgebliche Randbedingung dieser Codebasis:
 
 ```mermaid
 flowchart LR
@@ -83,7 +83,7 @@ flowchart LR
 | `vidi-kernels/.../mine_8b.rs` | die eingefrorene Basis der Judge-Loop (WGSL-Kernel, Sampler-Familie, pow_seed, chacha20) — wortwörtlich kopiert, unverändert |
 | [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) | das Fragment des Netzwerk-Loops, das `main()` vervollständigt: Node-RPC, Pool-Client, Treffer-Einreichung, Verify-Server, Seal-Gedächtnis, Forwarding |
 
-Warum generieren statt schreiben? Weil die Judge-Loop zwischen dem Miner, der mint, und jedem Verifizierer, der nachprüft, **bit-identisch** bleiben muss. Der Generator findet jedes Segment über **Inhaltsanker**, stellt sicher, dass jeder Anker in seinem Suchfenster exakt einmal vorkommt, fährt Klon-Integritätsprobes und Hygiene-Scans und schreibt das Produkt erst danach (verify-then-write: ein ausgelöster Assert hinterlässt nie eine kaputte Miner-Quelle im Baum). Drift der Judge-Loop bricht den Generator laut, statt still zu verändern, was der Miner berechnet.
+Die Generierung erzwingt die zentrale Invariante: die Judge-Loop muss zwischen dem Miner, der mint, und jedem Verifizierer, der nachprüft, **bit-identisch** bleiben. Der Generator findet jedes Segment über **Inhaltsanker**, stellt sicher, dass jeder Anker in seinem Suchfenster exakt einmal vorkommt, fährt Klon-Integritätsprobes und Hygiene-Scans und schreibt das Produkt erst danach (verify-then-write: ein ausgelöster Assert hinterlässt nie eine kaputte Miner-Quelle im Baum). Drift der Judge-Loop bricht den Generator laut, statt still zu verändern, was der Miner berechnet.
 
 Ein Regressionstest pinnt das mechanisch fest: [`tests/gen_freshness.rs`](crates/vidi-mine/tests/gen_freshness.rs) lässt den Generator in ein Scratch-Verzeichnis laufen und vergleicht die Ausgabe byte-weise mit dem eingecheckten Artefakt — ein veraltetes Artefakt färbt die Testsuite rot, statt unbemerkt im Git mitzufahren.
 
@@ -101,7 +101,7 @@ Workspace-übergreifende Pfadabhängigkeiten (innerhalb dieses Monorepos gültig
 
 1. Weight-Pack und Fixtures mit [`vidi-models`](../vidi-models/) holen und verifizieren (`fetch`, dann `verify`; beide prüfen SHA256SUMS). Das Pack kommt als Release-Artefakt — nie in Git.
 2. Generieren, dann bauen (siehe oben).
-3. Einen Knoten starten und seine `--rpc`-Adresse notieren. Der Default des Knotens ist `127.0.0.1:9211`, während dieser Miner auf `127.0.0.1:9111` defaulted — setzen Sie `TN_NODE_RPC` explizit, es sei denn, Sie reden gern mit niemandem.
+3. Einen Knoten starten und seine `--rpc`-Adresse notieren. Der Default des Knotens ist `127.0.0.1:9211`, während dieser Miner auf `127.0.0.1:9111` defaulted — setzen Sie `TN_NODE_RPC` explizit; die beiden Defaults stimmen nicht überein.
 4. `TN_PACK_DIR` und `TN_U4DIR` exportieren, dann `./target/release/mine_8b_net` ausführen.
 5. Der erste Lauf liest das ganze Pack und ist I/O-gebunden, bevor er GPU-gebunden ist — halten Sie das Pack auf einer SSD oder wärmen Sie den Page Cache vor.
 
@@ -123,12 +123,12 @@ VRAM-Laufzeit-Knöpfe (vom gelinkten `kernels-cuda` gelesen, alle standardmäßi
 
 Solo: `TN_POOL_ADDR` absetzen, und jeder gefundene Block zahlt direkt in die Miner-Wallet — der Loop ist byte-identisch mit dem Verhalten vor dem Pool.
 
-Pool: `TN_POOL_ADDR` setzen (ein `host:port`), und der Miner behandelt Shares, Treffer-Relay, Stichproben-Antworten und Settlement-Forwarding. In einfachen Worten:
+Pool: `TN_POOL_ADDR` setzen (ein `host:port`), und der Miner behandelt Shares, Treffer-Relay, Stichproben-Antworten und Settlement-Forwarding. Der Mechanismus:
 
 - jede Einheit, die das Share-Target des Pools überschreitet, wird als **Share** gemeldet (pro-rata-Gutschrift auf die 70-%-Miner-Coinbase der Runde);
 - ein Block-**Treffer** wird über den Pool relaid, was eine Settlement-**Verpflichtung** eröffnet — der Miner forwardet dann die Coinbase dieser Runde mit je einer Funding-Zahlung nach der anderen in die Pool-Wallet und meldet es;
 - die Verpflichtung übersteht einen Verbindungs-Aussetzer: Beim Reconnect meldet der Miner laufende Zahlungen mit ihren ursprünglichen tx ids erneut, und die Antworten des Pools sind idempotent (schon finanziert / schon bezahlt / unbekannte Runde — alles harmlos);
-- fünf echte Forwarding-Fehler hintereinander kippen den Forwarder in einen Zustand manueller Intervention — er stoppt, statt sich bis zum Bann zu schlagen.
+- fünf echte Forwarding-Fehler hintereinander kippen den Forwarder in einen Zustand manueller Intervention — er hält an, statt weitere Fehlschläge anzuhäufen.
 
 Mit `TN_POOL_WALLET` trägt das hello ein signiertes Forwarding-Versprechen; lehnt der Pool es ab, versucht der Miner es ohne erneut und bleibt — laut kundgetan — auf Solo-Abrechnung.
 
