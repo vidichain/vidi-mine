@@ -10,3 +10,8 @@ opt-level = 3
 # (see tools/gen_mine_8b_net.py); the frozen judge-loop base lives in
 # vidi-kernels (mine_8b.rs). Depends on tnet-core (vidi-node) and pow2-pcg64
 # (vidi-kernels) via relative paths (valid within this monorepo).
+
+[workspace.package]
+# floor = 1.88: the generated artifact uses slice::as_chunks (stable 1.88);
+# explicit so older toolchains fail with a clear message instead of E0599.
+rust-version = "1.88"

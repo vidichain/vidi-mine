@@ -5111,7 +5111,8 @@ fn classify_attempt(pd_hex: &str, tbits: u8, share_target: Option<u32>) -> (bool
 // ---- S2-b pool-client faces -------------------------------------------------
 // The wire strings below are the pool bin's OWN consts
 // (vidi-pool/src/bin/vidi_pool.rs) re-declared here: vidi-mine takes no
-// vidi-pool dependency (the one path dep added is vidi-sdk — pricing only),
+// vidi-pool dependency (the forward tx builds self-contained in fwd_tx; the
+// sdk rides as a dev-dependency for the byte-equality conformance tests),
 // so the same-source-doc rule pins both sides, and the preimage pin below
 // fails loudly on any divergence.
 

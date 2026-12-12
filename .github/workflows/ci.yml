@@ -1,0 +1,29 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpu-gates:
+    # The deterministic CPU faces. The GPU mining loop and the WGSL/CUDA
+    # backends need an adapter (never CI); the full workspace build needs
+    # nvcc only under --features cuda, which stays out of CI.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check
+        run: cargo check
+      - name: spawn pins (argument faces, judged before GPU init)
+        run: cargo test --release -p vidi-mine --test p148_spawn_pins
+      - name: forward-tx conformance (self-contained builder vs sdk)
+        run: cargo test --release -p vidi-mine fwd_
+      - name: clippy
+        run: cargo clippy
+      # gen_freshness (the byte-compare against a fresh generator run) is
+      # monorepo-bound: it reads the frozen base from the sibling
+      # vidi-kernels checkout. It runs in the development repo, not here.

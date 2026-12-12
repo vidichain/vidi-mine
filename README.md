@@ -130,7 +130,7 @@ cargo build --release --features cuda
 
 Cross-workspace path dependencies (valid inside this monorepo): `tnet-core`
 (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` optional
-(`vidi-kernels`), `vidi-sdk` (the ONE payment builder face — fee pricing).
+(`vidi-kernels`), `vidi-sdk` (dev-dependency: the byte-equality conformance face for the self-contained forward-tx builder).
 The frozen base is read from `vidi-kernels` at generation time.
 
 ## Quick start
