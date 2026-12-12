@@ -4163,12 +4163,25 @@ fn main() {
                             // toward the 5-strike forwarder kill. Starting one
                             // acct-poll later costs nothing (block cadence).
                             if balance >= coin_m {
+                                // Concurrent rounds must not re-use the node
+                                // nonce: the first funding tx is unmined
+                                // until the pool's ack (the watcher binds it
+                                // when it lands), so a second build with the
+                                // same acct nonce is byte-identical under
+                                // deterministic signing and the pool's
+                                // first-binding refuses it. Offset by the
+                                // built-but-unacked forwards (the same
+                                // discipline the wallet applies over the
+                                // node pool face); txs land in nonce order.
+                                let fwd_nonce = acct_nonce
+                                    + awaiting_fwd_ack.len() as u64
+                                    + fwd_rereport.len() as u64;
                                 match fwd_build_and_submit(
                                     &node_rpc,
                                     &miner_sk,
                                     &miner_pk_bytes,
                                     coin_m,
-                                    acct_nonce,
+                                    fwd_nonce,
                                     registered,
                                 ) {
                                     Ok((tx_id, amount)) => {
