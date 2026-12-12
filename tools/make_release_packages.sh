@@ -17,8 +17,14 @@ VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/vidi-mine/Cargo.toml | hea
 DEB_VERSION="$VERSION-1"
 
 # 1. CUDA-enabled release build (sm_86/sm_89/sm_120 SASS embedded via build.rs)
+# Dedicated build dir: never a target dir whose miner binary a live miner may
+# be executing - Linux holds a write lock on running executables (ETXTBSY),
+# and silently overwriting a fleet exe in place is a hazard even when it
+# succeeds. Seed it with `cp -al target target-relpkg` first to reuse dep
+# artifacts via hardlinks.
+export CARGO_TARGET_DIR="$ROOT/target-relpkg"
 cargo build --release --features cuda -p vidi-mine
-BIN=target/release/mine_8b_net
+BIN=target-relpkg/release/mine_8b_net
 [ -x "$BIN" ] || { echo "build did not produce $BIN" >&2; exit 1; }
 
 # 2. staging tree

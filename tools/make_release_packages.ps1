@@ -10,7 +10,11 @@
 # Files are staged under build/pkg-win and the MSI lands under
 # build/release/. The build/ tree is git-ignored.
 param(
-    [string]$CargoTargetDir = "target-win59e"
+    # Dedicated build dir: NEVER point this at a target dir whose miner
+    # binary a live miner may be executing - Windows locks running
+    # executables (cargo fails to relink), and silently overwriting a
+    # fleet exe in place is a hazard even when it succeeds.
+    [string]$CargoTargetDir = "target-relpkg"
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot   # tools/ -> repo root
