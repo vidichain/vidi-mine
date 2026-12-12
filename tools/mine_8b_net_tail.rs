@@ -3367,6 +3367,119 @@ fn node_acct_face(node_rpc: &str, addr_hex66: &str) -> Option<(u64, u64, bool)> 
 
 /// The node's status face (fee schedule) — ONE source for fwd pricing, the
 /// same request the pool's payout batch and the sdk examples use.
+/// The forward-tx builder, self-contained: a v0.3 batch of one send, signed
+/// with the miner's key. Mirrors the sdk's builder face byte-for-byte — the
+/// conformance test below pins the equality, and the sdk stays a
+/// dev-dependency solely for that cross-check.
+mod fwd_tx {
+    use tnet_core::keys::{sign_checked, PK_LEN};
+    use tnet_core::v03::{
+        addr_bytes_of_pk, min_fee_at, next_base_fee, tx_body_bytes, tx_sign_msg, BatchOp, TxV03,
+        TX_KIND_BATCH,
+    };
+
+    fn check_addr_ver(a: &[u8; 33]) -> Result<(), String> {
+        if a[0] != 0x01 {
+            return Err(format!(
+                "recipient address ver byte {:02x} != 0x01 (fail-closed)",
+                a[0]
+            ));
+        }
+        Ok(())
+    }
+
+    fn witness_of(pk: &[u8], first_pk: Option<&[u8]>) -> Result<Option<Vec<u8>>, String> {
+        match first_pk {
+            Some(p) if p == pk => Ok(Some(p.to_vec())),
+            Some(_) => Err(
+                "first_pk must be the signer's own public key (registry first-spend)".into(),
+            ),
+            None => Ok(None),
+        }
+    }
+
+    fn finish(sk: &[u8], pk: &[u8], mut tx: TxV03) -> Result<TxV03, String> {
+        if pk.len() != PK_LEN {
+            return Err(format!("pk length {} != PK_LEN {}", pk.len(), PK_LEN));
+        }
+        // canonical body check: these are the exact bytes the node hashes —
+        // shape errors (zero recipient, ops caps) fail here, before signing
+        tx_body_bytes(&tx)?;
+        let msg = tx_sign_msg(&tx)?;
+        tx.sig = sign_checked(sk, pk, &msg).map_err(|e| e.to_string())?;
+        Ok(tx)
+    }
+
+    /// v0.3 batch of one send with an explicit fee (fee is preimage input,
+    /// set before signing; fee 0 = the pricing-probe face).
+    pub(crate) fn batch_send(
+        sk: &[u8],
+        pk: &[u8],
+        to: &[u8; 33],
+        amount: u64,
+        fee: u64,
+        nonce: u64,
+        first_pk: Option<&[u8]>,
+    ) -> Result<TxV03, String> {
+        check_addr_ver(to)?;
+        let witness = witness_of(pk, first_pk)?;
+        finish(
+            sk,
+            pk,
+            TxV03 {
+                htlc: None,
+                kind: TX_KIND_BATCH,
+                from: addr_bytes_of_pk(pk),
+                nonce,
+                fee,
+                to: [0u8; 33],
+                amount,
+                ops: vec![BatchOp::Send { to: *to, amount }],
+                gov: None,
+                first_pk: witness,
+                sig: Vec::new(),
+            },
+        )
+    }
+
+    /// The forward fee: base = the HIGHER of the status face's base_fee and
+    /// base_fee_next (the admission floor charges at the next height's
+    /// base — the launch-day seam a live-fire drill found), walked `blocks`
+    /// heights out through the compound ±1/8 walk, fixed point via
+    /// min_fee_at — the node's floor quotes the SAME number. The fee is
+    /// written into `tx` (preimage input).
+    pub(crate) fn fee_from_status(
+        status: &serde_json::Value,
+        tx: &mut TxV03,
+        blocks: u64,
+    ) -> Result<u64, String> {
+        let base_fee = status
+            .pointer("/status/base_fee")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                "the status face carries no base_fee key — this node cannot price \
+                 txs; refusing to guess a fee"
+                    .to_string()
+            })?;
+        let base_fee_next = status
+            .pointer("/status/base_fee_next")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let base = base_fee.max(base_fee_next);
+        if base == 0 {
+            tx.fee = 0;
+            return Ok(0);
+        }
+        let mut worst_base = base;
+        for _ in 0..blocks {
+            worst_base = next_base_fee(worst_base, u64::MAX);
+        }
+        let fee = min_fee_at(worst_base, tx)?;
+        tx.fee = fee;
+        Ok(fee)
+    }
+}
+
 fn node_status_face(node_rpc: &str) -> Option<serde_json::Value> {
     use std::io::Write as _;
     let mut link = dial_node(node_rpc, None).ok()?;
@@ -3379,11 +3492,11 @@ fn node_status_face(node_rpc: &str) -> Option<serde_json::Value> {
 }
 
 /// Build + submit the forwarding transfer (the pool's own payout recipe:
-/// the sdk's ONE builder face — batch_v03 probe → fee_from_status pricing
-/// → batch_v03_with_fee re-sign; the fee is preimage input). The amount is
-/// exactly the round's 70% miner coinbase minus the priced fee (pin 5),
-/// and a fee that reaches the margin refuses: below-the-floor money helps
-/// nobody — it would die on the pool's floor check anyway.
+/// the self-contained builder — batch_send probe → fee_from_status pricing
+/// → batch_send re-sign with the priced fee; the fee is preimage input).
+/// The amount is exactly the round's 70% miner coinbase minus the priced
+/// fee (pin 5), and a fee that reaches the margin refuses: below-the-floor
+/// money helps nobody — it would die on the pool's floor check anyway.
 fn fwd_build_and_submit(
     node_rpc: &str,
     miner_sk: &[u8],
@@ -3403,28 +3516,30 @@ fn fwd_build_and_submit(
         .try_into()
         .map_err(|_| "TN_POOL_WALLET not 33 bytes".to_string())?;
     let status = node_status_face(node_rpc).ok_or_else(|| "status unreachable".to_string())?;
-    let ops0 = [vidi_sdk::BatchOp::Send {
-        to: to33,
-        amount: coinbase_miner_share,
-    }];
     // An unregistered account's FIRST spend must carry the pk witness or
     // the node refuses it (doomed spend: no registration, no forward ever —
     // the 221 sat at nonce 0 with every forward rejected). Once registered
     // the witness is dropped: a later spend must not pretend to be first.
     let witness: Option<&[u8]> = if registered { None } else { Some(miner_pk) };
-    let mut probe = vidi_sdk::TxBuilder::batch_v03(miner_sk, miner_pk, &ops0, acct_nonce, witness)
-        .map_err(|e| e.to_string())?;
-    let fee = vidi_sdk::TxBuilder::fee_from_status(&status, &mut probe, 2)
-        .map_err(|e| e.to_string())?;
+    // the pricing probe carries the pre-fee amount shape (the weight depends
+    // on the ops, not the fee — the fee is priced against this exact body)
+    let mut probe = fwd_tx::batch_send(
+        miner_sk,
+        miner_pk,
+        &to33,
+        coinbase_miner_share,
+        0,
+        acct_nonce,
+        witness,
+    )?;
+    let fee = fwd_tx::fee_from_status(&status, &mut probe, 2)?;
     let amount = fwd_amount_for(coinbase_miner_share, fee).ok_or_else(|| {
         format!("fee {fee} >= margin {FWD_FEE_MARGIN} — refusing to forward below the pool floor")
     })?;
     if amount == 0 {
         return Err("forward amount rounds to zero — refusing".into());
     }
-    let ops = [vidi_sdk::BatchOp::Send { to: to33, amount }];
-    let tx = vidi_sdk::TxBuilder::batch_v03_with_fee(miner_sk, miner_pk, &ops, fee, acct_nonce, witness)
-        .map_err(|e| e.to_string())?;
+    let tx = fwd_tx::batch_send(miner_sk, miner_pk, &to33, amount, fee, acct_nonce, witness)?;
     let face = tnet_core::v03::encode_tx_v03(&tx).map_err(|e| e.to_string())?;
     // submit (the pool's submit_payout face: a duplicate ack is success —
     // the tx is already on chain, which is all the forward needs)
@@ -4129,17 +4244,81 @@ mod fwd_serialization_tests {
     #[test]
     fn same_nonce_and_payload_is_the_same_transaction() {
         let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x42u8; 32]);
-        let ops = vec![vidi_sdk::BatchOp::Send {
-            to: tnet_core::v03::addr_bytes_of_pk(&pk),
-            amount: 35,
-        }];
-        let t1 = vidi_sdk::TxBuilder::batch_v03(&sk, &pk, &ops, 7, None).expect("tx");
-        let t2 = vidi_sdk::TxBuilder::batch_v03(&sk, &pk, &ops, 7, None).expect("tx");
+        let to = tnet_core::v03::addr_bytes_of_pk(&pk);
+        let t1 = fwd_tx::batch_send(&sk, &pk, &to, 35, 7, 0, None).expect("tx");
+        let t2 = fwd_tx::batch_send(&sk, &pk, &to, 35, 7, 0, None).expect("tx");
         assert_eq!(
             tnet_core::v03::tx_id_v03(&t1).unwrap(),
             tnet_core::v03::tx_id_v03(&t2).unwrap(),
             "same nonce + payload must be one tx id"
         );
+    }
+
+    /// The miner's self-contained builder must produce BYTE-IDENTICAL
+    /// transactions to the sdk's builder face — two implementations of one
+    /// recipe, or a forward built by one would price/encode differently
+    /// than the other documents. Sampled across witness/no-witness, fee
+    /// zero and nonzero.
+    #[test]
+    fn forward_builder_matches_sdk_bytes() {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x5a; 32]);
+        let to = tnet_core::v03::addr_bytes_of_pk(&pk);
+        for &(amount, fee, nonce, with_witness) in &[
+            (35u64, 7u64, 0u64, false),
+            (100_000, 50_000, 1, false),
+            (1, 0, 2, false),
+            (35, 7, 3, true),
+        ] {
+            let witness = if with_witness { Some(pk.as_slice()) } else { None };
+            let ops = [vidi_sdk::BatchOp::Send { to, amount }];
+            let sdk_tx = vidi_sdk::TxBuilder::batch_v03_with_fee(
+                &sk,
+                &pk,
+                &ops,
+                fee,
+                nonce,
+                witness,
+            )
+            .expect("sdk tx");
+            let miner_tx =
+                fwd_tx::batch_send(&sk, &pk, &to, amount, fee, nonce, witness).expect("miner tx");
+            assert_eq!(
+                tnet_core::v03::encode_tx_v03(&sdk_tx).unwrap(),
+                tnet_core::v03::encode_tx_v03(&miner_tx).unwrap(),
+                "forward tx bytes diverge (amount={amount}, fee={fee}, nonce={nonce}, witness={with_witness})"
+            );
+        }
+    }
+
+    /// The pricing face too: same status body, same probe shape, the two
+    /// implementations must quote the identical fee and stamp it into the
+    /// tx identically.
+    #[test]
+    fn forward_pricing_matches_sdk() {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x5b; 32]);
+        let to = tnet_core::v03::addr_bytes_of_pk(&pk);
+        let status: serde_json::Value = serde_json::json!({
+            "status": { "base_fee": 12, "base_fee_next": 15 }
+        });
+        for &(amount, nonce, with_witness) in &[(35u64, 0u64, false), (1_000, 1, true)] {
+            let witness = if with_witness { Some(pk.as_slice()) } else { None };
+            let ops = [vidi_sdk::BatchOp::Send { to, amount }];
+            let mut sdk_probe = vidi_sdk::TxBuilder::batch_v03(&sk, &pk, &ops, nonce, witness)
+                .expect("sdk probe");
+            let sdk_fee = vidi_sdk::TxBuilder::fee_from_status(&status, &mut sdk_probe, 2)
+                .expect("sdk fee");
+            let mut miner_probe = fwd_tx::batch_send(&sk, &pk, &to, amount, 0, nonce, witness)
+                .expect("miner probe");
+            let miner_fee = fwd_tx::fee_from_status(&status, &mut miner_probe, 2)
+                .expect("miner fee");
+            assert_eq!(sdk_fee, miner_fee, "fee quote diverged (amount={amount})");
+            assert_eq!(sdk_probe.fee, miner_probe.fee, "probe fee field diverged");
+            assert_eq!(
+                tnet_core::v03::encode_tx_v03(&sdk_probe).unwrap(),
+                tnet_core::v03::encode_tx_v03(&miner_probe).unwrap(),
+                "priced probe bytes diverged (amount={amount})"
+            );
+        }
     }
 }
 

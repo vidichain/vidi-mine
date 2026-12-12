@@ -31,10 +31,12 @@ pow2-pcg64 = { path = "../../../vidi-kernels/crates/pow2-pcg64" }
 # shared with the in-memory Pack); the miner streams the raw pack files
 # through the same byte-face updaters.
 vidi-kernels-ref = { path = "../../../vidi-kernels/crates/vidi-kernels-ref" }
-# S2-b: the forwarding tx rides the sdk's ONE builder face (fee pricing =
-# fee_from_status, batch_v03 / batch_v03_with_fee) — one pricing source, no
-# second implementation of the send recipe.
-vidi-sdk = { path = "../../../vidi-sdk/crates/vidi-sdk" }
+# The forwarding tx is built self-contained in the miner (the fwd_tx module
+# in the generated artifact: batch_send + fee_from_status over tnet-core's
+# own pricing primitives). The sdk rides as a DEV-dependency solely for the
+# byte-equality conformance tests — two implementations of one recipe must
+# produce identical bytes, and the tests are the tripwire that keeps them
+# honest. `cargo build` never resolves the sdk; only `cargo test` does.
 # CUDA mining backend (B1b-2): OPTIONAL so machines without the CUDA toolkit
 # still build the WGSL miner unchanged; `--features cuda` links the nvcc-built
 # kernels-cuda crate (its build.rs requires nvcc + a matching host toolchain).
@@ -42,3 +44,6 @@ kernels-cuda = { path = "../../../vidi-kernels/crates/kernels-cuda", optional = 
 
 [features]
 cuda = ["dep:kernels-cuda"]
+
+[dev-dependencies]
+vidi-sdk = { path = "../../../vidi-sdk/crates/vidi-sdk" }
