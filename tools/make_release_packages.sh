@@ -35,7 +35,9 @@ install -m 0755 "$BIN" "$PKG/usr/bin/mine_8b_net"
 install -m 0644 README.md LICENSE NOTICE "$PKG/usr/share/doc/vidi-mine/"
 
 # 3. build provenance record shipped inside the package
-GIT_SHA=$(git rev-parse HEAD)
+# Provenance: an exported (git-less) source tree can carry the commit it was
+# exported from; a checkout uses its own HEAD.
+GIT_SHA=${GIT_SHA:-$(git rev-parse HEAD)}
 RUSTC_V=$(rustc --version)
 NVCC_V=$(nvcc --version | tail -1)
 GLIBC_V=$(ldd --version | head -1 | sed 's/^ldd //')
