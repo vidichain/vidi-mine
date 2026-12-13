@@ -4415,6 +4415,9 @@ fn main() {
             ) {
                 Ok((hexes, ql)) => {
                     let qf = mined[0].0;
+                    // D-4 caliber check: claim vs the chain's own count for
+                    // the exact range, before the seal enters the queue
+                    seal_range_check(&node_rpc, &miner_addr, hexes.len(), qf, ql);
                     println!(
                         "M8NET seal built over [{qf}..={ql}] ({} block(s)); submitting with the next template",
                         hexes.len()
@@ -6273,6 +6276,85 @@ fn rewrite_mined_log(path: &std::path::Path, mined: &[(u64, String)]) {
 /// seal). count = the leaves actually covering OWN blocks — never the
 /// interval length. The seal bytes are stable (it covers past blocks), so
 /// the caller caches them until a seals>=1 acceptance lands.
+/// Chain-authoritative count of this miner's own-mined blocks in
+/// [from..=to] — the same face the seal rebuild walks (`{"mine":...}`,
+/// pairs capped at 256 heights, a seal range is at most SEAL_RUN_MAX+1).
+/// The count is the caliber the node holds a seal against; the leaves come
+/// from the local workset, so the two can disagree when a mined-log line
+/// was lost before any seal covered the block.
+fn chain_own_mined_count(
+    node_rpc: &str,
+    miner_addr: &[u8; 33],
+    from: u64,
+    to: u64,
+) -> Result<u64, String> {
+    use std::io::Write as _;
+    let mut link = dial_node(node_rpc, Some(std::time::Duration::from_secs(3)))
+        .map_err(|e| format!("connect: {e}"))?;
+    link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    let req = serde_json::json!({"mine": {"miner": hexs(miner_addr), "from": from, "to": to}});
+    link.write_all(format!("{req}\n").as_bytes())
+        .map_err(|e| format!("send: {e}"))?;
+    let mut r = std::io::BufReader::new(link);
+    let mut line = String::new();
+    read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e}"))?;
+    v["mine"]["pairs"]
+        .as_array()
+        .map(|a| a.len() as u64)
+        .ok_or_else(|| "no pairs in answer".to_string())
+}
+
+/// One claim-vs-chain reading. Under-count is the safe direction (the node
+/// accepts claimed <= chain; the missed block's escrow rides a later
+/// seal); over-count is an internal invariant break and refuses the seal.
+enum SealCountGap {
+    Clean,
+    UnderCount(u64),
+    OverCount(u64),
+}
+
+fn classify_seal_counts(claimed: u64, chain: u64) -> SealCountGap {
+    if chain > claimed {
+        SealCountGap::UnderCount(chain - claimed)
+    } else if claimed > chain {
+        SealCountGap::OverCount(claimed - chain)
+    } else {
+        SealCountGap::Clean
+    }
+}
+
+/// The seal build trigger's chain-authoritative range check: the claimed
+/// leaf count against the chain's own count for the same range. Under-count
+/// is named loudly with the missing magnitude; adding the missing blocks to
+/// the leaves from here is FORBIDDEN without a node seal-state face: the
+/// mine face carries no sealed/unsealed bit, and a chain-known block an
+/// earlier seal already covered would re-enter a seal and self-slash (the
+/// 2026-11-18 incident).
+fn seal_range_check(node_rpc: &str, miner_addr: &[u8; 33], claimed: usize, from: u64, to: u64) {
+    match chain_own_mined_count(node_rpc, miner_addr, from, to) {
+        Ok(chain_n) => match classify_seal_counts(claimed as u64, chain_n) {
+            SealCountGap::Clean => {}
+            SealCountGap::UnderCount(missing) => eprintln!(
+                "M8NET seal: chain shows {} own-mined in [{from}..={to}], claiming {claimed} (under-count by {missing} — chain-known blocks outside the workset; NOT added: seal-state unknown, DoubleSeal discipline)",
+                claimed as u64 + missing
+            ),
+            SealCountGap::OverCount(excess) => {
+                eprintln!(
+                    "M8NET seal: over-count claimed {claimed} vs chain {} in [{from}..={to}] (excess {excess}) — refusing to submit (internal invariant break)",
+                    claimed as u64 - excess
+                );
+                std::process::exit(7);
+            }
+        },
+        Err(e) => {
+            eprintln!("M8NET seal: chain count check skipped ({e})");
+        }
+    }
+}
+
 fn build_seal_hex_range(
     mined: &[(u64, String)],
     miner_addr: &[u8; 33],
@@ -6578,6 +6660,37 @@ mod pool_ping_gate_tests {
         g.on_answer();
         assert!(!g.should_fire(1119, 60));
         assert!(g.should_fire(1120, 60));
+    }
+}
+
+#[cfg(test)]
+mod seal_range_check_tests {
+    use super::{classify_seal_counts, SealCountGap};
+
+    #[test]
+    fn seal_count_gaps_classify_into_the_safe_and_the_fatal_face() {
+        // equal: clean
+        assert!(matches!(
+            classify_seal_counts(7, 7),
+            SealCountGap::Clean
+        ));
+        // chain-known block outside the workset: the known under-count
+        // shape ("claimed 7 but chain shows 8") — safe, magnitude named
+        assert!(matches!(
+            classify_seal_counts(7, 8),
+            SealCountGap::UnderCount(1)
+        ));
+        // larger loss still classifies as under (safe direction, loudly)
+        assert!(matches!(
+            classify_seal_counts(5, 9),
+            SealCountGap::UnderCount(4)
+        ));
+        // claiming blocks the chain does not know cannot come out of the
+        // builder (workset is chain-pruned) — classified as the fatal face
+        assert!(matches!(
+            classify_seal_counts(9, 8),
+            SealCountGap::OverCount(1)
+        ));
     }
 }
 
