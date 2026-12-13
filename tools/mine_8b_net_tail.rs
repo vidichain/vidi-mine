@@ -458,6 +458,8 @@
     let gpu_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut pool: Option<PoolLink> = None;
     let mut pool_fail_streak: u32 = 0;
+    let ping_epoch = std::time::Instant::now();
+    let mut ping_gate = PingGate::default();
     let mut pool_last_try = std::time::Instant::now() - std::time::Duration::from_secs(3600);
     let mut pending_fwd: Vec<u64> = Vec::new();
     // (height, tx_id, reported_at): the pool acks forwards FIFO over one
@@ -1380,6 +1382,9 @@
         // resolve FIFO against what this loop reported (one report per
         // loop, one connection, never reordered).
         while let Ok(mv) = pool_msg_rx.try_recv() {
+            // any line back — share ack, fwd ack, tip answer, anything —
+            // proves the session answers; the ping gate only dies on silence
+            ping_gate.on_answer();
             if let Some(sh) = mv.get("share") {
                 if sh["ok"].as_bool() == Some(true) {
                     if let Some(next) = sh["next_target_bits"].as_u64() {
@@ -1859,6 +1864,33 @@
         // S2-b: keep the pool session alive — connect with backoff, degrade
         // to loud solo after 3 strikes, re-ring on the long clock (hello
         // re-entry is designed-in: the pool keys everything off the miner's
+        // mini-swap: probe the session while it is up. Writes succeed on a
+        // zombie socket, so liveness is proven only by an ANSWER: a minimal
+        // `{"tip":null}` (the pool proxies it from the node) rides the
+        // session every 60s, any line back clears the probe, and a probe
+        // unanswered past 90s drops the liveness flag — the re-ring below
+        // picks it up the same pass (re-hello, re-report, state survives
+        // per the journal).
+        let live = pool
+            .as_ref()
+            .filter(|pl| pl.up.load(std::sync::atomic::Ordering::Relaxed));
+        if let Some(pl) = live {
+            let now = ping_epoch.elapsed().as_secs();
+            if ping_gate.is_dead(now, POOL_PING_DEADLINE_SECS) {
+                eprintln!(
+                    "M8NET pool: ping unanswered for {POOL_PING_DEADLINE_SECS}s — zombie session, re-ring"
+                );
+                pl.up.store(false, std::sync::atomic::Ordering::Relaxed);
+                ping_gate.reset();
+            } else if ping_gate.should_fire(now, POOL_PING_INTERVAL_SECS)
+                && pool_write_line(pl, "{\"tip\":null}")
+            {
+                // short-circuit: the probe is only stamped when the write
+                // actually went out
+                ping_gate.mark(now);
+                println!("M8NET pool ping");
+            }
+        }
         // pk, not the socket).
         if pool_addr_env.is_some() {
             let down = pool
@@ -1925,6 +1957,7 @@
                             fwd_attempt_at.clear();
                             fwd_retry_at.clear();
                             pool = Some(l);
+                            ping_gate.reset(); // fresh session, fresh probe cycle
                             tip = None; // the hello named a pool-side tip; refresh ours
                         }
                         Err(e) => {
@@ -3104,6 +3137,57 @@ fn pool_backoff_secs(streak: u32) -> u64 {
 /// fwd reports / spotcheck answers), the pool's share bits (vardiff proxy,
 /// updated from share acks at the loop top), whether hello carried a
 /// forwarding commitment, and the reader thread's liveness flag.
+/// Pool-session ping gate (mini-swap): a socket that writes fine but never
+/// answers is a zombie session — shares, hit relays and forwards all stay
+/// mute until the OS-level timeouts, which run to minutes. While the
+/// session is up, a minimal request the pool always answers
+/// (`{"tip":null}`, proxied from the node) rides it every
+/// PING_INTERVAL_SECS; any line back clears the outstanding stamp; a stamp
+/// older than PING_DEADLINE_SECS means the session is a zombie and the
+/// liveness flag drops so the loop-top re-ring takes over (it re-hellos
+/// and re-reports through the existing faces, state surviving per the
+/// journal). The clock is injected (u64 seconds) so the state machine
+/// pins deterministically.
+#[derive(Default)]
+struct PingGate {
+    last_ping_start: Option<u64>,
+    outstanding: bool,
+}
+
+impl PingGate {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+    /// true when a ping should fire now: none is waiting on its answer and
+    /// the interval has elapsed since the last cycle began (an idle session
+    /// pings on the first check)
+    fn should_fire(&self, now: u64, interval: u64) -> bool {
+        !self.outstanding
+            && self
+                .last_ping_start
+                .is_none_or(|t| now.saturating_sub(t) >= interval)
+    }
+    fn mark(&mut self, now: u64) {
+        self.last_ping_start = Some(now);
+        self.outstanding = true;
+    }
+    /// any line back from the pool proves the session answers
+    fn on_answer(&mut self) {
+        self.outstanding = false;
+    }
+    /// true when a ping has been outstanding longer than the deadline —
+    /// writes still succeed, nothing ever comes back: zombie
+    fn is_dead(&self, now: u64, deadline: u64) -> bool {
+        self.outstanding
+            && self
+                .last_ping_start
+                .is_some_and(|t| now.saturating_sub(t) > deadline)
+    }
+}
+
+const POOL_PING_INTERVAL_SECS: u64 = 60;
+const POOL_PING_DEADLINE_SECS: u64 = 90;
+
 struct PoolLink {
     w: std::sync::Arc<std::sync::Mutex<std::net::TcpStream>>,
     share_bits: u32,
@@ -4279,6 +4363,38 @@ mod seal_memory_tests {
 }
 
 /// the atomic rewrite must keep the line format
+#[cfg(test)]
+mod pool_ping_gate_tests {
+    use super::PingGate;
+
+    #[test]
+    fn ping_gate_fires_marks_and_calls_zombie_deterministically() {
+        let mut g = PingGate::default();
+        // an idle session fires on the first check
+        assert!(g.should_fire(1000, 60));
+        g.mark(1000);
+        // inside the interval and inside the deadline: quiet
+        assert!(!g.should_fire(1030, 60));
+        assert!(!g.is_dead(1060, 90));
+        // exactly at the deadline it is still alive (strictly past = dead)
+        assert!(!g.is_dead(1090, 90));
+        assert!(g.is_dead(1091, 90));
+        // an answer recovers the session; the next cycle waits for the interval
+        g.on_answer();
+        assert!(!g.is_dead(1100, 90));
+        assert!(!g.should_fire(1059, 60));
+        assert!(g.should_fire(1060, 60));
+        // and the fire -> mark -> answer -> fire loop repeats
+        g.mark(1060);
+        // while outstanding, no re-fire: silence is the zombie path, not the
+        // interval path
+        assert!(!g.should_fire(1119, 60));
+        g.on_answer();
+        assert!(!g.should_fire(1119, 60));
+        assert!(g.should_fire(1120, 60));
+    }
+}
+
 #[cfg(test)]
 mod fwd_serialization_tests {
     use super::*;
