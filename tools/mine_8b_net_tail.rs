@@ -1011,8 +1011,8 @@
     // nonce, unit_ms, toks, submitted_at). The ack comes back as {"hit": …}
     // on the pool connection and is consumed at the loop top; a 60s silence
     // takes the accept-unknown tip reconciliation, same as the node path.
-    let mut pending_hit_pool: Option<(u64, String, u64, f64, Vec<i64>, String, std::time::Instant)> =
-        None;
+    type PoolHitSnapshot = (u64, String, u64, f64, Vec<i64>, String, std::time::Instant);
+    let mut pending_hit_pool: Option<PoolHitSnapshot> = None;
     let mut pool_hit_ack: Option<serde_json::Value> = None;
 
     loop {
@@ -3220,8 +3220,6 @@ fn pool_connect(
     })
 }
 
-/// The node's acct face for one address: (balance, nonce) — the fwd
-/// liquidity mirror and the tx nonce read from the same face the pool uses.
 // ---- E6 RPC TLS (C4/C5): the node-RPC dial face --------------------
 // The miner dials the node RPC plane through the node's OWN transport module
 // (path-included by the generator: `mod tls` in the assembled product) — the
@@ -3311,6 +3309,9 @@ fn dial_node(
 /// The reader/writer half of one node-RPC connection. `Read`/`Write` are
 /// implemented for the owned link, so a dial site keeps the historical shape:
 /// write the request, move the link into a BufReader for the reply line.
+// the tls variant is intrinsically the bigger face (the rustls connection
+// state); boxing it would heap-allocate every node dial for no benefit
+#[allow(clippy::large_enum_variant)]
 enum NodeLink {
     Plain(std::net::TcpStream),
     // rustls::StreamOwned named at the rustls root (the transport module's own
@@ -3351,6 +3352,9 @@ impl std::io::Write for NodeLink {
     }
 }
 
+/// The node's acct face for one address: (balance, nonce, registered) —
+/// the fwd liquidity mirror and the tx nonce read from the same face the
+/// pool uses.
 fn node_acct_face(node_rpc: &str, addr_hex66: &str) -> Option<(u64, u64, bool)> {
     use std::io::Write as _;
     let mut link = dial_node(node_rpc, None).ok()?;
@@ -4083,7 +4087,7 @@ fn rebuild_mined_from_chain(
             return Err("reconcile interrupted by the stop file".into());
         }
         pages += 1;
-        if pages % 16 == 0 {
+        if pages.is_multiple_of(16) {
             eprintln!("M8NET seal memory reconcile: paged through h={from}..");
         }
         let to = (from + 255).min(tip);
