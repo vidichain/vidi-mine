@@ -442,6 +442,7 @@ dependencies = [
 name = "kernels-cuda"
 version = "0.1.0"
 dependencies = [
+ "libloading",
  "pow2-pcg64",
  "serde_json",
  "sha2",
