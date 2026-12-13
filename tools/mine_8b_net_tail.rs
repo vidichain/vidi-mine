@@ -460,6 +460,21 @@
     // rounds whose report was written but whose ack died with the socket:
     // drained one per loop onto the fresh session (idempotent pool answers).
     let mut fwd_rereport: Vec<(u64, String)> = Vec::new();
+    // Every built forward tx whose landing this process has not confirmed.
+    // The node account nonce only advances when a tx MINES, so the next build
+    // must skip past every one of these; the two queues above are scheduling
+    // state and lose entries on ack/collision answers, which let a later
+    // round rebuild the same byte-identical tx while the first was still
+    // unmined (observed: one tx id offered for h=428..441, the pool's
+    // one-tx-one-round guard refusing every extra binding). Each entry
+    // carries the nonce the tx was built at: the acct-face prune retires
+    // an entry the moment the face's nonce moves past it (proof of
+    // mining), and an ack or a settlement naming the tx retires it the
+    // same way. Reusing a nonce whose tx is still unmined would create a
+    // conflicting tx, and a mined-but-unretired entry would wedge every
+    // later build behind a nonce gap — so retirement follows the chain,
+    // never the clock.
+    let mut fwd_unmined: Vec<(u64, String, u64)> = Vec::new();
     // Batch B: forwarder state must survive a process restart. The pool keys
     // obligations off the miner pk, so a restarted miner that forgot its
     // unreported rounds (and the tx ids already built for them) left those
@@ -486,6 +501,17 @@
                     if let Ok(h) = h.parse::<u64>() {
                         if !fwd_rereport.iter().any(|(x, _)| *x == h) {
                             fwd_rereport.push((h, tx.to_string()));
+                        }
+                        // the built tx still occupies the node nonce until it
+                        // mines: keep it in the offset across restarts too.
+                        // The journal carries no build nonce — u64::MAX keeps
+                        // a restored entry until an ack or a settlement names
+                        // its tx (the acct prune never drops it).
+                        if !fwd_unmined
+                            .iter()
+                            .any(|(x, t, _)| *x == h && t == tx)
+                        {
+                            fwd_unmined.push((h, tx.to_string(), u64::MAX));
                         }
                     }
                 }
@@ -1352,7 +1378,7 @@
                     eprintln!(
                         "M8NET pool fwd ack with no outstanding report — ignored (state desync)"
                     );
-                } else if let Some((ack_h, _ack_tx, _)) = awaiting_fwd_ack.first().cloned() {
+                } else if let Some((ack_h, ack_tx, _)) = awaiting_fwd_ack.first().cloned() {
                     awaiting_fwd_ack.remove(0);
                     let fw_ok = fw["ok"].as_bool().unwrap_or(false);
                     let err_txt = fw["err"].as_str().unwrap_or("?").to_string();
@@ -1378,6 +1404,8 @@
                         fwd_fail_streak = 0;
                         fwd_attempt_at.remove(&ack_h);
                         fwd_retry_at.remove(&ack_h);
+                        // our tx funded this round: the node nonce advanced
+                        fwd_unmined.retain(|(h, t, _)| !(*h == ack_h && t == &ack_tx));
                         if fwd_in_flight == Some(ack_h) {
                             fwd_in_flight = None; // confirmed: the queue may advance
                             fwd_in_flight_tx = None;
@@ -1412,6 +1440,12 @@
                             || err_txt.contains("already pooled")
                             || err_txt.contains("round still funding")
                             || funded_other_round;
+                        if funded_other_round {
+                            // the tx mined for ANOTHER round: it no longer
+                            // occupies the nonce, but this round still needs
+                            // a fresh forward
+                            fwd_unmined.retain(|(_, t, _)| t != &ack_tx);
+                        }
                         if benign_absent {
                             eprintln!(
                                 "M8NET pool fwd dropped h={ack_h}: {err_txt} (benign: terminal/absent round, discarded)"
@@ -1486,6 +1520,10 @@
                 // the pool pushes the settlement face when the
                 // window pays — the miner's own earnings receipt line.
                 let tx = pd["tx_id"].as_str().unwrap_or("?");
+                let pd_h = pd["height"].as_u64().unwrap_or(0);
+                // a settlement naming OUR tx proves it mined: that forward
+                // no longer occupies the node nonce
+                fwd_unmined.retain(|(h, t, _)| !(*h == pd_h && t == tx));
                 eprintln!(
                     "M8NET pool paid h={}: {} atoms (tx {}..) — settlement receipt landed",
                     pd["height"].as_u64().unwrap_or(0),
@@ -1992,9 +2030,24 @@
                                 // built-but-unacked forwards (the same
                                 // discipline the wallet applies over the
                                 // node pool face); txs land in nonce order.
-                                let fwd_nonce = acct_nonce
-                                    + awaiting_fwd_ack.len() as u64
-                                    + fwd_rereport.len() as u64;
+                                // Entries built below the face's nonce have
+                                // mined by the same invariant — retire them
+                                // here, so a tx that lands without ever
+                                // meeting an ack or a settlement (its round
+                                // discarded, the pool restarted) cannot wedge
+                                // every later build behind a nonce gap.
+                                fwd_unmined.retain(|(_, _, n)| *n >= acct_nonce);
+                                // The offset is the number of DISTINCT built-but-
+                                // unmined forward txs (not the queue lengths:
+                                // those lose entries on ack/collision answers
+                                // while the tx still holds the nonce).
+                                let fwd_nonce = acct_nonce + {
+                                    let mut txs = std::collections::BTreeSet::new();
+                                    for (_, t, _) in &fwd_unmined {
+                                        txs.insert(t);
+                                    }
+                                    txs.len() as u64
+                                };
                                 match fwd_build_and_submit(
                                     &node_rpc,
                                     &miner_sk,
@@ -2017,6 +2070,11 @@
                                                 .or_insert_with(std::time::Instant::now);
                                             fwd_in_flight = Some(fwd_h);
                                             fwd_in_flight_tx = Some(tx_id.clone());
+                                            fwd_unmined.push((
+                                                fwd_h,
+                                                tx_id.clone(),
+                                                fwd_nonce,
+                                            ));
                                             awaiting_fwd_ack.push((
                                                 fwd_h,
                                                 tx_id,
