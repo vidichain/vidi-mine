@@ -12,8 +12,8 @@ on:
 # build script hard-requires nvcc. The standalone repository therefore
 # clones those faces beside its own checkout before cargo loads the
 # workspace; gen_freshness joins the gate because the frozen base it
-# byte-compares against rides in the sibling checkout. The clones track
-# main until the first release stamps exact revisions here, bumped
+# byte-compares against rides in the sibling checkout. The clones are
+# pinned to the released revisions (each sibling's v0.1.0 tag), bumped
 # together with each artifact regeneration.
 
 jobs:
@@ -26,9 +26,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: checkout the sibling repositories the manifest references
         run: |
-          git clone --depth 1 https://github.com/vidichain/vidi-kernels ../vidi-kernels
-          git clone --depth 1 https://github.com/vidichain/vidi-node ../vidi-node
-          git clone --depth 1 https://github.com/vidichain/vidi-sdk ../vidi-sdk
+          git clone --depth 1 --branch v0.1.0 https://github.com/vidichain/vidi-kernels ../vidi-kernels
+          git clone --depth 1 --branch v0.1.0 https://github.com/vidichain/vidi-node ../vidi-node
+          git clone --depth 1 --branch v0.1.0 https://github.com/vidichain/vidi-sdk ../vidi-sdk
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
