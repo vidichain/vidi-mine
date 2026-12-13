@@ -126,7 +126,7 @@ cargo build --release --features cuda
 ```
 
 Dependencias de ruta entre workspaces (válidas dentro de este monorepo): `tnet-core`
-(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opcional (`vidi-kernels`), En un clon independiente, mantén los checkouts hermanos junto a este repositorio, en las rutas que referencia el manifiesto: `vidi-kernels`, `vidi-node` y `vidi-sdk` (para la suite de pruebas).
+(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opcional (`vidi-kernels`), En un clon independiente, mantén los checkouts hermanos junto a este repositorio, en las rutas que referencia el manifiesto: `vidi-kernels`, `vidi-node` y `vidi-sdk` (para la suite de pruebas). La cara TLS del RPC del nodo es una inclusión a nivel de archivo, no un crate: el minero hace path-include de `transport_tls.rs` directamente desde el checkout de `vidi-node`, así que el mismo hermano lo cubre.
 `vidi-sdk` (dev-dependency: la cara de conformidad de igualdad de bytes para el constructor forward-tx autocontenido). La base congelada se lee de
 `vidi-kernels` en el momento de la generación.
 

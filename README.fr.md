@@ -125,7 +125,7 @@ cargo build --release --features cuda
 ```
 
 Dépendances de chemins inter-workspace (valables dans ce monorepo) : `tnet-core`
-(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` optionnel (`vidi-kernels`), Dans un clone autonome, gardez les checkouts voisins à côté de ce dépôt, aux chemins référencés par le manifeste : `vidi-kernels`, `vidi-node` et `vidi-sdk` (pour la suite de tests).
+(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` optionnel (`vidi-kernels`), Dans un clone autonome, gardez les checkouts voisins à côté de ce dépôt, aux chemins référencés par le manifeste : `vidi-kernels`, `vidi-node` et `vidi-sdk` (pour la suite de tests). La face TLS du RPC du nœud est une inclusion au niveau fichier, pas un crate : le mineur fait un path-include de `transport_tls.rs` directement depuis le checkout de `vidi-node`, le même voisin suffit donc.
 `vidi-sdk` (dev-dependency : la face de conformité d'égalité d'octets pour le constructeur forward-tx autonome). La base figée est
 lue depuis `vidi-kernels` au moment de la génération.
 

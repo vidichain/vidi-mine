@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Závislosti ciest naprieč workspace (platné v tomto monorepozitári): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` voliteľné (`vidi-kernels`), `vidi-sdk` (dev-dependency: tvár zhody bajtovej rovnosti pre samostatného zostavovača preposielacích transakcií). Zamrznutá základňa sa číta z `vidi-kernels` v čase generovania. V samostatnom klone udržujte checkouty sesterských repozitárov vedľa tohto repozitára, na cestách, na ktoré odkazuje manifest: `vidi-kernels`, `vidi-node` a `vidi-sdk` (pre testovaciu sadu).
+Závislosti ciest naprieč workspace (platné v tomto monorepozitári): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` voliteľné (`vidi-kernels`), `vidi-sdk` (dev-dependency: tvár zhody bajtovej rovnosti pre samostatného zostavovača preposielacích transakcií). Zamrznutá základňa sa číta z `vidi-kernels` v čase generovania. V samostatnom klone udržujte checkouty sesterských repozitárov vedľa tohto repozitára, na cestách, na ktoré odkazuje manifest: `vidi-kernels`, `vidi-node` a `vidi-sdk` (pre testovaciu sadu). TLS strana node RPC je include na úrovni súboru, nie crate: miner robí path-include `transport_tls.rs` priamo z checkoutu `vidi-node`, takže ten istý sesterský repozitár ju pokrýva.
 
 ## Rýchly štart
 

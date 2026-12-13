@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Εξαρτήσεις διαδρομών μεταξύ workspaces (έγκυρα μέσα σε αυτό το monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` προαιρετικά (`vidi-kernels`), `vidi-sdk` (dev-dependency: η επιφάνεια συμμόρφωσης ισότητας byte-προς-byte για τον αυτοτελή δημιουργό συναλλαγών προώθησης). Η παγωμένη βάση διαβάζεται από το `vidi-kernels` τη στιγμή της παραγωγής. Σε αυτόνομο κλώνο, κρατήστε τα checkouts των αδελφών αποθετηρίων δίπλα σε αυτό το αποθετήριο, στις διαδρομές που παραπέμπει το manifest: `vidi-kernels`, `vidi-node` και `vidi-sdk` (για τη σουίτα δοκιμών).
+Εξαρτήσεις διαδρομών μεταξύ workspaces (έγκυρα μέσα σε αυτό το monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` προαιρετικά (`vidi-kernels`), `vidi-sdk` (dev-dependency: η επιφάνεια συμμόρφωσης ισότητας byte-προς-byte για τον αυτοτελή δημιουργό συναλλαγών προώθησης). Η παγωμένη βάση διαβάζεται από το `vidi-kernels` τη στιγμή της παραγωγής. Σε αυτόνομο κλώνο, κρατήστε τα checkouts των αδελφών αποθετηρίων δίπλα σε αυτό το αποθετήριο, στις διαδρομές που παραπέμπει το manifest: `vidi-kernels`, `vidi-node` και `vidi-sdk` (για τη σουίτα δοκιμών). Η όψη TLS του RPC του κόμβου είναι include επιπέδου αρχείου, όχι crate: ο miner κάνει path-include το `transport_tls.rs` απευθείας από το checkout του `vidi-node`, οπότε το ίδιο αδελφό αποθετήριο την καλύπτει.
 
 ## Γρήγορη εκκίνηση
 

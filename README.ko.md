@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-워크스페이스 간 경로 의존성(이 모노레포 안에서 유효): `tnet-core`(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda`(선택, `vidi-kernels`), `vidi-sdk`(dev-dependency: 자체 완결형 forward-tx 빌더를 위한 바이트 동등성 적합성 면). 동결된 기반은 생성 시점에 `vidi-kernels`에서 읽힙니다. 단독으로 클론한 경우에는 매니페스트가 참조하는 경로에 맞춰 형제 저장소 체크아웃(`vidi-kernels`, `vidi-node`, 테스트 스위트용 `vidi-sdk`)을 이 저장소 옆에 두십시오.
+워크스페이스 간 경로 의존성(이 모노레포 안에서 유효): `tnet-core`(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda`(선택, `vidi-kernels`), `vidi-sdk`(dev-dependency: 자체 완결형 forward-tx 빌더를 위한 바이트 동등성 적합성 면). 동결된 기반은 생성 시점에 `vidi-kernels`에서 읽힙니다. 단독으로 클론한 경우에는 매니페스트가 참조하는 경로에 맞춰 형제 저장소 체크아웃(`vidi-kernels`, `vidi-node`, 테스트 스위트용 `vidi-sdk`)을 이 저장소 옆에 두십시오. 노드 RPC의 TLS 페이스는 crate가 아니라 파일 단위 포함입니다. 마이너는 `vidi-node` 체크아웃에서 `transport_tls.rs`를 직접 path-include하므로 같은 형제 저장소로 충분합니다.
 
 ## 빠른 시작
 

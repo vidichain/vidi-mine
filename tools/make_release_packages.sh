@@ -3,8 +3,9 @@
 #
 # Produces build/release/vidi-mine_<version>-1_amd64.deb from a CUDA-enabled
 # release build of crates/vidi-mine. Requires on PATH: cargo, rustc, nvcc
-# (>= 12.8 so sm_120 is covered), dpkg-deb; and a checkout of the full
-# monorepo, since the miner depends on sibling repos via relative paths.
+# (>= 12.8 so sm_120 is covered), dpkg-deb; and the sibling checkouts beside
+# this repository (vidi-kernels, vidi-node — see README), since the miner
+# depends on them via relative paths.
 #
 # The glibc floor of the binary equals the build host's glibc; BUILD-INFO.txt
 # records it so release pages can state the requirement honestly.

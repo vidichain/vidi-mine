@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Među-prostorni putni ovisnosti (važeće unutar ovog monorepo-a): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` neobavezno (`vidi-kernels`), `vidi-sdk` (dev-dependency: sučelje sukladnosti jednakosti bajt-po-bajt za samodovoljni graditelj transakcija prosljeđivanja). Smrznuta baza čita se iz `vidi-kernels` u trenutku generiranja. U samostalnom klonu držite checkoutove sestrinskih repozitorija uz ovo spremište, na putanjama koje manifest referencira: `vidi-kernels`, `vidi-node` i `vidi-sdk` (za testni paket).
+Među-prostorni putni ovisnosti (važeće unutar ovog monorepo-a): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` neobavezno (`vidi-kernels`), `vidi-sdk` (dev-dependency: sučelje sukladnosti jednakosti bajt-po-bajt za samodovoljni graditelj transakcija prosljeđivanja). Smrznuta baza čita se iz `vidi-kernels` u trenutku generiranja. U samostalnom klonu držite checkoutove sestrinskih repozitorija uz ovo spremište, na putanjama koje manifest referencira: `vidi-kernels`, `vidi-node` i `vidi-sdk` (za testni paket). TLS-strana node RPC-a je uključivanje na razini datoteke, a ne crate: miner radi path-include `transport_tls.rs` izravno iz checkouta `vidi-node`, pa isto sestrinsko spremište to pokriva.
 
 ## Brzi početak
 

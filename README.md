@@ -131,7 +131,7 @@ cargo build --release --features cuda
 Cross-workspace path dependencies (valid inside this monorepo): `tnet-core`
 (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` optional
 (`vidi-kernels`), `vidi-sdk` (dev-dependency: the byte-equality conformance face for the self-contained forward-tx builder).
-The frozen base is read from `vidi-kernels` at generation time. On a standalone clone, keep the sibling checkouts beside this repository at the paths the manifest references (`vidi-kernels`, `vidi-node`, and `vidi-sdk` for the test suite).
+The frozen base is read from `vidi-kernels` at generation time. On a standalone clone, keep the sibling checkouts beside this repository at the paths the manifest references (`vidi-kernels`, `vidi-node`, and `vidi-sdk` for the test suite). The node-RPC TLS face is a file-level include, not a crate: the miner path-includes `transport_tls.rs` straight from the `vidi-node` checkout, so the same sibling covers it.
 
 ## Quick start
 

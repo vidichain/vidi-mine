@@ -4,8 +4,9 @@
 # release build of crates/vidi-mine. Requires on PATH: cargo, rustc, nvcc
 # (>= 12.8 so sm_120 is covered; the kernels-cuda build script wires
 # vcvars64 itself), wix 5 (dotnet tool) plus the WixToolset.UI.wixext
-# extension; and a checkout of the full monorepo, since the miner depends
-# on sibling repos via relative paths.
+# extension; and the sibling checkouts beside this repository
+# (vidi-kernels, vidi-node — see README), since the miner depends on them
+# via relative paths.
 #
 # Files are staged under build/pkg-win and the MSI lands under
 # build/release/. The build/ tree is git-ignored.

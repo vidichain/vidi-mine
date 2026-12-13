@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Sökvägsberoenden över workspace (giltiga inuti detta monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` valfria (`vidi-kernels`), `vidi-sdk` (dev-dependency: bytejämlikhetens överensstämmelseyta för den självständiga byggaren av vidarebefordringstransaktioner). Den frysta basen läses från `vidi-kernels` vid genereringstidpunkten. I en fristående klon har du syskonprojektens checkouts bredvid det här repot, på de sökvägar som manifestet refererar till: `vidi-kernels`, `vidi-node` och `vidi-sdk` (för testsviten).
+Sökvägsberoenden över workspace (giltiga inuti detta monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` valfria (`vidi-kernels`), `vidi-sdk` (dev-dependency: bytejämlikhetens överensstämmelseyta för den självständiga byggaren av vidarebefordringstransaktioner). Den frysta basen läses från `vidi-kernels` vid genereringstidpunkten. I en fristående klon har du syskonprojektens checkouts bredvid det här repot, på de sökvägar som manifestet refererar till: `vidi-kernels`, `vidi-node` och `vidi-sdk` (för testsviten). TLS-faset för node-RPC är en include på filnivå, inte en crate: minern gör path-include av `transport_tls.rs` direkt från `vidi-node`-checkouten, så samma syskonrepo täcker den.
 
 ## Snabbstart
 

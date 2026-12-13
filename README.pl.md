@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Zależności ścieżkowe między workspace'ami (ważne wewnątrz tego monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opcjonalne (`vidi-kernels`), `vidi-sdk` (dev-dependency: interfejs zgodności równości bajt po bajcie dla samowystarczalnego budowniczego transakcji przekazania). Zamrożona baza jest czytana z `vidi-kernels` w czasie generowania. W samodzielnym klonie trzymaj checkouty repozytoriów siostrzanych obok tego repozytorium, pod ścieżkami, do których odwołuje się manifest: `vidi-kernels`, `vidi-node` i `vidi-sdk` (dla zestawu testów).
+Zależności ścieżkowe między workspace'ami (ważne wewnątrz tego monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opcjonalne (`vidi-kernels`), `vidi-sdk` (dev-dependency: interfejs zgodności równości bajt po bajcie dla samowystarczalnego budowniczego transakcji przekazania). Zamrożona baza jest czytana z `vidi-kernels` w czasie generowania. W samodzielnym klonie trzymaj checkouty repozytoriów siostrzanych obok tego repozytorium, pod ścieżkami, do których odwołuje się manifest: `vidi-kernels`, `vidi-node` i `vidi-sdk` (dla zestawu testów). Ścieżka TLS RPC węzła to include na poziomie pliku, nie crate: miner robi path-include `transport_tls.rs` prosto z checkouta `vidi-node`, więc to samo repozytorium siostrzane to pokrywa.
 
 ## Szybki start
 

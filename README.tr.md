@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Çalışma-alanı-üstü yol bağımlılıkları (bu monorepo içinde geçerli): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` isteğe bağlı (`vidi-kernels`), `vidi-sdk` (dev-dependency: kendi kendine yeterli iletim işlemi kurucusu için bayt-bayt eşitlik uyum yüzü). Donmuş taban, üretim zamanında `vidi-kernels`'tan okunur. Bağımsız bir klonda, kardeş depoların checkout'lerini bu deponun yanında, manifestın atıf yaptığı yollarda tutun: `vidi-kernels`, `vidi-node` ve `vidi-sdk` (test paketi için).
+Çalışma-alanı-üstü yol bağımlılıkları (bu monorepo içinde geçerli): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` isteğe bağlı (`vidi-kernels`), `vidi-sdk` (dev-dependency: kendi kendine yeterli iletim işlemi kurucusu için bayt-bayt eşitlik uyum yüzü). Donmuş taban, üretim zamanında `vidi-kernels`'tan okunur. Bağımsız bir klonda, kardeş depoların checkout'lerini bu deponun yanında, manifestın atıf yaptığı yollarda tutun: `vidi-kernels`, `vidi-node` ve `vidi-sdk` (test paketi için). Düğüm RPC'nin TLS yüzü bir crate değil dosya düzeyinde bir include: miner, `transport_tls.rs`'i doğrudan `vidi-node` checkout'ından path-include eder, yani aynı kardeş depo onu karşılar.
 
 ## Hızlı başlangıç
 

@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Dependensi path lintas-workspace (berlaku di dalam monorepo ini): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opsional (`vidi-kernels`), `vidi-sdk` (dev-dependency: sisi kesesuaian kesetaraan byte demi byte untuk pembangun transaksi penerusan yang mandiri). Basis beku dibaca dari `vidi-kernels` pada saat generasi. Pada klon mandiri, simpan checkout repositori saudara di samping repositori ini, pada jalur yang dirujuk manifes: `vidi-kernels`, `vidi-node`, dan `vidi-sdk` (untuk rangkaian pengujian).
+Dependensi path lintas-workspace (berlaku di dalam monorepo ini): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opsional (`vidi-kernels`), `vidi-sdk` (dev-dependency: sisi kesesuaian kesetaraan byte demi byte untuk pembangun transaksi penerusan yang mandiri). Basis beku dibaca dari `vidi-kernels` pada saat generasi. Pada klon mandiri, simpan checkout repositori saudara di samping repositori ini, pada jalur yang dirujuk manifes: `vidi-kernels`, `vidi-node`, dan `vidi-sdk` (untuk rangkaian pengujian). Wajah TLS RPC node adalah include tingkat berkas, bukan crate: miner melakukan path-include `transport_tls.rs` langsung dari checkout `vidi-node`, jadi repo saudara yang sama sudah mencakupnya.
 
 ## Mulai cepat
 

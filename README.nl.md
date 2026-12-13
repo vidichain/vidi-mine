@@ -125,7 +125,7 @@ cargo build --release --features cuda
 ```
 
 Padafhankelijkheden tussen workspaces (geldig binnen deze monorepo): `tnet-core`
-(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` optioneel (`vidi-kernels`), Bij een zelfstandige kloon plaats je de checkouts van de zuster-repository's naast deze repository, op de paden die het manifest aanroept: `vidi-kernels`, `vidi-node` en `vidi-sdk` (voor de testsuite).
+(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` optioneel (`vidi-kernels`), Bij een zelfstandige kloon plaats je de checkouts van de zuster-repository's naast deze repository, op de paden die het manifest aanroept: `vidi-kernels`, `vidi-node` en `vidi-sdk` (voor de testsuite). De TLS-face van de node-RPC is een include op bestandsniveau, geen crate: de miner doet een path-include van `transport_tls.rs` rechtstreeks uit de `vidi-node`-checkout, dus dezelfde zuster dekt het.
 `vidi-sdk` (dev-dependency: het byte-gelijkheid-conformiteits-vlak voor de zelfstandige forward-tx-builder). De bevroren basis wordt bij de
 generatie uit `vidi-kernels` gelezen.
 

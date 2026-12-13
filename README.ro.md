@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Dependențe de căi între workspace-uri (valabile în acest monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opțional (`vidi-kernels`), `vidi-sdk` (dev-dependency: fața de conformitate a egalității byte cu byte pentru constructorul autosuficient de tranzacții de înaintare). Baza înghețată este citită din `vidi-kernels` la momentul generării. Într-un clon independent, păstrați checkout-urile depozitelor surori lângă acest depozit, la căile la care face referință manifestul: `vidi-kernels`, `vidi-node` și `vidi-sdk` (pentru suita de teste).
+Dependențe de căi între workspace-uri (valabile în acest monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opțional (`vidi-kernels`), `vidi-sdk` (dev-dependency: fața de conformitate a egalității byte cu byte pentru constructorul autosuficient de tranzacții de înaintare). Baza înghețată este citită din `vidi-kernels` la momentul generării. Într-un clon independent, păstrați checkout-urile depozitelor surori lângă acest depozit, la căile la care face referință manifestul: `vidi-kernels`, `vidi-node` și `vidi-sdk` (pentru suita de teste). Fața TLS a RPC-ului de nod este un include la nivel de fișier, nu un crate: minerul face path-include `transport_tls.rs` direct din checkoutul `vidi-node`, deci același depozit soră îl acoperă.
 
 ## Pornire rapidă
 

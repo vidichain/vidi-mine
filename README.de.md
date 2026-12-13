@@ -95,7 +95,7 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Workspace-übergreifende Pfadabhängigkeiten (innerhalb dieses Monorepos gültig): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + optional `kernels-cuda` (`vidi-kernels`), `vidi-sdk` (Dev-Dependency: das Byte-Gleichheits-Konformitäts-Face für den eigenständigen Forward-Tx-Builder). Die eingefrorene Basis wird zur Generierungszeit aus `vidi-kernels` gelesen. Bei einem eigenständigen Klon liegen die Geschwister-Checkouts neben diesem Repository, unter den Pfaden, die das Manifest referenziert: `vidi-kernels`, `vidi-node` und `vidi-sdk` (für die Testsuite).
+Workspace-übergreifende Pfadabhängigkeiten (innerhalb dieses Monorepos gültig): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + optional `kernels-cuda` (`vidi-kernels`), `vidi-sdk` (Dev-Dependency: das Byte-Gleichheits-Konformitäts-Face für den eigenständigen Forward-Tx-Builder). Die eingefrorene Basis wird zur Generierungszeit aus `vidi-kernels` gelesen. Bei einem eigenständigen Klon liegen die Geschwister-Checkouts neben diesem Repository, unter den Pfaden, die das Manifest referenziert: `vidi-kernels`, `vidi-node` und `vidi-sdk` (für die Testsuite). Die TLS-Face des Node-RPC ist ein Include auf Dateiebene, kein Crate: der Miner bindet `transport_tls.rs` direkt aus dem `vidi-node`-Checkout per path-include ein, derselbe Geschwister-Checkout deckt sie also ab.
 
 ## Schnellstart
 
