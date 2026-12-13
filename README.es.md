@@ -5,8 +5,8 @@
 Mina VIDI en GPUs de consumo: el trabajo de minería es una pasada hacia adelante int8 real de un
 Transformer en la GPU, y cada bloque se verifica porque otros pares lo recalculan de forma bit a bit
 exacta. Esta es la aplicación de minería del proyecto de lanzamiento justo VIDI; la base de kernels
-del bucle de juicio vive en [`vidi-kernels/`](../vidi-kernels/) y las reglas de la cadena en
-[`vidi-node/`](../vidi-node/).
+del bucle de juicio vive en [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) y las reglas de la cadena en
+[`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -126,13 +126,13 @@ cargo build --release --features cuda
 ```
 
 Dependencias de ruta entre workspaces (válidas dentro de este monorepo): `tnet-core`
-(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opcional (`vidi-kernels`),
+(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opcional (`vidi-kernels`), En un clon independiente, mantén los checkouts hermanos junto a este repositorio, en las rutas que referencia el manifiesto: `vidi-kernels`, `vidi-node` y `vidi-sdk` (para la suite de pruebas).
 `vidi-sdk` (dev-dependency: la cara de conformidad de igualdad de bytes para el constructor forward-tx autocontenido). La base congelada se lee de
 `vidi-kernels` en el momento de la generación.
 
 ## Inicio rápido
 
-1. Descarga y verifica el paquete de pesos y los fixtures con [`vidi-models`](../vidi-models/)
+1. Descarga y verifica el paquete de pesos y los fixtures con [`vidi-models`](https://github.com/vidichain/vidi-models/)
    (`fetch`, luego `verify`; ambos comprueban los SHA256SUMS). El paquete se distribuye como
    artefacto de release — nunca en git.
 2. Genera y luego compila (ver arriba).
@@ -260,7 +260,7 @@ codificación / cara-wire / construcción de sello — todos ruidosos, todos ant
 ## Ruta de lectura (si quieres aprender el código)
 
 1. Este README — la forma del sistema.
-2. [`vidi-kernels/`](../vidi-kernels/) — el bucle de juicio (`mine_8b.rs`): la computación que todo
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — el bucle de juicio (`mine_8b.rs`): la computación que todo
    minero y verificador debe reproducir de forma bit-exacta.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — cómo se ensambla el artefacto (lee
    primero los comentarios de cabecera).
@@ -268,11 +268,11 @@ codificación / cara-wire / construcción de sello — todos ruidosos, todos ant
    cliente de pool, envío de aciertos, servidor de verificación, reenvío.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — los pins que mantienen honesto el
    artefacto (frescura + caras de argumentos).
-6. Hermanos: [`vidi-node/`](../vidi-node/) (reglas de la cadena),
-   [`vidi-models/`](../vidi-models/) (pesos),
-   [`vidi-pool/`](../vidi-pool/) (minería en pool),
-   [`vidi-scan/`](../vidi-scan/) (observa la cadena),
-   [`vidi-wallet/`](../vidi-wallet/) (claves y pagos).
+6. Hermanos: [`vidi-node/`](https://github.com/vidichain/vidi-node/) (reglas de la cadena),
+   [`vidi-models/`](https://github.com/vidichain/vidi-models/) (pesos),
+   [`vidi-pool/`](https://github.com/vidichain/vidi-pool/) (minería en pool),
+   [`vidi-scan/`](https://github.com/vidichain/vidi-scan/) (observa la cadena),
+   [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/) (claves y pagos).
 
 ## Lo que el minero rechaza (caras fail-closed)
 
@@ -302,7 +302,7 @@ codificación / cara-wire / construcción de sello — todos ruidosos, todos ant
 Cada instalador trae un `BUILD-INFO.txt` (commit de git, versiones de la toolchain, matriz de
 backends) para que cada descarga pueda rastrearse hasta el árbol exacto que la construyó. Los pesos
 del modelo **no** forman parte de ningún instalador — se versionan y anclan por hash por separado a
-través de [`vidi-models`](../vidi-models/) (`fetch`, luego `verify`) antes de arrancar el minero.
+través de [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, luego `verify`) antes de arrancar el minero.
 Los kernels CUDA cubren sm_86 / sm_89 / sm_120 (series RTX 30 / 40 / 50); cualquier otra cosa falla
 de forma cerrada al arrancar en vez de adivinar, y el backend de referencia WGSL sigue siendo el
 fallback portátil.
@@ -322,4 +322,4 @@ producto fuera oficial.
 
 ---
 
-> Nota de traducción: esta traducción está sincronizada con el texto en [English](README.md), fechado el 2026-12-12. El texto en inglés es el canónico; las traducciones lo siguen.
+> Nota de traducción: esta traducción está sincronizada con el texto en [English](README.md), fechado el 2026-12-13. El texto en inglés es el canónico; las traducciones lo siguen.

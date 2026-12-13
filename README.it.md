@@ -5,7 +5,7 @@
 Minare VIDI su GPU consumer: il lavoro di mining è un vero forward pass int8 di un Transformer sulla
 GPU, e ogni blocco viene verificato dai peer che lo ricalcolano in modo identico bit per bit. Questa
 è l'applicazione di mining del progetto VIDI a lancio equo; la base di kernel del judge loop vive in
-[`vidi-kernels/`](../vidi-kernels/) e le regole della catena in [`vidi-node/`](../vidi-node/).
+[`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) e le regole della catena in [`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -122,13 +122,13 @@ cargo build --release --features cuda
 ```
 
 Dipendenze di percorso tra workspace (valide dentro questo monorepo): `tnet-core`
-(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opzionale (`vidi-kernels`),
+(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opzionale (`vidi-kernels`), In un clone autonomo, tieni i checkout dei repository fratelli accanto a questo repository, nei percorsi referenziati dal manifest: `vidi-kernels`, `vidi-node` e `vidi-sdk` (per la suite di test).
 `vidi-sdk` (dev-dependency: la faccia di conformità di uguaglianza di byte per il builder forward-tx autocontenuto). La base congelata
 viene letta da `vidi-kernels` al momento della generazione.
 
 ## Avvio rapido
 
-1. Scarica e verifica il pacchetto di pesi e i fixture con [`vidi-models`](../vidi-models/)
+1. Scarica e verifica il pacchetto di pesi e i fixture con [`vidi-models`](https://github.com/vidichain/vidi-models/)
    (`fetch`, poi `verify`; entrambi controllano gli SHA256SUMS). Il pacchetto viene distribuito
    come artefatto di release — mai nel git.
 2. Genera, poi compila (vedi sopra).
@@ -256,7 +256,7 @@ codifica / faccia-wire / costruzione del sigillo — tutti rumorosi, tutti prima
 ## Percorso di lettura (se vuoi imparare il codice)
 
 1. Questo README — la forma del sistema.
-2. [`vidi-kernels/`](../vidi-kernels/) — il judge loop (`mine_8b.rs`): il calcolo che ogni miner e
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — il judge loop (`mine_8b.rs`): il calcolo che ogni miner e
    verificatore deve riprodurre in modo identico bit per bit.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — come viene assemblato l'artefatto (leggi
    prima i commenti dell'intestazione).
@@ -264,11 +264,11 @@ codifica / faccia-wire / costruzione del sigillo — tutti rumorosi, tutti prima
    del pool, invio dei colpi, server di verifica, inoltro.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — i pin che mantengono onesto l'artefatto
    (freschezza + facce degli argomenti).
-6. Fratelli: [`vidi-node/`](../vidi-node/) (regole della catena),
-   [`vidi-models/`](../vidi-models/) (pesi),
-   [`vidi-pool/`](../vidi-pool/) (mining in pool),
-   [`vidi-scan/`](../vidi-scan/) (osserva la catena),
-   [`vidi-wallet/`](../vidi-wallet/) (chiavi e pagamenti).
+6. Fratelli: [`vidi-node/`](https://github.com/vidichain/vidi-node/) (regole della catena),
+   [`vidi-models/`](https://github.com/vidichain/vidi-models/) (pesi),
+   [`vidi-pool/`](https://github.com/vidichain/vidi-pool/) (mining in pool),
+   [`vidi-scan/`](https://github.com/vidichain/vidi-scan/) (osserva la catena),
+   [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/) (chiavi e pagamenti).
 
 ## Ciò che il miner rifiuta (facce fail-closed)
 
@@ -298,7 +298,7 @@ codifica / faccia-wire / costruzione del sigillo — tutti rumorosi, tutti prima
 Ogni installatore include un `BUILD-INFO.txt` (commit git, versioni della toolchain, matrice dei
 backend) così ogni download può essere ricondotto all'albero esatto che lo ha costruito. I pesi del
 modello **non** fanno parte di alcun installatore — sono versionati e ancorati per hash separatamente
-tramite [`vidi-models`](../vidi-models/) (`fetch`, poi `verify`) prima che il miner parta. I kernel
+tramite [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, poi `verify`) prima che il miner parta. I kernel
 CUDA coprono sm_86 / sm_89 / sm_120 (serie RTX 30 / 40 / 50); qualsiasi altra cosa fallisce in modo
 chiuso all'avvio invece di indovinare, e il backend di riferimento WGSL resta il fallback portatile.
 
@@ -317,4 +317,4 @@ ufficiale.
 
 ---
 
-> Nota sulla traduzione: questa traduzione è sincronizzata con il testo [English](README.md), datato 2026-12-12. Il testo inglese è quello canonico; le traduzioni lo seguono.
+> Nota sulla traduzione: questa traduzione è sincronizzata con il testo [English](README.md), datato 2026-12-13. Il testo inglese è quello canonico; le traduzioni lo seguono.

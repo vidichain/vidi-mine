@@ -2,7 +2,7 @@
 
 **Deutsch** · [English](README.md) · [العربية](README.ar.md) · [Bahasa Indonesia](README.id.md) · [Ελληνικά](README.el.md) · [Español](README.es.md) · [简体中文](README.zh.md) · [Hrvatski](README.hr.md) · [עברית](README.he.md) · [Français](README.fr.md) · [Italiano](README.it.md) · [日本語](README.ja.md) · [Nederlands](README.nl.md) · [한국어](README.ko.md) · [Polski](README.pl.md) · [Português](README.pt.md) · [Русский](README.ru.md) · [Română](README.ro.md) · [Türkçe](README.tr.md) · [Slovenčina](README.sk.md) · [Svenska](README.sv.md)
 
-Mine VIDI auf Consumer-GPUs: die Mining-Arbeit ist ein echter int8-Transformer-Forward-Pass auf der GPU, und jeder Block wird verifiziert, indem Peers ihn bit-genau neu berechnen. Das ist die Miner-Anwendung des Fair-Launch-Projekts VIDI; die Kernel-Basis der Judge-Loop liegt in [`vidi-kernels/`](../vidi-kernels/), die Chain-Regeln in [`vidi-node/`](../vidi-node/).
+Mine VIDI auf Consumer-GPUs: die Mining-Arbeit ist ein echter int8-Transformer-Forward-Pass auf der GPU, und jeder Block wird verifiziert, indem Peers ihn bit-genau neu berechnen. Das ist die Miner-Anwendung des Fair-Launch-Projekts VIDI; die Kernel-Basis der Judge-Loop liegt in [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/), die Chain-Regeln in [`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -95,11 +95,11 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Workspace-übergreifende Pfadabhängigkeiten (innerhalb dieses Monorepos gültig): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + optional `kernels-cuda` (`vidi-kernels`), `vidi-sdk` (Dev-Dependency: das Byte-Gleichheits-Konformitäts-Face für den eigenständigen Forward-Tx-Builder). Die eingefrorene Basis wird zur Generierungszeit aus `vidi-kernels` gelesen.
+Workspace-übergreifende Pfadabhängigkeiten (innerhalb dieses Monorepos gültig): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + optional `kernels-cuda` (`vidi-kernels`), `vidi-sdk` (Dev-Dependency: das Byte-Gleichheits-Konformitäts-Face für den eigenständigen Forward-Tx-Builder). Die eingefrorene Basis wird zur Generierungszeit aus `vidi-kernels` gelesen. Bei einem eigenständigen Klon liegen die Geschwister-Checkouts neben diesem Repository, unter den Pfaden, die das Manifest referenziert: `vidi-kernels`, `vidi-node` und `vidi-sdk` (für die Testsuite).
 
 ## Schnellstart
 
-1. Weight-Pack und Fixtures mit [`vidi-models`](../vidi-models/) holen und verifizieren (`fetch`, dann `verify`; beide prüfen SHA256SUMS). Das Pack kommt als Release-Artefakt — nie in Git.
+1. Weight-Pack und Fixtures mit [`vidi-models`](https://github.com/vidichain/vidi-models/) holen und verifizieren (`fetch`, dann `verify`; beide prüfen SHA256SUMS). Das Pack kommt als Release-Artefakt — nie in Git.
 2. Generieren, dann bauen (siehe oben).
 3. Einen Knoten starten und seine `--rpc`-Adresse notieren. Der Default des Knotens ist `127.0.0.1:9211`, während dieser Miner auf `127.0.0.1:9111` defaulted — setzen Sie `TN_NODE_RPC` explizit; die beiden Defaults stimmen nicht überein.
 4. `TN_PACK_DIR` und `TN_U4DIR` exportieren, dann `./target/release/mine_8b_net` ausführen.
@@ -189,11 +189,11 @@ Exit-Codes: `0` sauber; `1` typisierte lokale Ablehnung; `2` schlechtes Argument
 ## Lesepfad (wenn Sie den Code lernen wollen)
 
 1. Dieses README — die Form des Systems.
-2. [`vidi-kernels/`](../vidi-kernels/) — die Judge-Loop (`mine_8b.rs`): die Berechnung, die jeder Miner und Verifizierer bit-exakt reproduzieren muss.
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — die Judge-Loop (`mine_8b.rs`): die Berechnung, die jeder Miner und Verifizierer bit-exakt reproduzieren muss.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — wie das Artefakt zusammengesetzt wird (zuerst die Header-Kommentare lesen).
 4. [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) — der Netzwerk-Loop: Node-RPC, Pool-Client, Treffer-Einreichung, Verify-Server, Forwarding.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — die Pins, die das Artefakt ehrlich halten (Frische + Argument-Faces).
-6. Geschwister: [`vidi-node/`](../vidi-node/) (Chain-Regeln), [`vidi-models/`](../vidi-models/) (Gewichte), [`vidi-pool/`](../vidi-pool/) (Pool-Mining), [`vidi-scan/`](../vidi-scan/) (die Chain beobachten), [`vidi-wallet/`](../vidi-wallet/) (Schlüssel und Zahlungen).
+6. Geschwister: [`vidi-node/`](https://github.com/vidichain/vidi-node/) (Chain-Regeln), [`vidi-models/`](https://github.com/vidichain/vidi-models/) (Gewichte), [`vidi-pool/`](https://github.com/vidichain/vidi-pool/) (Pool-Mining), [`vidi-scan/`](https://github.com/vidichain/vidi-scan/) (die Chain beobachten), [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/) (Schlüssel und Zahlungen).
 
 ## Was der Miner verweigert (Fail-closed-Faces)
 
@@ -210,7 +210,7 @@ Exit-Codes: `0` sauber; `1` typisierte lokale Ablehnung; `2` schlechtes Argument
 - `vidi-mine-<version>-x64.msi` — Windows-Installer-Datenbank (x64), installiert über einen Standard-Assistenten nach `Program Files\vidi-mine`.
 - `vidi-mine_<version>-1_amd64.deb` — Debian-Paket (amd64), installiert `/usr/bin/mine_8b_net` plus Doku unter `/usr/share/doc/vidi-mine/`.
 
-Jeder Installer liefert eine `BUILD-INFO.txt` (git commit, Toolchain-Versionen, Backend-Matrix) mit, sodass jeder Download bis zu dem exakten Baum zurückverfolgt werden kann, der ihn gebaut hat. Die Modellgewichte sind **nicht** Teil irgendeines Installers — sie werden separat versioniert und hash-verankert über [`vidi-models`](../vidi-models/) (`fetch`, dann `verify`), bevor der Miner startet. Die CUDA-Kernel decken sm_86 / sm_89 / sm_120 ab (RTX 30 / 40 / 50 Serie); alles andere scheitert geschlossen beim Start, statt zu raten, und das WGSL-Referenz-Backend bleibt der portable Fallback.
+Jeder Installer liefert eine `BUILD-INFO.txt` (git commit, Toolchain-Versionen, Backend-Matrix) mit, sodass jeder Download bis zu dem exakten Baum zurückverfolgt werden kann, der ihn gebaut hat. Die Modellgewichte sind **nicht** Teil irgendeines Installers — sie werden separat versioniert und hash-verankert über [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, dann `verify`), bevor der Miner startet. Die CUDA-Kernel decken sm_86 / sm_89 / sm_120 ab (RTX 30 / 40 / 50 Serie); alles andere scheitert geschlossen beim Start, statt zu raten, und das WGSL-Referenz-Backend bleibt der portable Fallback.
 
 ## Lizenz
 
@@ -220,4 +220,4 @@ Apache-2.0 — siehe [`LICENSE`](LICENSE) und die Drittanbieter-[`NOTICE`](NOTIC
 
 ---
 
-> Anmerkung zur Übersetzung: Diese Übersetzung ist mit dem englischen README vom 2026-12-12 synchron gehalten ([English](README.md)). Der englische Text ist kanonisch; Übersetzungen folgen ihm.
+> Anmerkung zur Übersetzung: Diese Übersetzung ist mit dem englischen README vom 2026-12-13 synchron gehalten ([English](README.md)). Der englische Text ist kanonisch; Übersetzungen folgen ihm.

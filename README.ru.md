@@ -2,7 +2,7 @@
 
 **Русский** · [English](README.md) · [العربية](README.ar.md) · [Bahasa Indonesia](README.id.md) · [Deutsch](README.de.md) · [Ελληνικά](README.el.md) · [Español](README.es.md) · [简体中文](README.zh.md) · [Hrvatski](README.hr.md) · [עברית](README.he.md) · [Français](README.fr.md) · [Italiano](README.it.md) · [日本語](README.ja.md) · [Nederlands](README.nl.md) · [한국어](README.ko.md) · [Polski](README.pl.md) · [Português](README.pt.md) · [Română](README.ro.md) · [Türkçe](README.tr.md) · [Slovenčina](README.sk.md) · [Svenska](README.sv.md)
 
-Майньте VIDI на потребительских GPU: работа майнинга — это настоящий проход int8-Transformer'а на GPU, и каждый блок проверяется тем, что пэры пересчитывают его бит в бит. Это майнер-приложение проекта справедливого запуска VIDI; база ядер судейского цикла лежит в [`vidi-kernels/`](../vidi-kernels/), правила цепи — в [`vidi-node/`](../vidi-node/).
+Майньте VIDI на потребительских GPU: работа майнинга — это настоящий проход int8-Transformer'а на GPU, и каждый блок проверяется тем, что пэры пересчитывают его бит в бит. Это майнер-приложение проекта справедливого запуска VIDI; база ядер судейского цикла лежит в [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/), правила цепи — в [`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -95,11 +95,11 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Межворкспейсные путевые зависимости (действуют внутри этого монорепо): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + опциональный `kernels-cuda` (`vidi-kernels`), `vidi-sdk` (dev-dependency: сторона побайтового соответствия для самодостаточного конструктора forward-tx). Замороженная база читается из `vidi-kernels` во время генерации.
+Межворкспейсные путевые зависимости (действуют внутри этого монорепо): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + опциональный `kernels-cuda` (`vidi-kernels`), `vidi-sdk` (dev-dependency: сторона побайтового соответствия для самодостаточного конструктора forward-tx). Замороженная база читается из `vidi-kernels` во время генерации. В автономном клоне держите чекауты соседних репозиториев рядом с этим репозиторием, по путям, на которые ссылается манифест: `vidi-kernels`, `vidi-node` и `vidi-sdk` (для набора тестов).
 
 ## Быстрый старт
 
-1. Заберите и проверьте пак весов и фикстуры через [`vidi-models`](../vidi-models/) (`fetch`, затем `verify`; оба сверяют SHA256SUMS). Пак поставляется как релизный артефакт — в git'е его никогда нет.
+1. Заберите и проверьте пак весов и фикстуры через [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, затем `verify`; оба сверяют SHA256SUMS). Пак поставляется как релизный артефакт — в git'е его никогда нет.
 2. Сгенерируйте, затем соберите (см. выше).
 3. Запустите узел и запишите его адрес `--rpc`. По умолчанию у узла `127.0.0.1:9211`, а у этого майнера — `127.0.0.1:9111` — задавайте `TN_NODE_RPC` явно; эти два значения по умолчанию не совпадают.
 4. Экспортируйте `TN_PACK_DIR` и `TN_U4DIR`, затем запустите `./target/release/mine_8b_net`.
@@ -189,11 +189,11 @@ VRAM-ручки рантайма (читаются прилинкованным 
 ## Путь чтения (если хотите изучить код)
 
 1. Этот README — форма системы.
-2. [`vidi-kernels/`](../vidi-kernels/) — судейский цикл (`mine_8b.rs`): вычисление, которое каждый майнер и верификатор обязан воспроизвести бит в бит.
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — судейский цикл (`mine_8b.rs`): вычисление, которое каждый майнер и верификатор обязан воспроизвести бит в бит.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — как собирается артефакт (сначала прочтите комментарии в шапке).
 4. [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) — сетевой цикл: RPC узла, клиент пула, отправка попаданий, сервер проверки, форвардинг.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — пины, держащие артефакт честным (свежесть + стороны аргументов).
-6. Соседи: [`vidi-node/`](../vidi-node/) (правила цепи), [`vidi-models/`](../vidi-models/) (веса), [`vidi-pool/`](../vidi-pool/) (пуловый майнинг), [`vidi-scan/`](../vidi-scan/) (смотреть за цепью), [`vidi-wallet/`](../vidi-wallet/) (ключи и платежи).
+6. Соседи: [`vidi-node/`](https://github.com/vidichain/vidi-node/) (правила цепи), [`vidi-models/`](https://github.com/vidichain/vidi-models/) (веса), [`vidi-pool/`](https://github.com/vidichain/vidi-pool/) (пуловый майнинг), [`vidi-scan/`](https://github.com/vidichain/vidi-scan/) (смотреть за цепью), [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/) (ключи и платежи).
 
 ## Что майнер отвергает (fail-closed стороны)
 
@@ -210,7 +210,7 @@ VRAM-ручки рантайма (читаются прилинкованным 
 - `vidi-mine-<version>-x64.msi` — база данных Windows Installer (x64), ставит в `Program Files\vidi-mine` через стандартный мастер.
 - `vidi-mine_<version>-1_amd64.deb` — Debian-пакет (amd64), ставит `/usr/bin/mine_8b_net` плюс документацию в `/usr/share/doc/vidi-mine/`.
 
-Каждый установщик везёт `BUILD-INFO.txt` (git-коммит, версии тулчейна, матрица бэкендов), так что любой download можно проследить до точного дерева, его собравшего. Веса модели — **не** часть какого-либо установщика: они версонируются и заякориваются хешем отдельно через [`vidi-models`](../vidi-models/) (`fetch`, затем `verify`) до старта майнера. CUDA-ядра покрывают sm_86 / sm_89 / sm_120 (серии RTX 30 / 40 / 50); всё прочее fail-closed на старте вместо угадывания, а референсный бэкенд WGSL остаётся переносимым откатом.
+Каждый установщик везёт `BUILD-INFO.txt` (git-коммит, версии тулчейна, матрица бэкендов), так что любой download можно проследить до точного дерева, его собравшего. Веса модели — **не** часть какого-либо установщика: они версонируются и заякориваются хешем отдельно через [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, затем `verify`) до старта майнера. CUDA-ядра покрывают sm_86 / sm_89 / sm_120 (серии RTX 30 / 40 / 50); всё прочее fail-closed на старте вместо угадывания, а референсный бэкенд WGSL остаётся переносимым откатом.
 
 ## Лицензия
 
@@ -220,4 +220,4 @@ Apache-2.0 — см. [`LICENSE`](LICENSE) и сторонний [`NOTICE`](NOTIC
 
 ---
 
-> Примечание перевода: этот перевод синхронизирован с английским README от 2026-12-12 ([English](README.md)). Английский текст каноничен; переводы следуют за ним.
+> Примечание перевода: этот перевод синхронизирован с английским README от 2026-12-13 ([English](README.md)). Английский текст каноничен; переводы следуют за ним.

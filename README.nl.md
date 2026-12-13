@@ -5,8 +5,8 @@
 Mijn VIDI op consumenten-GPU's: het mijnbouwwerk is een echte int8 Transformer-forward-pass op de
 GPU, en elk blok wordt geverifieerd doordat peers het bit voor bit exact herberekenen. Dit is de
 miner-applicatie van het fair-launch-project VIDI; de kernelbasis van de beoordelingslus (judge
-loop) leeft in [`vidi-kernels/`](../vidi-kernels/) en de ketenregels in
-[`vidi-node/`](../vidi-node/).
+loop) leeft in [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) en de ketenregels in
+[`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -125,14 +125,14 @@ cargo build --release --features cuda
 ```
 
 Padafhankelijkheden tussen workspaces (geldig binnen deze monorepo): `tnet-core`
-(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` optioneel (`vidi-kernels`),
+(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` optioneel (`vidi-kernels`), Bij een zelfstandige kloon plaats je de checkouts van de zuster-repository's naast deze repository, op de paden die het manifest aanroept: `vidi-kernels`, `vidi-node` en `vidi-sdk` (voor de testsuite).
 `vidi-sdk` (dev-dependency: het byte-gelijkheid-conformiteits-vlak voor de zelfstandige forward-tx-builder). De bevroren basis wordt bij de
 generatie uit `vidi-kernels` gelezen.
 
 ## Snelstart
 
 1. Haal het gewichtspakket en de fixtures op en verifieer ze met
-   [`vidi-models`](../vidi-models/) (`fetch`, daarna `verify`; beide controleren de SHA256SUMS).
+   [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, daarna `verify`; beide controleren de SHA256SUMS).
    Het pakket wordt geleverd als release-artefact — nooit in git.
 2. Genereer en bouw daarna (zie boven).
 3. Start een node en noteer het `--rpc`-adres. De standaard van de node is `127.0.0.1:9211`,
@@ -259,7 +259,7 @@ verzegelbouw-fouten — allemaal luid, allemaal voor of tussen de rondes.
 ## Leesroute (als je de code wilt leren kennen)
 
 1. Deze README — de vorm van het systeem.
-2. [`vidi-kernels/`](../vidi-kernels/) — de beoordelingslus (`mine_8b.rs`): de berekening die elke
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — de beoordelingslus (`mine_8b.rs`): de berekening die elke
    miner en verifier bit-exact moet reproduceren.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — hoe het artefact wordt samengesteld
    (lees eerst de kopcommentaren).
@@ -267,11 +267,11 @@ verzegelbouw-fouten — allemaal luid, allemaal voor of tussen de rondes.
    hit-aanbieding, verify-server, doorsturen.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — de pins die het artefact eerlijk houden
    (versheid + argumentvlakken).
-6. Zusterprojecten: [`vidi-node/`](../vidi-node/) (ketenregels),
-   [`vidi-models/`](../vidi-models/) (gewichten),
-   [`vidi-pool/`](../vidi-pool/) (poolmijnbouw),
-   [`vidi-scan/`](../vidi-scan/) (bekijk de keten),
-   [`vidi-wallet/`](../vidi-wallet/) (sleutels en betalingen).
+6. Zusterprojecten: [`vidi-node/`](https://github.com/vidichain/vidi-node/) (ketenregels),
+   [`vidi-models/`](https://github.com/vidichain/vidi-models/) (gewichten),
+   [`vidi-pool/`](https://github.com/vidichain/vidi-pool/) (poolmijnbouw),
+   [`vidi-scan/`](https://github.com/vidichain/vidi-scan/) (bekijk de keten),
+   [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/) (sleutels en betalingen).
 
 ## Wat de miner weigert (fail-closed-vlakken)
 
@@ -301,7 +301,7 @@ verzegelbouw-fouten — allemaal luid, allemaal voor of tussen de rondes.
 Elk installatieprogramma bevat een `BUILD-INFO.txt` (git-commit, toolchain-versies,
 backendmatrix) zodat elke download kan worden teruggevoerd naar de exacte boom die hem bouwde. De
 modelgewichten maken **geen** deel uit van enig installatieprogramma — ze worden apart
-geversioneerd en met een hash verankerd via [`vidi-models`](../vidi-models/) (`fetch`, daarna
+geversioneerd en met een hash verankerd via [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, daarna
 `verify`) voordat de miner start. De CUDA-kernels dekken sm_86 / sm_89 / sm_120
 (RTX 30 / 40 / 50 serie); al het andere faalt gesloten bij het opstarten in plaats van te gissen,
 en de WGSL-referentiebackend blijft de draagbare terugvaloptie.
@@ -321,4 +321,4 @@ code. Je mag de naam of het logo van VIDI niet gebruiken alsof jouw product offi
 
 ---
 
-> Vertaalnotitie: deze vertaling is gesynchroniseerd met de tekst in [English](README.md), gedateerd 2026-12-12. De Engelse tekst is leidend; vertalingen volgen die.
+> Vertaalnotitie: deze vertaling is gesynchroniseerd met de tekst in [English](README.md), gedateerd 2026-12-13. De Engelse tekst is leidend; vertalingen volgen die.

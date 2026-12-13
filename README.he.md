@@ -4,7 +4,7 @@
 
 <div dir="rtl">
 
-כריית VIDI על כרטיסי מסך לצריכה פרטית: עבודת הכרייה היא מעבר קדימה אמיתי של Transformer בדיוק int8 על ה-GPU, וכל בלוק עובר אימות כשעמיתים מחשבים אותו מחדש ביט-ביט. זהו יישומון הכורה של פרויקט ההשקה ההוגנת VIDI; בסיס ה-kernel של לולאת השיפוט נמצא ב-[`vidi-kernels/`](../vidi-kernels/) וכללי השרשרת ב-[`vidi-node/`](../vidi-node/).
+כריית VIDI על כרטיסי מסך לצריכה פרטית: עבודת הכרייה היא מעבר קדימה אמיתי של Transformer בדיוק int8 על ה-GPU, וכל בלוק עובר אימות כשעמיתים מחשבים אותו מחדש ביט-ביט. זהו יישומון הכורה של פרויקט ההשקה ההוגנת VIDI; בסיס ה-kernel של לולאת השיפוט נמצא ב-[`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) וכללי השרשרת ב-[`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -97,11 +97,11 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-תלויות נתיב בין-מרחבי-עבודה (תקפות בתוך המונוריפו הזה): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` אופציונלי (`vidi-kernels`), `vidi-sdk` (dev-dependency: משטח התאמה לשוויון בייט-בייט עבור בונה עסקאות-העברה העצמאי). הבסיס הקפוא נקרא מ-`vidi-kernels` בזמן החולל.
+תלויות נתיב בין-מרחבי-עבודה (תקפות בתוך המונוריפו הזה): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` אופציונלי (`vidi-kernels`), `vidi-sdk` (dev-dependency: משטח התאמה לשוויון בייט-בייט עבור בונה עסקאות-העברה העצמאי). הבסיס הקפוא נקרא מ-`vidi-kernels` בזמן החולל. בשיבוט עצמאי, החזיקו את ה-checkouts של המאגרים האחים לצד מאגר זה, בנתיבים שה-manifest מפנה אליהם: `vidi-kernels`, `vidi-node` ו-`vidi-sdk` (עבור ערכת הבדיקות).
 
 ## התחלה מהירה
 
-1. משכו ואמתו את חבילת המשקלים ואת הפיקסצ'רים עם [`vidi-models`](../vidi-models/) (`fetch`, ואז `verify`; שניהם בודקים SHA256SUMS). החבילה נשלחת כתוצר שחרור — לעולם לא ב-git.
+1. משכו ואמתו את חבילת המשקלים ואת הפיקסצ'רים עם [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, ואז `verify`; שניהם בודקים SHA256SUMS). החבילה נשלחת כתוצר שחרור — לעולם לא ב-git.
 2. חוללו, ואז בנו (ראו למעלה).
 3. הריצו צומת ורשמו את כתובת ה-`--rpc` שלו. ברירת המחדל של הצומת היא `127.0.0.1:9211` ואילו הכורה הזה ברירת מחדל שלו `127.0.0.1:9111` — הגדירו `TN_NODE_RPC` במפורש; שתי ברירות המחדל אינן זהות.
 4. ייצאו את `TN_PACK_DIR` ואת `TN_U4DIR`, ואז הריצו `./target/release/mine_8b_net`.
@@ -191,11 +191,11 @@ Pool: הגדירו את `TN_POOL_ADDR` (בצורת `host:port`) והכורה מ�
 ## מסלול קריאה (אם תרצו להכיר את הקוד)
 
 1. ה-README הזה — צורת המערכת.
-2. [`vidi-kernels/`](../vidi-kernels/) — לולאת השיפוט (`mine_8b.rs`): החישוב שכל כורה ומאמת חייבים לשחזר בדיוק ביטי.
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — לולאת השיפוט (`mine_8b.rs`): החישוב שכל כורה ומאמת חייבים לשחזר בדיוק ביטי.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — איך התוצר מורכב (קראו קודם את הערות הכותרת).
 4. [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) — לולאת הרשת: RPC של הצומת, לקוח ה-pool, הגשת פגיעות, שרת אימות, העברה.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — ה-pin-ים שמשאירים את התוצר כן (רעננות + משטחי ארגומנטים).
-6. מאגרי אחים: [`vidi-node/`](../vidi-node/) (כללי השרשרת), [`vidi-models/`](../vidi-models/) (משקלים), [`vidi-pool/`](../vidi-pool/) (כרייה מאוגדת), [`vidi-scan/`](../vidi-scan/) (צפו בשרשרת), [`vidi-wallet/`](../vidi-wallet/) (מפתחות ותשלומים).
+6. מאגרי אחים: [`vidi-node/`](https://github.com/vidichain/vidi-node/) (כללי השרשרת), [`vidi-models/`](https://github.com/vidichain/vidi-models/) (משקלים), [`vidi-pool/`](https://github.com/vidichain/vidi-pool/) (כרייה מאוגדת), [`vidi-scan/`](https://github.com/vidichain/vidi-scan/) (צפו בשרשרת), [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/) (מפתחות ותשלומים).
 
 ## מה הכורה מסרב לעשות (משטחי fail-closed)
 
@@ -212,7 +212,7 @@ Pool: הגדירו את `TN_POOL_ADDR` (בצורת `host:port`) והכורה מ�
 - `vidi-mine-<version>-x64.msi` — מסד נתונים של Windows Installer (x64), מתקין ל-`Program Files\vidi-mine` דרך אשף סטנדרטי.
 - `vidi-mine_<version>-1_amd64.deb` — חבילת Debian (amd64), מתקין את `/usr/bin/mine_8b_net` ותיעוד תחת `/usr/share/doc/vidi-mine/`.
 
-כל מתקין נושא `BUILD-INFO.txt` (commit של git, גרסאות כלי-עבודה, מטריצת בק-אנדים) כך שכל הורדה ניתנת לעקוב לעץ המדויק שבנה אותה. משקלות הדגם **אינם** חלק מאף מתקין — הם מנוהלים בגרסאות ומעוגנים בגיבוב בנפרד דרך [`vidi-models`](../vidi-models/) (`fetch`, ואז `verify`) לפני שהכורה מתחיל. kernels ה-CUDA מכסים sm_86 / sm_89 / sm_120 (סדרות RTX 30 / 40 / 50); כל דבר אחר נכשל בסגירה באתחול במקום לנחש, ובק-אנד הייחוס WGSL נשאר הגיבוי הנייד.
+כל מתקין נושא `BUILD-INFO.txt` (commit של git, גרסאות כלי-עבודה, מטריצת בק-אנדים) כך שכל הורדה ניתנת לעקוב לעץ המדויק שבנה אותה. משקלות הדגם **אינם** חלק מאף מתקין — הם מנוהלים בגרסאות ומעוגנים בגיבוב בנפרד דרך [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, ואז `verify`) לפני שהכורה מתחיל. kernels ה-CUDA מכסים sm_86 / sm_89 / sm_120 (סדרות RTX 30 / 40 / 50); כל דבר אחר נכשל בסגירה באתחול במקום לנחש, ובק-אנד הייחוס WGSL נשאר הגיבוי הנייד.
 
 ## רישיון
 
@@ -222,6 +222,6 @@ Apache-2.0 — ראו [`LICENSE`](LICENSE) ואת [`NOTICE`](NOTICE) של הצד
 
 ---
 
-> הערת תרגום: תרגום זה מסונכרן עם הטקסט האנגלי ב-[English](README.md) (מתוארך 2026-12-12); הטקסט האנגלי הוא הקובע, והתרגומים הולכים אחריו.
+> הערת תרגום: תרגום זה מסונכרן עם הטקסט האנגלי ב-[English](README.md) (מתוארך 2026-12-13); הטקסט האנגלי הוא הקובע, והתרגומים הולכים אחריו.
 
 </div>

@@ -2,7 +2,7 @@
 
 **Ελληνικά** · [English](README.md) · [العربية](README.ar.md) · [Bahasa Indonesia](README.id.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [简体中文](README.zh.md) · [Hrvatski](README.hr.md) · [עברית](README.he.md) · [Français](README.fr.md) · [Italiano](README.it.md) · [日本語](README.ja.md) · [Nederlands](README.nl.md) · [한국어](README.ko.md) · [Polski](README.pl.md) · [Português](README.pt.md) · [Русский](README.ru.md) · [Română](README.ro.md) · [Türkçe](README.tr.md) · [Slovenčina](README.sk.md) · [Svenska](README.sv.md)
 
-Εξορύξτε VIDI σε GPU καταναλωτικών υπολογιστών: η εργασία εξόρυξης είναι μια αληθινή εμπρόσθια διέλευση Transformer σε int8 πάνω στην GPU, και κάθε μπλοκ επαληθεύεται από peers που το ξαναυπολογίζουν bit προς bit. Αυτή είναι η εφαρμογή εξορύκτη του έργου δίκαιης εκκίνησης VIDI· η βάση του kernel του βρόχου κρίσης βρίσκεται στο [`vidi-kernels/`](../vidi-kernels/) και οι κανόνες της αλυσίδας στο [`vidi-node/`](../vidi-node/).
+Εξορύξτε VIDI σε GPU καταναλωτικών υπολογιστών: η εργασία εξόρυξης είναι μια αληθινή εμπρόσθια διέλευση Transformer σε int8 πάνω στην GPU, και κάθε μπλοκ επαληθεύεται από peers που το ξαναυπολογίζουν bit προς bit. Αυτή είναι η εφαρμογή εξορύκτη του έργου δίκαιης εκκίνησης VIDI· η βάση του kernel του βρόχου κρίσης βρίσκεται στο [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) και οι κανόνες της αλυσίδας στο [`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -95,11 +95,11 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Εξαρτήσεις διαδρομών μεταξύ workspaces (έγκυρα μέσα σε αυτό το monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` προαιρετικά (`vidi-kernels`), `vidi-sdk` (dev-dependency: η επιφάνεια συμμόρφωσης ισότητας byte-προς-byte για τον αυτοτελή δημιουργό συναλλαγών προώθησης). Η παγωμένη βάση διαβάζεται από το `vidi-kernels` τη στιγμή της παραγωγής.
+Εξαρτήσεις διαδρομών μεταξύ workspaces (έγκυρα μέσα σε αυτό το monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` προαιρετικά (`vidi-kernels`), `vidi-sdk` (dev-dependency: η επιφάνεια συμμόρφωσης ισότητας byte-προς-byte για τον αυτοτελή δημιουργό συναλλαγών προώθησης). Η παγωμένη βάση διαβάζεται από το `vidi-kernels` τη στιγμή της παραγωγής. Σε αυτόνομο κλώνο, κρατήστε τα checkouts των αδελφών αποθετηρίων δίπλα σε αυτό το αποθετήριο, στις διαδρομές που παραπέμπει το manifest: `vidi-kernels`, `vidi-node` και `vidi-sdk` (για τη σουίτα δοκιμών).
 
 ## Γρήγορη εκκίνηση
 
-1. Κατεβάστε και επαληθεύστε το πακέτο βαρών και τα fixtures με το [`vidi-models`](../vidi-models/) (`fetch`, μετά `verify`· και τα δύο ελέγχουν SHA256SUMS). Το πακέτο αποστέλλεται ως τέχνημα έκδοσης — ποτέ μέσα στο git.
+1. Κατεβάστε και επαληθεύστε το πακέτο βαρών και τα fixtures με το [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, μετά `verify`· και τα δύο ελέγχουν SHA256SUMS). Το πακέτο αποστέλλεται ως τέχνημα έκδοσης — ποτέ μέσα στο git.
 2. Παράγετε, μετά κάντε build (βλ. ανωτέρω).
 3. Ξεκινήστε έναν κόμβο και σημειώστε τη διεύθυνση `--rpc` του. Η προεπιλογή του κόμβου είναι `127.0.0.1:9211` ενώ αυτός ο εξορύκτης έχει προεπιλογή `127.0.0.1:9111` — ρυθμίστε το `TN_NODE_RPC` ρητά· οι δύο προεπιλογές δεν συμφωνούν.
 4. Εξάγετε το `TN_PACK_DIR` και το `TN_U4DIR`, μετά τρέξτε `./target/release/mine_8b_net`.
@@ -189,11 +189,11 @@ Pool: ρυθμίστε το `TN_POOL_ADDR` (ένα `host:port`) και ο εξο
 ## Διαδρομή ανάγνωσης (αν θέλετε να μάθετε τον κώδικα)
 
 1. Αυτό το README — το σχήμα του συστήματος.
-2. [`vidi-kernels/`](../vidi-kernels/) — ο βρόχος κρίσης (`mine_8b.rs`): ο υπολογισμός που κάθε εξορύκτης και επαληθευτής πρέπει να αναπαραγάγουν bit προς bit.
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — ο βρόχος κρίσης (`mine_8b.rs`): ο υπολογισμός που κάθε εξορύκτης και επαληθευτής πρέπει να αναπαραγάγουν bit προς bit.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — πώς συναρμολογείται το τέχνημα (διαβάστε πρώτα τα σχόλια της επικεφαλίδας).
 4. [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) — ο βρόχος δικτύου: RPC κόμβου, πελάτης pool, υποβολή επιτυχιών, διακομιστής επαλήθευσης, προώθηση.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — τα pins που κρατούν το τέχνημα τίμιο (φρεσκάδα + επιφάνειες ορισμάτων).
-6. Αδελφά: [`vidi-node/`](../vidi-node/) (κανόνες αλυσίδας), [`vidi-models/`](../vidi-models/) (βάρη), [`vidi-pool/`](../vidi-pool/) (εξόρυξη σε pool), [`vidi-scan/`](../vidi-scan/) (παρακολουθήστε την αλυσίδα), [`vidi-wallet/`](../vidi-wallet/) (κλειδιά και πληρωμές).
+6. Αδελφά: [`vidi-node/`](https://github.com/vidichain/vidi-node/) (κανόνες αλυσίδας), [`vidi-models/`](https://github.com/vidichain/vidi-models/) (βάρη), [`vidi-pool/`](https://github.com/vidichain/vidi-pool/) (εξόρυξη σε pool), [`vidi-scan/`](https://github.com/vidichain/vidi-scan/) (παρακολουθήστε την αλυσίδα), [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/) (κλειδιά και πληρωμές).
 
 ## Τι απορρίπτει ο εξορύκτης (επιφάνειες fail-closed)
 
@@ -210,7 +210,7 @@ Pool: ρυθμίστε το `TN_POOL_ADDR` (ένα `host:port`) και ο εξο
 - `vidi-mine-<version>-x64.msi` — βάση δεδομένων Windows Installer (x64), εγκαθιστά στο `Program Files\vidi-mine` μέσω τυπικού οδηγού.
 - `vidi-mine_<version>-1_amd64.deb` — πακέτο Debian (amd64), εγκαθιστά το `/usr/bin/mine_8b_net` και έγγραφα υπό `/usr/share/doc/vidi-mine/`.
 
-Κάθε εγκαταστάτης αποστέλλει ένα `BUILD-INFO.txt` (commit του git, εκδόσεις εργαλειοθήκης, μήτρα μηχανών) ώστε κάθε λήψη να ανιχνεύεται στο ακριβές δέντρο που την έφτιαξε. Τα βάρη του μοντέλου **δεν** είναι μέρος κανενός εγκαταστάτη — εκδίδονται και αγκυρώνονται με hash ξεχωριστά μέσω [`vidi-models`](../vidi-models/) (`fetch`, μετά `verify`) πριν ξεκινήσει ο εξορύκτης. Τα kernels CUDA καλύπτουν sm_86 / sm_89 / sm_120 (σειρές RTX 30 / 40 / 50); οτιδήποτε άλλο αποτυγχάνει κλειστά στην εκκίνηση αντί να μαντεύει, και το backend αναφοράς WGSL παραμένει η φορητή εφεδρεία.
+Κάθε εγκαταστάτης αποστέλλει ένα `BUILD-INFO.txt` (commit του git, εκδόσεις εργαλειοθήκης, μήτρα μηχανών) ώστε κάθε λήψη να ανιχνεύεται στο ακριβές δέντρο που την έφτιαξε. Τα βάρη του μοντέλου **δεν** είναι μέρος κανενός εγκαταστάτη — εκδίδονται και αγκυρώνονται με hash ξεχωριστά μέσω [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, μετά `verify`) πριν ξεκινήσει ο εξορύκτης. Τα kernels CUDA καλύπτουν sm_86 / sm_89 / sm_120 (σειρές RTX 30 / 40 / 50); οτιδήποτε άλλο αποτυγχάνει κλειστά στην εκκίνηση αντί να μαντεύει, και το backend αναφοράς WGSL παραμένει η φορητή εφεδρεία.
 
 ## Άδεια
 
@@ -220,4 +220,4 @@ Apache-2.0 — βλ. [`LICENSE`](LICENSE) και το [`NOTICE`](NOTICE) τρί�
 
 ---
 
-> Σημείωση μετάφρασης: Η μετάφραση αυτή είναι συγχρονισμένη με το αγγλικό κείμενο στο [English](README.md) (ημερομηνία 2026-12-12). Το αγγλικό κείμενο είναι το κανόνικο· οι μεταφράσεις το ακολουθούν.
+> Σημείωση μετάφρασης: Η μετάφραση αυτή είναι συγχρονισμένη με το αγγλικό κείμενο στο [English](README.md) (ημερομηνία 2026-12-13). Το αγγλικό κείμενο είναι το κανόνικο· οι μεταφράσεις το ακολουθούν.

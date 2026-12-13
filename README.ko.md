@@ -2,7 +2,7 @@
 
 **한국어** · [English](README.md) · [العربية](README.ar.md) · [Bahasa Indonesia](README.id.md) · [Deutsch](README.de.md) · [Ελληνικά](README.el.md) · [Español](README.es.md) · [简体中文](README.zh.md) · [Hrvatski](README.hr.md) · [עברית](README.he.md) · [Français](README.fr.md) · [Italiano](README.it.md) · [日本語](README.ja.md) · [Nederlands](README.nl.md) · [Polski](README.pl.md) · [Português](README.pt.md) · [Русский](README.ru.md) · [Română](README.ro.md) · [Türkçe](README.tr.md) · [Slovenčina](README.sk.md) · [Svenska](README.sv.md)
 
-소비자용 GPU에서 VIDI를 채굴하세요: 채굴 작업은 GPU에서 수행되는 실제 int8 Transformer 순전파이며, 모든 블록은 피어들이 비트 단위로 재계산하여 검증합니다. 이것은 VIDI 공정 발행 프로젝트의 채굴기 애플리케이션입니다. 판정 루프의 커널 기반은 [`vidi-kernels/`](../vidi-kernels/)에, 체인 규칙은 [`vidi-node/`](../vidi-node/)에 있습니다.
+소비자용 GPU에서 VIDI를 채굴하세요: 채굴 작업은 GPU에서 수행되는 실제 int8 Transformer 순전파이며, 모든 블록은 피어들이 비트 단위로 재계산하여 검증합니다. 이것은 VIDI 공정 발행 프로젝트의 채굴기 애플리케이션입니다. 판정 루프의 커널 기반은 [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/)에, 체인 규칙은 [`vidi-node/`](https://github.com/vidichain/vidi-node/)에 있습니다.
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -95,11 +95,11 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-워크스페이스 간 경로 의존성(이 모노레포 안에서 유효): `tnet-core`(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda`(선택, `vidi-kernels`), `vidi-sdk`(dev-dependency: 자체 완결형 forward-tx 빌더를 위한 바이트 동등성 적합성 면). 동결된 기반은 생성 시점에 `vidi-kernels`에서 읽힙니다.
+워크스페이스 간 경로 의존성(이 모노레포 안에서 유효): `tnet-core`(`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda`(선택, `vidi-kernels`), `vidi-sdk`(dev-dependency: 자체 완결형 forward-tx 빌더를 위한 바이트 동등성 적합성 면). 동결된 기반은 생성 시점에 `vidi-kernels`에서 읽힙니다. 단독으로 클론한 경우에는 매니페스트가 참조하는 경로에 맞춰 형제 저장소 체크아웃(`vidi-kernels`, `vidi-node`, 테스트 스위트용 `vidi-sdk`)을 이 저장소 옆에 두십시오.
 
 ## 빠른 시작
 
-1. [`vidi-models`](../vidi-models/)로 가중치 팩과 픽스처를 받아 검증하세요(`fetch` 후 `verify`; 둘 다 SHA256SUMS를 확인). 팩은 릴리스 아티팩트로 배포됩니다 — git에는 절대 들어가지 않습니다.
+1. [`vidi-models`](https://github.com/vidichain/vidi-models/)로 가중치 팩과 픽스처를 받아 검증하세요(`fetch` 후 `verify`; 둘 다 SHA256SUMS를 확인). 팩은 릴리스 아티팩트로 배포됩니다 — git에는 절대 들어가지 않습니다.
 2. 생성한 뒤 빌드(위 참조).
 3. 노드를 시작하고 그 `--rpc` 주소를 적어 둡니다. 노드의 기본값은 `127.0.0.1:9211`인 반면 이 채굴기는 `127.0.0.1:9111`이 기본값 — 두 기본값은 일치하지 않으므로 `TN_NODE_RPC`를 명시적으로 설정하세요.
 4. `TN_PACK_DIR`과 `TN_U4DIR`을 내보내고 `./target/release/mine_8b_net`을 실행합니다.
@@ -189,11 +189,11 @@ VRAM 런타임 노브(링크된 `kernels-cuda`가 읽음, 기본값은 모두 �
 ## 읽는 길(코드를 배우고 싶다면)
 
 1. 이 README — 시스템의 형태.
-2. [`vidi-kernels/`](../vidi-kernels/) — 판정 루프(`mine_8b.rs`): 모든 채굴기와 검증자가 비트 단위로 재현해야 할 계산.
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — 판정 루프(`mine_8b.rs`): 모든 채굴기와 검증자가 비트 단위로 재현해야 할 계산.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — 산출물의 조립 방법(먼저 헤더 주석을 읽을 것).
 4. [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) — 네트워크 루프: 노드 RPC, 풀 클라이언트, 히트 제출, 검증 서버, 포워딩.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — 산출물을 정직하게 지키는 핀(신선도 + 인자 면).
-6. 형제 저장소: [`vidi-node/`](../vidi-node/)(체인 규칙), [`vidi-models/`](../vidi-models/)(가중치), [`vidi-pool/`](../vidi-pool/)(풀 채굴), [`vidi-scan/`](../vidi-scan/)(체인 구경), [`vidi-wallet/`](../vidi-wallet/)(키와 결제).
+6. 형제 저장소: [`vidi-node/`](https://github.com/vidichain/vidi-node/)(체인 규칙), [`vidi-models/`](https://github.com/vidichain/vidi-models/)(가중치), [`vidi-pool/`](https://github.com/vidichain/vidi-pool/)(풀 채굴), [`vidi-scan/`](https://github.com/vidichain/vidi-scan/)(체인 구경), [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/)(키와 결제).
 
 ## 채굴기가 거부하는 것들(fail-closed 면)
 
@@ -210,7 +210,7 @@ VRAM 런타임 노브(링크된 `kernels-cuda`가 읽음, 기본값은 모두 �
 - `vidi-mine-<version>-x64.msi` — Windows Installer 데이터베이스(x64), 표준 마법사로 `Program Files\vidi-mine`에 설치.
 - `vidi-mine_<version>-1_amd64.deb` — Debian 패키지(amd64), `/usr/bin/mine_8b_net`과 `/usr/share/doc/vidi-mine/` 아래 문서를 설치.
 
-모든 인스톨러는 `BUILD-INFO.txt`(git 커밋, 툴체인 버전, 백엔드 매트릭스)를 싣고 나가므로, 각 다운로드를 그것을 빌드한 정확한 트리까지 추적할 수 있습니다. 모델 가중치는 **어떤 인스톨러의 일부도 아닙니다** — 그것들은 [`vidi-models`](../vidi-models/)(`fetch` 후 `verify`)를 통해 별도로 버전 관리되고 해시 앵커되며, 채굴기가 시작하기 전에 갖춰집니다. CUDA 커널은 sm_86 / sm_89 / sm_120(RTX 30 / 40 / 50 시리즈)을 커버합니다; 그 외의 것은 추측하는 대신 시작 시 fail-closed가 되고, WGSL 참조 백엔드는 이식 가능한 폴백으로 남습니다.
+모든 인스톨러는 `BUILD-INFO.txt`(git 커밋, 툴체인 버전, 백엔드 매트릭스)를 싣고 나가므로, 각 다운로드를 그것을 빌드한 정확한 트리까지 추적할 수 있습니다. 모델 가중치는 **어떤 인스톨러의 일부도 아닙니다** — 그것들은 [`vidi-models`](https://github.com/vidichain/vidi-models/)(`fetch` 후 `verify`)를 통해 별도로 버전 관리되고 해시 앵커되며, 채굴기가 시작하기 전에 갖춰집니다. CUDA 커널은 sm_86 / sm_89 / sm_120(RTX 30 / 40 / 50 시리즈)을 커버합니다; 그 외의 것은 추측하는 대신 시작 시 fail-closed가 되고, WGSL 참조 백엔드는 이식 가능한 폴백으로 남습니다.
 
 ## 라이선스
 
@@ -220,4 +220,4 @@ Apache-2.0 — [`LICENSE`](LICENSE)와 서드파티 [`NOTICE`](NOTICE) 참조.
 
 ---
 
-> 번역 노트: 이 번역은 2026-12-12자 영문 README([English](README.md))와 동기화됩니다. 영문 원문이 정본이며, 번역은 그것을 따릅니다.
+> 번역 노트: 이 번역은 2026-12-13자 영문 README([English](README.md))와 동기화됩니다. 영문 원문이 정본이며, 번역은 그것을 따릅니다.

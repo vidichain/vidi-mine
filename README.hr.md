@@ -2,7 +2,7 @@
 
 **Hrvatski** · [English](README.md) · [العربية](README.ar.md) · [Bahasa Indonesia](README.id.md) · [Deutsch](README.de.md) · [Ελληνικά](README.el.md) · [Español](README.es.md) · [简体中文](README.zh.md) · [עברית](README.he.md) · [Français](README.fr.md) · [Italiano](README.it.md) · [日本語](README.ja.md) · [Nederlands](README.nl.md) · [한국어](README.ko.md) · [Polski](README.pl.md) · [Português](README.pt.md) · [Русский](README.ru.md) · [Română](README.ro.md) · [Türkçe](README.tr.md) · [Slovenčina](README.sk.md) · [Svenska](README.sv.md)
 
-Rudarite VIDI na GPU-ima za krajnje korisnike: rudarski posao je pravi int8 Transformer prolaz unaprijed na GPU-u, a svaki blok provjeravaju vršnjaci koji ga ponovno računaju bit-po-bit. Ovo je rudarska aplikacija projekta poštenog lansiranja VIDI; baza kernela suditeljske petlje živi u [`vidi-kernels/`](../vidi-kernels/), a pravila lanca u [`vidi-node/`](../vidi-node/).
+Rudarite VIDI na GPU-ima za krajnje korisnike: rudarski posao je pravi int8 Transformer prolaz unaprijed na GPU-u, a svaki blok provjeravaju vršnjaci koji ga ponovno računaju bit-po-bit. Ovo je rudarska aplikacija projekta poštenog lansiranja VIDI; baza kernela suditeljske petlje živi u [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/), a pravila lanca u [`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -95,11 +95,11 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Među-prostorni putni ovisnosti (važeće unutar ovog monorepo-a): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` neobavezno (`vidi-kernels`), `vidi-sdk` (dev-dependency: sučelje sukladnosti jednakosti bajt-po-bajt za samodovoljni graditelj transakcija prosljeđivanja). Smrznuta baza čita se iz `vidi-kernels` u trenutku generiranja.
+Među-prostorni putni ovisnosti (važeće unutar ovog monorepo-a): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` neobavezno (`vidi-kernels`), `vidi-sdk` (dev-dependency: sučelje sukladnosti jednakosti bajt-po-bajt za samodovoljni graditelj transakcija prosljeđivanja). Smrznuta baza čita se iz `vidi-kernels` u trenutku generiranja. U samostalnom klonu držite checkoutove sestrinskih repozitorija uz ovo spremište, na putanjama koje manifest referencira: `vidi-kernels`, `vidi-node` i `vidi-sdk` (za testni paket).
 
 ## Brzi početak
 
-1. Dohvatite i provjerite paket težina i fiksature pomoću [`vidi-models`](../vidi-models/) (`fetch`, pa `verify`; oba provjeravaju SHA256SUMS). Paket se isporučuje kao artefakt izdanja — nikad u gitu.
+1. Dohvatite i provjerite paket težina i fiksature pomoću [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, pa `verify`; oba provjeravaju SHA256SUMS). Paket se isporučuje kao artefakt izdanja — nikad u gitu.
 2. Generirajte, pa gradite (vidi gore).
 3. Pokrenite čvor i zabilježite njegovu `--rpc` adresu. Uobičajeno čvora je `127.0.0.1:9211`, dok ovaj rudar ima zadanu `127.0.0.1:9111` — postavite `TN_NODE_RPC` izričito; dvije zadane vrijednosti se ne podudaraju.
 4. Izvezite `TN_PACK_DIR` i `TN_U4DIR`, pa pokrenite `./target/release/mine_8b_net`.
@@ -189,11 +189,11 @@ Izlazni kodovi: `0` čisto; `1` tipizirano lokalno odbijanje; `2` loš argument 
 ## Put čitanja (ako želite upoznati kod)
 
 1. Ovaj README — oblik sustava.
-2. [`vidi-kernels/`](../vidi-kernels/) — suditeljska petlja (`mine_8b.rs`): račun koji svaki rudar i provjeravatelj moraju ponoviti bit-po-bit.
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — suditeljska petlja (`mine_8b.rs`): račun koji svaki rudar i provjeravatelj moraju ponoviti bit-po-bit.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — kako se artefakt sastavlja (prvo pročitajte komentare zaglavlja).
 4. [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) — mrežna petlja: RPC čvora, klijent poola, predaja pogodaka, poslužitelj provjere, prosljeđivanje.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — pinovi koji drže artefakt poštenim (svježina + argumentna sučelja).
-6. Braća: [`vidi-node/`](../vidi-node/) (pravila lanca), [`vidi-models/`](../vidi-models/) (težine), [`vidi-pool/`](../vidi-pool/) (grupirano rudarenje), [`vidi-scan/`](../vidi-scan/) (promatrajte lanac), [`vidi-wallet/`](../vidi-wallet/) (ključevi i plaćanja).
+6. Braća: [`vidi-node/`](https://github.com/vidichain/vidi-node/) (pravila lanca), [`vidi-models/`](https://github.com/vidichain/vidi-models/) (težine), [`vidi-pool/`](https://github.com/vidichain/vidi-pool/) (grupirano rudarenje), [`vidi-scan/`](https://github.com/vidichain/vidi-scan/) (promatrajte lanac), [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/) (ključevi i plaćanja).
 
 ## Što rudar odbija (fail-closed sučelja)
 
@@ -210,7 +210,7 @@ Izlazni kodovi: `0` čisto; `1` tipizirano lokalno odbijanje; `2` loš argument 
 - `vidi-mine-<version>-x64.msi` — baza podataka Windows Installer-a (x64), instalira u `Program Files\vidi-mine` standardnim čarobnjakom.
 - `vidi-mine_<version>-1_amd64.deb` — Debian paket (amd64), instalira `/usr/bin/mine_8b_net` i dokumentaciju pod `/usr/share/doc/vidi-mine/`.
 
-Svaki instalater isporučuje `BUILD-INFO.txt` (git commit, inačice alatnog lanca, matrica backenda) da se svako preuzimanje može pratiti do točnog stabla koje ga je sagradilo. Težine modela **nisu** dio ijednog instalatera — inačice se vode i hash-om sidre odvojeno putem [`vidi-models`](../vidi-models/) (`fetch`, pa `verify`) prije nego rudar krene. CUDA kerneli pokrivaju sm_86 / sm_89 / sm_120 (RTX 30 / 40 / 50 serije); sve ostalo zakazuje se zatvoreno pri pokretanju umjesto nagađati, a WGSL referentni backend ostaje prijenosni povratak.
+Svaki instalater isporučuje `BUILD-INFO.txt` (git commit, inačice alatnog lanca, matrica backenda) da se svako preuzimanje može pratiti do točnog stabla koje ga je sagradilo. Težine modela **nisu** dio ijednog instalatera — inačice se vode i hash-om sidre odvojeno putem [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, pa `verify`) prije nego rudar krene. CUDA kerneli pokrivaju sm_86 / sm_89 / sm_120 (RTX 30 / 40 / 50 serije); sve ostalo zakazuje se zatvoreno pri pokretanju umjesto nagađati, a WGSL referentni backend ostaje prijenosni povratak.
 
 ## Licenca
 
@@ -220,4 +220,4 @@ Apache-2.0 — vidi [`LICENSE`](LICENSE) i treću-stranu [`NOTICE`](NOTICE).
 
 ---
 
-> Napomena o prijevodu: Ovaj je prijevod sinkroniziran s engleskim tekstom u [English](README.md) (datum 2026-12-12). Engleski je tekst kanonski; prijevodi ga slijede.
+> Napomena o prijevodu: Ovaj je prijevod sinkroniziran s engleskim tekstom u [English](README.md) (datum 2026-12-13). Engleski je tekst kanonski; prijevodi ga slijede.

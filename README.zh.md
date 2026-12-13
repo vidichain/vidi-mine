@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.md) · [العربية](README.ar.md) · [Bahasa Indonesia](README.id.md) · [Deutsch](README.de.md) · [Ελληνικά](README.el.md) · [Español](README.es.md) · [Hrvatski](README.hr.md) · [עברית](README.he.md) · [Français](README.fr.md) · [Italiano](README.it.md) · [日本語](README.ja.md) · [Nederlands](README.nl.md) · [한국어](README.ko.md) · [Polski](README.pl.md) · [Português](README.pt.md) · [Русский](README.ru.md) · [Română](README.ro.md) · [Türkçe](README.tr.md) · [Slovenčina](README.sk.md) · [Svenska](README.sv.md)
 
-在消费级 GPU 上挖 VIDI：挖矿工作就是 GPU 上一次真实的 int8 Transformer 前向推理，而每个区块都由对等节点逐位重算来验证。这是 VIDI 公平发射项目的矿工应用；判定环的内核基础位于 [`vidi-kernels/`](../vidi-kernels/)，链规则位于 [`vidi-node/`](../vidi-node/)。
+在消费级 GPU 上挖 VIDI：挖矿工作就是 GPU 上一次真实的 int8 Transformer 前向推理，而每个区块都由对等节点逐位重算来验证。这是 VIDI 公平发射项目的矿工应用；判定环的内核基础位于 [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/)，链规则位于 [`vidi-node/`](https://github.com/vidichain/vidi-node/)。
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -95,11 +95,11 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-跨 workspace 的路径依赖（在本 monorepo 内有效）：`tnet-core`（`vidi-node`）、`pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda`（可选，`vidi-kernels`）、`vidi-sdk`（dev-dependency：面向自包含 forward-tx 构建器的字节等同性符合面）。冻结基础在生成时从 `vidi-kernels` 读取。
+跨 workspace 的路径依赖（在本 monorepo 内有效）：`tnet-core`（`vidi-node`）、`pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda`（可选，`vidi-kernels`）、`vidi-sdk`（dev-dependency：面向自包含 forward-tx 构建器的字节等同性符合面）。冻结基础在生成时从 `vidi-kernels` 读取。 独立克隆本仓时，请将兄弟仓的检出放在本仓旁边，路径与清单所引一致：`vidi-kernels`、`vidi-node`，以及测试套件所需的 `vidi-sdk`。
 
 ## 快速开始
 
-1. 用 [`vidi-models`](../vidi-models/) 获取并验证权重包与 fixtures（先 `fetch`，再 `verify`；两者都校验 SHA256SUMS）。权重包以发布制品形式分发——绝不进 git。
+1. 用 [`vidi-models`](https://github.com/vidichain/vidi-models/) 获取并验证权重包与 fixtures（先 `fetch`，再 `verify`；两者都校验 SHA256SUMS）。权重包以发布制品形式分发——绝不进 git。
 2. 先生成，再构建（见上文）。
 3. 启动一个节点并记下它的 `--rpc` 地址。节点默认是 `127.0.0.1:9211`，而这个矿工默认是 `127.0.0.1:9111`——请显式设置 `TN_NODE_RPC`；两个默认值并不一致。
 4. 导出 `TN_PACK_DIR` 与 `TN_U4DIR`，然后运行 `./target/release/mine_8b_net`。
@@ -189,11 +189,11 @@ VRAM 运行时旋钮（由链接的 `kernels-cuda` 读取，默认全关，`=0`/
 ## 阅读路径（如果你想读懂代码）
 
 1. 本 README——系统的形状。
-2. [`vidi-kernels/`](../vidi-kernels/)——判定环（`mine_8b.rs`）：每个矿工与验证者都必须逐位复现的计算。
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/)——判定环（`mine_8b.rs`）：每个矿工与验证者都必须逐位复现的计算。
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py)——产物如何组装（先读头部注释）。
 4. [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs)——网络环：节点 RPC、矿池客户端、命中提交、验证服务器、转发。
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/)——让产物保持诚实的钉子（新鲜度 + 参数面）。
-6. 兄弟仓：[`vidi-node/`](../vidi-node/)（链规则）、[`vidi-models/`](../vidi-models/)（权重）、[`vidi-pool/`](../vidi-pool/)（进池挖矿）、[`vidi-scan/`](../vidi-scan/)（观察链）、[`vidi-wallet/`](../vidi-wallet/)（密钥与支付）。
+6. 兄弟仓：[`vidi-node/`](https://github.com/vidichain/vidi-node/)（链规则）、[`vidi-models/`](https://github.com/vidichain/vidi-models/)（权重）、[`vidi-pool/`](https://github.com/vidichain/vidi-pool/)（进池挖矿）、[`vidi-scan/`](https://github.com/vidichain/vidi-scan/)（观察链）、[`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/)（密钥与支付）。
 
 ## 矿工拒绝什么（fail-closed 面）
 
@@ -210,7 +210,7 @@ VRAM 运行时旋钮（由链接的 `kernels-cuda` 读取，默认全关，`=0`/
 - `vidi-mine-<version>-x64.msi`——Windows Installer 数据库（x64），经标准向导安装到 `Program Files\vidi-mine`。
 - `vidi-mine_<version>-1_amd64.deb`——Debian 包（amd64），安装 `/usr/bin/mine_8b_net` 以及 `/usr/share/doc/vidi-mine/` 下的文档。
 
-每个安装器都附带一份 `BUILD-INFO.txt`（git commit、工具链版本、后端矩阵），因此每次下载都能追溯到构建它的那棵精确的代码树。模型权重**不是**任何安装器的一部分——它们通过 [`vidi-models`](../vidi-models/)（先 `fetch`，再 `verify`）单独版本化并做哈希锚定，在矿工启动之前完成。CUDA 内核覆盖 sm_86 / sm_89 / sm_120（RTX 30 / 40 / 50 系列）；其他一切在启动时 fail-closed 而不是猜测，WGSL 参考后端仍是可移植的回退。
+每个安装器都附带一份 `BUILD-INFO.txt`（git commit、工具链版本、后端矩阵），因此每次下载都能追溯到构建它的那棵精确的代码树。模型权重**不是**任何安装器的一部分——它们通过 [`vidi-models`](https://github.com/vidichain/vidi-models/)（先 `fetch`，再 `verify`）单独版本化并做哈希锚定，在矿工启动之前完成。CUDA 内核覆盖 sm_86 / sm_89 / sm_120（RTX 30 / 40 / 50 系列）；其他一切在启动时 fail-closed 而不是猜测，WGSL 参考后端仍是可移植的回退。
 
 ## 许可证
 
@@ -220,4 +220,4 @@ Apache-2.0——见 [`LICENSE`](LICENSE) 与第三方 [`NOTICE`](NOTICE)。
 
 ---
 
-> 译注：本译文同步自 2026-12-12 的英文 README（[English](README.md)）。英文原文为正典，各语译文跟随英文。
+> 译注：本译文同步自 2026-12-13 的英文 README（[English](README.md)）。英文原文为正典，各语译文跟随英文。

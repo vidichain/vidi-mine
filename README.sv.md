@@ -2,7 +2,7 @@
 
 **Svenska** · [English](README.md) · [العربية](README.ar.md) · [Bahasa Indonesia](README.id.md) · [Deutsch](README.de.md) · [Ελληνικά](README.el.md) · [Español](README.es.md) · [简体中文](README.zh.md) · [Hrvatski](README.hr.md) · [עברית](README.he.md) · [Français](README.fr.md) · [Italiano](README.it.md) · [日本語](README.ja.md) · [Nederlands](README.nl.md) · [한국어](README.ko.md) · [Polski](README.pl.md) · [Português](README.pt.md) · [Русский](README.ru.md) · [Română](README.ro.md) · [Türkçe](README.tr.md) · [Slovenčina](README.sk.md)
 
-Minera VIDI på konsument-GPU:er: gruvdriftsarbetet är en verklig int8-Transformer forward pass på GPU:n, och varje block verifieras av peers som räknar om det bit för bit. Det här är minerapplikationen i VIDI:s projekt med rättvis lansering; judge-loop-kärnbasen ligger i [`vidi-kernels/`](../vidi-kernels/) och kedjereglerna i [`vidi-node/`](../vidi-node/).
+Minera VIDI på konsument-GPU:er: gruvdriftsarbetet är en verklig int8-Transformer forward pass på GPU:n, och varje block verifieras av peers som räknar om det bit för bit. Det här är minerapplikationen i VIDI:s projekt med rättvis lansering; judge-loop-kärnbasen ligger i [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) och kedjereglerna i [`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -95,11 +95,11 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Sökvägsberoenden över workspace (giltiga inuti detta monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` valfria (`vidi-kernels`), `vidi-sdk` (dev-dependency: bytejämlikhetens överensstämmelseyta för den självständiga byggaren av vidarebefordringstransaktioner). Den frysta basen läses från `vidi-kernels` vid genereringstidpunkten.
+Sökvägsberoenden över workspace (giltiga inuti detta monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` valfria (`vidi-kernels`), `vidi-sdk` (dev-dependency: bytejämlikhetens överensstämmelseyta för den självständiga byggaren av vidarebefordringstransaktioner). Den frysta basen läses från `vidi-kernels` vid genereringstidpunkten. I en fristående klon har du syskonprojektens checkouts bredvid det här repot, på de sökvägar som manifestet refererar till: `vidi-kernels`, `vidi-node` och `vidi-sdk` (för testsviten).
 
 ## Snabbstart
 
-1. Hämta och verifiera viktpaketet och fixtures med [`vidi-models`](../vidi-models/) (`fetch`, sedan `verify`; båda kontrollerar SHA256SUMS). Paketet levereras som en release-artefakt — aldrig i git.
+1. Hämta och verifiera viktpaketet och fixtures med [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, sedan `verify`; båda kontrollerar SHA256SUMS). Paketet levereras som en release-artefakt — aldrig i git.
 2. Generera, sedan bygg (se ovan).
 3. Starta en nod och notera dess `--rpc`-adress. Nodens standard är `127.0.0.1:9211` medan denna miner har standard `127.0.0.1:9111` — sätt `TN_NODE_RPC` explicit; de två standardvärdena stämmer inte överens.
 4. Exportera `TN_PACK_DIR` och `TN_U4DIR`, kör sedan `./target/release/mine_8b_net`.
@@ -189,11 +189,11 @@ Exitkoder: `0` rent; `1` typat lokalt avslag; `2` dåligt argument eller TLS-kon
 ## Läsväg (om du vill lära dig koden)
 
 1. Detta README — systemets form.
-2. [`vidi-kernels/`](../vidi-kernels/) — judge-loopen (`mine_8b.rs`): beräkningen varje miner och verifierare måste reproducera bitexakt.
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — judge-loopen (`mine_8b.rs`): beräkningen varje miner och verifierare måste reproducera bitexakt.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — hur artefakten monteras (läs rubrikkommentarerna först).
 4. [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) — nätverksloopen: nod-RPC, poolklient, träffinlämning, verifieringsserver, vidarebefordran.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — pinnarna som håller artefakten ärlig (färskhet + argumentytor).
-6. Syskon: [`vidi-node/`](../vidi-node/) (kedjereglerna), [`vidi-models/`](../vidi-models/) (vikterna), [`vidi-pool/`](../vidi-pool/) (poolad gruvdrift), [`vidi-scan/`](../vidi-scan/) (bevaka kedjan), [`vidi-wallet/`](../vidi-wallet/) (nycklar och betalningar).
+6. Syskon: [`vidi-node/`](https://github.com/vidichain/vidi-node/) (kedjereglerna), [`vidi-models/`](https://github.com/vidichain/vidi-models/) (vikterna), [`vidi-pool/`](https://github.com/vidichain/vidi-pool/) (poolad gruvdrift), [`vidi-scan/`](https://github.com/vidichain/vidi-scan/) (bevaka kedjan), [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/) (nycklar och betalningar).
 
 ## Vad minern vägrar (fail-closed-ytor)
 
@@ -210,7 +210,7 @@ Exitkoder: `0` rent; `1` typat lokalt avslag; `2` dåligt argument eller TLS-kon
 - `vidi-mine-<version>-x64.msi` — Windows Installer-databas (x64), installerar till `Program Files\vidi-mine` via en standardguide.
 - `vidi-mine_<version>-1_amd64.deb` — Debianpaket (amd64), installerar `/usr/bin/mine_8b_net` plus dokumentation under `/usr/share/doc/vidi-mine/`.
 
-Varje installationsprogram medföljs av en `BUILD-INFO.txt` (git-commit, toolchain-versioner, backendmatris) så att varje nedladdning kan spåras till exakt det träd som byggde den. Modellvikterna är **inte** en del av något installationsprogram — de versionshanteras och hashankras separat via [`vidi-models`](../vidi-models/) (`fetch`, sedan `verify`) innan minern startar. CUDA-kärnorna täcker sm_86 / sm_89 / sm_120 (RTX 30 / 40 / 50-serierna); allt annat failar stängt vid start i stället för att gissa, och WGSL-referensbackenden förblir den portabla fallbacken.
+Varje installationsprogram medföljs av en `BUILD-INFO.txt` (git-commit, toolchain-versioner, backendmatris) så att varje nedladdning kan spåras till exakt det träd som byggde den. Modellvikterna är **inte** en del av något installationsprogram — de versionshanteras och hashankras separat via [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, sedan `verify`) innan minern startar. CUDA-kärnorna täcker sm_86 / sm_89 / sm_120 (RTX 30 / 40 / 50-serierna); allt annat failar stängt vid start i stället för att gissa, och WGSL-referensbackenden förblir den portabla fallbacken.
 
 ## Licens
 
@@ -220,4 +220,4 @@ Apache-2.0 — se [`LICENSE`](LICENSE) och tredjeparts[`NOTICE`](NOTICE).
 
 ---
 
-> Översättningsnot: denna översättning är synkad med [English](README.md)-texten daterad 2026-12-12. Den engelska texten är kanonisk; översättningar följer den.
+> Översättningsnot: denna översättning är synkad med [English](README.md)-texten daterad 2026-12-13. Den engelska texten är kanonisk; översättningar följer den.

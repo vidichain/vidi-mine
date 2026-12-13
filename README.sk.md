@@ -2,7 +2,7 @@
 
 **Slovenčina** · [English](README.md) · [العربية](README.ar.md) · [Bahasa Indonesia](README.id.md) · [Deutsch](README.de.md) · [Ελληνικά](README.el.md) · [Español](README.es.md) · [简体中文](README.zh.md) · [Hrvatski](README.hr.md) · [עברית](README.he.md) · [Français](README.fr.md) · [Italiano](README.it.md) · [日本語](README.ja.md) · [Nederlands](README.nl.md) · [한국어](README.ko.md) · [Polski](README.pl.md) · [Português](README.pt.md) · [Русский](README.ru.md) · [Română](README.ro.md) · [Türkçe](README.tr.md) · [Svenska](README.sv.md)
 
-Ťažte VIDI na spotrebiteľských GPU: ťažobná práca je skutočný int8 forward priechod Transformer na GPU a každý blok je overený peermi, ktorí ho prepočítajú presne, bit po bite. Toto je aplikácia minera projektu VIDI s férovým spustením; zamrznutá základňa kernelov judge-slučky býva v [`vidi-kernels/`](../vidi-kernels/) a pravidlá reťazca v [`vidi-node/`](../vidi-node/).
+Ťažte VIDI na spotrebiteľských GPU: ťažobná práca je skutočný int8 forward priechod Transformer na GPU a každý blok je overený peermi, ktorí ho prepočítajú presne, bit po bite. Toto je aplikácia minera projektu VIDI s férovým spustením; zamrznutá základňa kernelov judge-slučky býva v [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) a pravidlá reťazca v [`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -95,11 +95,11 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Závislosti ciest naprieč workspace (platné v tomto monorepozitári): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` voliteľné (`vidi-kernels`), `vidi-sdk` (dev-dependency: tvár zhody bajtovej rovnosti pre samostatného zostavovača preposielacích transakcií). Zamrznutá základňa sa číta z `vidi-kernels` v čase generovania.
+Závislosti ciest naprieč workspace (platné v tomto monorepozitári): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` voliteľné (`vidi-kernels`), `vidi-sdk` (dev-dependency: tvár zhody bajtovej rovnosti pre samostatného zostavovača preposielacích transakcií). Zamrznutá základňa sa číta z `vidi-kernels` v čase generovania. V samostatnom klone udržujte checkouty sesterských repozitárov vedľa tohto repozitára, na cestách, na ktoré odkazuje manifest: `vidi-kernels`, `vidi-node` a `vidi-sdk` (pre testovaciu sadu).
 
 ## Rýchly štart
 
-1. Stiahnite (fetch) a overte balík váh a fixtures cez [`vidi-models`](../vidi-models/) (`fetch`, potom `verify`; obe kontrolujú SHA256SUMS). Balík sa dodáva ako release artefakt — nikdy v gite.
+1. Stiahnite (fetch) a overte balík váh a fixtures cez [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, potom `verify`; obe kontrolujú SHA256SUMS). Balík sa dodáva ako release artefakt — nikdy v gite.
 2. Generujte, potom zostavte (pozri vyššie).
 3. Spustite uzol a zapíšte si jeho `--rpc` adresu. Predvolená hodnota uzla je `127.0.0.1:9211`, kým tento miner má predvolené `127.0.0.1:9111` — nastavte `TN_NODE_RPC` explicitne; obe predvolené hodnoty sa nezhodujú.
 4. Exportujte `TN_PACK_DIR` a `TN_U4DIR`, potom spustite `./target/release/mine_8b_net`.
@@ -189,11 +189,11 @@ Návratové kódy: `0` čisto; `1` typované lokálne odmietnutie; `2` zlý argu
 ## Čítacia cesta (ak chcete spoznať kód)
 
 1. Tento README — tvar systému.
-2. [`vidi-kernels/`](../vidi-kernels/) — judge-slučka (`mine_8b.rs`): výpočet, ktorý musí každý miner a overovač reprodukovať bit presne.
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — judge-slučka (`mine_8b.rs`): výpočet, ktorý musí každý miner a overovač reprodukovať bit presne.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — ako sa artefakt skladá (najprv si prečítajte hlavičkové komentáre).
 4. [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) — sieťová slučka: RPC uzla, klient poolu, odosielanie zásahov, verify server, preposielanie.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — piny, ktoré držia artefakt čestný (čerstvosť + tváre argumentov).
-6. Súrodenci: [`vidi-node/`](../vidi-node/) (pravidlá reťazca), [`vidi-models/`](../vidi-models/) (váhy), [`vidi-pool/`](../vidi-pool/) (poolovaná ťažba), [`vidi-scan/`](../vidi-scan/) (sledujte reťazec), [`vidi-wallet/`](../vidi-wallet/) (kľúče a platby).
+6. Súrodenci: [`vidi-node/`](https://github.com/vidichain/vidi-node/) (pravidlá reťazca), [`vidi-models/`](https://github.com/vidichain/vidi-models/) (váhy), [`vidi-pool/`](https://github.com/vidichain/vidi-pool/) (poolovaná ťažba), [`vidi-scan/`](https://github.com/vidichain/vidi-scan/) (sledujte reťazec), [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/) (kľúče a platby).
 
 ## Čo miner odmietá (fail-closed tváre)
 
@@ -210,7 +210,7 @@ Návratové kódy: `0` čisto; `1` typované lokálne odmietnutie; `2` zlý argu
 - `vidi-mine-<version>-x64.msi` — Windows Installer databáza (x64), inštaluje do `Program Files\vidi-mine` cez štandardného sprievodcu.
 - `vidi-mine_<version>-1_amd64.deb` — Debian balík (amd64), inštaluje `/usr/bin/mine_8b_net` plus dokumentáciu pod `/usr/share/doc/vidi-mine/`.
 
-Každý inštalátor vezie `BUILD-INFO.txt` (git commit, verzie toolchain, matica backendov), takže každé stiahnutie sa dá vystopovať k presnému stromu, ktorý ho postavil. Váhy modelu **nie sú** súčasťou žiadneho inštalátora — sú verziované a hashom ukotvené oddelene cez [`vidi-models`](../vidi-models/) (`fetch`, potom `verify`) skôr, než miner štartuje. CUDA kernele pokrývajú sm_86 / sm_89 / sm_120 (radové RTX 30 / 40 / 50); čokoľvek iné zlyhá fail-closed pri štarte namiesto hádania a WGSL referenčný backend zostáva prenosným fallbackom.
+Každý inštalátor vezie `BUILD-INFO.txt` (git commit, verzie toolchain, matica backendov), takže každé stiahnutie sa dá vystopovať k presnému stromu, ktorý ho postavil. Váhy modelu **nie sú** súčasťou žiadneho inštalátora — sú verziované a hashom ukotvené oddelene cez [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, potom `verify`) skôr, než miner štartuje. CUDA kernele pokrývajú sm_86 / sm_89 / sm_120 (radové RTX 30 / 40 / 50); čokoľvek iné zlyhá fail-closed pri štarte namiesto hádania a WGSL referenčný backend zostáva prenosným fallbackom.
 
 ## Licencia
 
@@ -220,4 +220,4 @@ Apache-2.0 — pozri [`LICENSE`](LICENSE) a [`NOTICE`](NOTICE) tretích strán.
 
 ---
 
-> Poznámka prekladu: tento preklad je synchronizovaný s textom [English](README.md) z 2026-12-12. Anglický text je kanonický; preklady ho nasledujú.
+> Poznámka prekladu: tento preklad je synchronizovaný s textom [English](README.md) z 2026-12-13. Anglický text je kanonický; preklady ho nasledujú.

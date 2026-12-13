@@ -2,7 +2,7 @@
 
 **Türkçe** · [English](README.md) · [العربية](README.ar.md) · [Bahasa Indonesia](README.id.md) · [Deutsch](README.de.md) · [Ελληνικά](README.el.md) · [Español](README.es.md) · [简体中文](README.zh.md) · [Hrvatski](README.hr.md) · [עברית](README.he.md) · [Français](README.fr.md) · [Italiano](README.it.md) · [日本語](README.ja.md) · [Nederlands](README.nl.md) · [한국어](README.ko.md) · [Polski](README.pl.md) · [Português](README.pt.md) · [Русский](README.ru.md) · [Română](README.ro.md) · [Slovenčina](README.sk.md) · [Svenska](README.sv.md)
 
-VIDI'yi tüketici GPU'larında madenleştirin: madencilik işi, GPU üzerinde gerçek bir int8 Transformer ileri geçişidir ve her blok, akranların onu bit düzeyinde birebir yeniden hesaplamasıyla doğrulanır. Bu, VIDI'nin adil lansman projesinin madenci uygulamasıdır; hakem döngüsü kernel tabanı [`vidi-kernels/`](../vidi-kernels/) içinde, zincir kuralları ise [`vidi-node/`](../vidi-node/) içinde yaşar.
+VIDI'yi tüketici GPU'larında madenleştirin: madencilik işi, GPU üzerinde gerçek bir int8 Transformer ileri geçişidir ve her blok, akranların onu bit düzeyinde birebir yeniden hesaplamasıyla doğrulanır. Bu, VIDI'nin adil lansman projesinin madenci uygulamasıdır; hakem döngüsü kernel tabanı [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) içinde, zincir kuralları ise [`vidi-node/`](https://github.com/vidichain/vidi-node/) içinde yaşar.
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -95,11 +95,11 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Çalışma-alanı-üstü yol bağımlılıkları (bu monorepo içinde geçerli): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` isteğe bağlı (`vidi-kernels`), `vidi-sdk` (dev-dependency: kendi kendine yeterli iletim işlemi kurucusu için bayt-bayt eşitlik uyum yüzü). Donmuş taban, üretim zamanında `vidi-kernels`'tan okunur.
+Çalışma-alanı-üstü yol bağımlılıkları (bu monorepo içinde geçerli): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` isteğe bağlı (`vidi-kernels`), `vidi-sdk` (dev-dependency: kendi kendine yeterli iletim işlemi kurucusu için bayt-bayt eşitlik uyum yüzü). Donmuş taban, üretim zamanında `vidi-kernels`'tan okunur. Bağımsız bir klonda, kardeş depoların checkout'lerini bu deponun yanında, manifestın atıf yaptığı yollarda tutun: `vidi-kernels`, `vidi-node` ve `vidi-sdk` (test paketi için).
 
 ## Hızlı başlangıç
 
-1. Ağırlık paketini ve fixture'ları [`vidi-models`](../vidi-models/) ile çekin ve doğrulayın (`fetch`, sonra `verify`; ikisi de SHA256SUMS'u denetler). Paket bir sürüm artefaktı olarak gelir — asla git'te değil.
+1. Ağırlık paketini ve fixture'ları [`vidi-models`](https://github.com/vidichain/vidi-models/) ile çekin ve doğrulayın (`fetch`, sonra `verify`; ikisi de SHA256SUMS'u denetler). Paket bir sürüm artefaktı olarak gelir — asla git'te değil.
 2. Üretin, sonra derleyin (yukarıya bakın).
 3. Bir düğüm başlatın ve `--rpc` adresini not edin. Düğümün varsayılanı `127.0.0.1:9211` iken bu madencinin varsayılanı `127.0.0.1:9111`'dir — iki varsayılan birbirini tutmaz; `TN_NODE_RPC`'yi açıkça ayarlayın.
 4. `TN_PACK_DIR` ve `TN_U4DIR`'i dışa aktarın, sonra `./target/release/mine_8b_net` koşturun.
@@ -189,11 +189,11 @@ Bayraklar: `--print-pk` madenci açık anahtarını + adresi basar ve çıkar; `
 ## Okuma yolu (kodu öğrenmek isterseniz)
 
 1. Bu README — sistemin biçimi.
-2. [`vidi-kernels/`](../vidi-kernels/) — hakem döngüsü (`mine_8b.rs`): her madencinin ve doğrulayıcının bit düzeyinde birebir yeniden üretmesi gereken hesap.
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — hakem döngüsü (`mine_8b.rs`): her madencinin ve doğrulayıcının bit düzeyinde birebir yeniden üretmesi gereken hesap.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — artefaktın nasıl birleştirildiği (önce başlık yorumlarını okuyun).
 4. [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) — ağ döngüsü: düğüm RPC'si, pool istemcisi, isabet sunumu, doğrulama sunucusu, iletme.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — artefaktı dürüst tutan pin'ler (tazelik + argüman yüzleri).
-6. Kardeşler: [`vidi-node/`](../vidi-node/) (zincir kuralları), [`vidi-models/`](../vidi-models/) (ağırlıklar), [`vidi-pool/`](../vidi-pool/) (havuzlu madencilik), [`vidi-scan/`](../vidi-scan/) (zinciri izleyin), [`vidi-wallet/`](../vidi-wallet/) (anahtarlar ve ödemeler).
+6. Kardeşler: [`vidi-node/`](https://github.com/vidichain/vidi-node/) (zincir kuralları), [`vidi-models/`](https://github.com/vidichain/vidi-models/) (ağırlıklar), [`vidi-pool/`](https://github.com/vidichain/vidi-pool/) (havuzlu madencilik), [`vidi-scan/`](https://github.com/vidichain/vidi-scan/) (zinciri izleyin), [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/) (anahtarlar ve ödemeler).
 
 ## Madencinin reddettikleri (fail-closed yüzler)
 
@@ -210,7 +210,7 @@ Bayraklar: `--print-pk` madenci açık anahtarını + adresi basar ve çıkar; `
 - `vidi-mine-<version>-x64.msi` — Windows Installer veritabanı (x64), standart bir sihirbazla `Program Files\vidi-mine` altına kurar.
 - `vidi-mine_<version>-1_amd64.deb` — Debian paketi (amd64), `/usr/bin/mine_8b_net`'i ve `/usr/share/doc/vidi-mine/` altındaki belgeleri kurar.
 
-Her kurucu bir `BUILD-INFO.txt` (git commit'i, araç zinciri sürümleri, backend matrisi) taşır, böylece her indirme onu derleyen tam ağaca izlenebilir. Model ağırlıkları hiçbir kurucunun parçası **değildir** — madenci başlamadan önce [`vidi-models`](../vidi-models/) üzerinden ayrıca sürümlenir ve hash'le çıpalanır (`fetch`, sonra `verify`). CUDA kernel'ları sm_86 / sm_89 / sm_120'yi kapsar (RTX 30 / 40 / 50 serileri); başka her şey tahmin etmek yerine başlangıçta kapanarak başarısız olur ve WGSL referans backend'i taşınabilir yedek olarak kalır.
+Her kurucu bir `BUILD-INFO.txt` (git commit'i, araç zinciri sürümleri, backend matrisi) taşır, böylece her indirme onu derleyen tam ağaca izlenebilir. Model ağırlıkları hiçbir kurucunun parçası **değildir** — madenci başlamadan önce [`vidi-models`](https://github.com/vidichain/vidi-models/) üzerinden ayrıca sürümlenir ve hash'le çıpalanır (`fetch`, sonra `verify`). CUDA kernel'ları sm_86 / sm_89 / sm_120'yi kapsar (RTX 30 / 40 / 50 serileri); başka her şey tahmin etmek yerine başlangıçta kapanarak başarısız olur ve WGSL referans backend'i taşınabilir yedek olarak kalır.
 
 ## Lisans
 
@@ -220,4 +220,4 @@ Apache-2.0 — [`LICENSE`](LICENSE)'e ve üçüncü taraf [`NOTICE`](NOTICE)'a b
 
 ---
 
-> Çeviri notu: Bu çeviri, [English](README.md) içindeki 2026-12-12 tarihli İngilizce metinle eşitlenmiştir. İngilizce metin esas alınır; çeviriler onu izler.
+> Çeviri notu: Bu çeviri, [English](README.md) içindeki 2026-12-13 tarihli İngilizce metinle eşitlenmiştir. İngilizce metin esas alınır; çeviriler onu izler.

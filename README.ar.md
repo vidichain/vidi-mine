@@ -4,7 +4,7 @@
 
 <div dir="rtl">
 
-عَمِل تعدين VIDI على كروت الرسوميات الاستهلاكية: عمل التعدين هو تمريرة أمامية حقيقية بنموذج Transformer بدقة int8 على الـ GPU، وتُدقَّق كل كتلة عبر إعادة حسابها بتًا ببت من الأقران. هذا هو تطبيق المُعدِّن لمشروع VIDI ذي الإطلاق العادل؛ وتقع قاعدة kernels لحلقة الحَكَم في [`vidi-kernels/`](../vidi-kernels/) وقواعد السلسلة في [`vidi-node/`](../vidi-node/).
+عَمِل تعدين VIDI على كروت الرسوميات الاستهلاكية: عمل التعدين هو تمريرة أمامية حقيقية بنموذج Transformer بدقة int8 على الـ GPU، وتُدقَّق كل كتلة عبر إعادة حسابها بتًا ببت من الأقران. هذا هو تطبيق المُعدِّن لمشروع VIDI ذي الإطلاق العادل؛ وتقع قاعدة kernels لحلقة الحَكَم في [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) وقواعد السلسلة في [`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -97,11 +97,11 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-اعتماديات مسارات عبر مساحات العمل (صالحة داخل هذا المونوريبو): `tnet-core` (`vidi-node`)، و`pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` اختيارية (`vidi-kernels`)، و`vidi-sdk` (dev-dependency: واجهة امتثال للمطابقة بايتًا ببايت لبانِي معاملات إعادة التوجيه المُكتفِي ذاتيًا). تُقرأ القاعدة المجمَّدة من `vidi-kernels` وقت التوليد.
+اعتماديات مسارات عبر مساحات العمل (صالحة داخل هذا المونوريبو): `tnet-core` (`vidi-node`)، و`pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` اختيارية (`vidi-kernels`)، و`vidi-sdk` (dev-dependency: واجهة امتثال للمطابقة بايتًا ببايت لبانِي معاملات إعادة التوجيه المُكتفِي ذاتيًا). تُقرأ القاعدة المجمَّدة من `vidi-kernels` وقت التوليد. في نسخة مستقلة، احفظ عمليات سحب المستودعات الشقيقة بجانب هذا المستودع، على المسارات التي يشير إليها البيان: `vidi-kernels` و`vidi-node` و`vidi-sdk` (لمجموعة الاختبارات).
 
 ## البداية السريعة
 
-1. اجلب وتحقَّق من حزمة الأوزان والملحقات الثابتة عبر [`vidi-models`](../vidi-models/) (`fetch` ثم `verify`؛ كلاهما يفحص SHA256SUMS). تُشحَن الحزمة كمنتَج إصدار — أبدًا في git.
+1. اجلب وتحقَّق من حزمة الأوزان والملحقات الثابتة عبر [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch` ثم `verify`؛ كلاهما يفحص SHA256SUMS). تُشحَن الحزمة كمنتَج إصدار — أبدًا في git.
 2. ولِّد، ثم ابنِ (انظر أعلاه).
 3. شغِّل عقدة وسجِّل عنوان `--rpc` الخاص بها. افتراضي العقدة هو `127.0.0.1:9211` بينما هذا المُعدِّن يفترض `127.0.0.1:9111` — اضبط `TN_NODE_RPC` صراحةً؛ فالافتراضيان لا يتطابقان.
 4. صدِّر `TN_PACK_DIR` و`TN_U4DIR`، ثم شغِّل `./target/release/mine_8b_net`.
@@ -191,11 +191,11 @@ cargo build --release --features cuda
 ## مسار القراءة (إن أردت تعلُّم الشيفرة)
 
 1. هذا الـ README — شكل النظام.
-2. [`vidi-kernels/`](../vidi-kernels/) — حلقة الحَكَم (`mine_8b.rs`): الحساب الذي يجب أن يستنسخه كل مُعدِّن ومُتحقِّق بتًا ببت.
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — حلقة الحَكَم (`mine_8b.rs`): الحساب الذي يجب أن يستنسخه كل مُعدِّن ومُتحقِّق بتًا ببت.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — كيف يُجمَع المنتَج (اقرأ تعليقات الترويسة أولًا).
 4. [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) — حلقة الشبكة: RPC العقدة، عميل المجموعة، تقديم الإصابات، خادم التحقق، إعادة التوجيه.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — المسامير التي تُبقي المنتَج صادقًا (الطزاجة + واجهات الوسائط).
-6. المستودعات الشقيقة: [`vidi-node/`](../vidi-node/) (قواعد السلسلة)، [`vidi-models/`](../vidi-models/) (الأوزان)، [`vidi-pool/`](../vidi-pool/) (التعدين المجمَّع)، [`vidi-scan/`](../vidi-scan/) (راقب السلسلة)، [`vidi-wallet/`](../vidi-wallet/) (المفاتيح والمدفوعات).
+6. المستودعات الشقيقة: [`vidi-node/`](https://github.com/vidichain/vidi-node/) (قواعد السلسلة)، [`vidi-models/`](https://github.com/vidichain/vidi-models/) (الأوزان)، [`vidi-pool/`](https://github.com/vidichain/vidi-pool/) (التعدين المجمَّع)، [`vidi-scan/`](https://github.com/vidichain/vidi-scan/) (راقب السلسلة)، [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/) (المفاتيح والمدفوعات).
 
 ## ما الذي يرفضه المُعدِّن (واجهات fail-closed)
 
@@ -212,7 +212,7 @@ cargo build --release --features cuda
 - `vidi-mine-<version>-x64.msi` — قاعدة بيانات Windows Installer (x64)، تُثبِّت في `Program Files\vidi-mine` عبر معالج قياسي.
 - `vidi-mine_<version>-1_amd64.deb` — حزمة Debian (amd64)، تُثبِّت `/usr/bin/mine_8b_net` مع وثائق تحت `/usr/share/doc/vidi-mine/`.
 
-كل مُثبِّت يُشحن معه `BUILD-INFO.txt` (commit في git، إصدارات سلسلة الأدوات، مصفوفة الخلفيات) ليمكن تتبُّع كل تنزيل إلى الشجرة الدقيقة التي بنتها. أوزان النموذج **ليست** جزءًا من أي مُثبِّت — تُدار بالإصدارات وتُثبَّت بالتجزئة على حدة عبر [`vidi-models`](../vidi-models/) (`fetch` ثم `verify`) قبل بدء المُعدِّن. kernels الـ CUDA تغطي sm_86 / sm_89 / sm_120 (سلاسل RTX 30 / 40 / 50)؛ أي شيء آخر يفشل مغلقًا عند الإقلاع بدلًا من التخمين، وتبقى خلفية WGSL المرجعية هي الرجوع المحمول.
+كل مُثبِّت يُشحن معه `BUILD-INFO.txt` (commit في git، إصدارات سلسلة الأدوات، مصفوفة الخلفيات) ليمكن تتبُّع كل تنزيل إلى الشجرة الدقيقة التي بنتها. أوزان النموذج **ليست** جزءًا من أي مُثبِّت — تُدار بالإصدارات وتُثبَّت بالتجزئة على حدة عبر [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch` ثم `verify`) قبل بدء المُعدِّن. kernels الـ CUDA تغطي sm_86 / sm_89 / sm_120 (سلاسل RTX 30 / 40 / 50)؛ أي شيء آخر يفشل مغلقًا عند الإقلاع بدلًا من التخمين، وتبقى خلفية WGSL المرجعية هي الرجوع المحمول.
 
 ## الترخيص
 
@@ -222,6 +222,6 @@ Apache-2.0 — انظر [`LICENSE`](LICENSE) و[`NOTICE`](NOTICE) الخاصة �
 
 ---
 
-> ملاحظة ترجمة: هذه الترجمة متزامنة مع النص الإنجليزي في [English](README.md) المؤرَّخ 2026-12-12؛ النص الإنجليزي هو المرجع الأصلي، والترجمات تتبعه.
+> ملاحظة ترجمة: هذه الترجمة متزامنة مع النص الإنجليزي في [English](README.md) المؤرَّخ 2026-12-13؛ النص الإنجليزي هو المرجع الأصلي، والترجمات تتبعه.
 
 </div>

@@ -2,7 +2,7 @@
 
 **Română** · [English](README.md) · [العربية](README.ar.md) · [Bahasa Indonesia](README.id.md) · [Deutsch](README.de.md) · [Ελληνικά](README.el.md) · [Español](README.es.md) · [简体中文](README.zh.md) · [Hrvatski](README.hr.md) · [עברית](README.he.md) · [Français](README.fr.md) · [Italiano](README.it.md) · [日本語](README.ja.md) · [Nederlands](README.nl.md) · [한국어](README.ko.md) · [Polski](README.pl.md) · [Português](README.pt.md) · [Русский](README.ru.md) · [Türkçe](README.tr.md) · [Slovenčina](README.sk.md) · [Svenska](README.sv.md)
 
-Minează VIDI pe GPU-uri de consum: munca de minerit este o trecere înainte Transformer int8 reală pe GPU, iar fiecare bloc este verificat de peers care îl recalculează bit cu bit. Aceasta este aplicația de miner a proiectului VIDI cu lansare corectă; baza de kerneluri a buclei judge locuiește în [`vidi-kernels/`](../vidi-kernels/), iar regulile lanțului în [`vidi-node/`](../vidi-node/).
+Minează VIDI pe GPU-uri de consum: munca de minerit este o trecere înainte Transformer int8 reală pe GPU, iar fiecare bloc este verificat de peers care îl recalculează bit cu bit. Aceasta este aplicația de miner a proiectului VIDI cu lansare corectă; baza de kerneluri a buclei judge locuiește în [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/), iar regulile lanțului în [`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -95,11 +95,11 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Dependențe de căi între workspace-uri (valabile în acest monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opțional (`vidi-kernels`), `vidi-sdk` (dev-dependency: fața de conformitate a egalității byte cu byte pentru constructorul autosuficient de tranzacții de înaintare). Baza înghețată este citită din `vidi-kernels` la momentul generării.
+Dependențe de căi între workspace-uri (valabile în acest monorepo): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opțional (`vidi-kernels`), `vidi-sdk` (dev-dependency: fața de conformitate a egalității byte cu byte pentru constructorul autosuficient de tranzacții de înaintare). Baza înghețată este citită din `vidi-kernels` la momentul generării. Într-un clon independent, păstrați checkout-urile depozitelor surori lângă acest depozit, la căile la care face referință manifestul: `vidi-kernels`, `vidi-node` și `vidi-sdk` (pentru suita de teste).
 
 ## Pornire rapidă
 
-1. Descarcă (fetch) și verifică pachetul de ponderi și fixture-urile cu [`vidi-models`](../vidi-models/) (`fetch`, apoi `verify`; ambele verifică SHA256SUMS). Pachetul vine ca artefact de release — niciodată în git.
+1. Descarcă (fetch) și verifică pachetul de ponderi și fixture-urile cu [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, apoi `verify`; ambele verifică SHA256SUMS). Pachetul vine ca artefact de release — niciodată în git.
 2. Generează, apoi compilează (vezi mai sus).
 3. Pornește un nod și notează-i adresa `--rpc`. Implicitul nodului este `127.0.0.1:9211`, în timp ce acest miner are implicit `127.0.0.1:9111` — setează `TN_NODE_RPC` explicit; cele două valori implicite nu coincid.
 4. Exportă `TN_PACK_DIR` și `TN_U4DIR`, apoi rulează `./target/release/mine_8b_net`.
@@ -189,11 +189,11 @@ Coduri de ieșire: `0` curat; `1` refuz local tipizat; `2` argument greșit sau 
 ## Traseu de citire (dacă vrei să înveți codul)
 
 1. Acest README — forma sistemului.
-2. [`vidi-kernels/`](../vidi-kernels/) — bucla judge (`mine_8b.rs`): calculul pe care fiecare miner și verificator trebuie să-l reproducă bit-exact.
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — bucla judge (`mine_8b.rs`): calculul pe care fiecare miner și verificator trebuie să-l reproducă bit-exact.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — cum este asamblat artefactul (citește mai întâi comentariile din antet).
 4. [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) — bucla de rețea: RPC nod, client de pool, trimitere de hit-uri, server de verificare, înaintare.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — pinii care țin artefactul onest (prospermie + fețele argumentelor).
-6. Surori: [`vidi-node/`](../vidi-node/) (regulile lanțului), [`vidi-models/`](../vidi-models/) (ponderile), [`vidi-pool/`](../vidi-pool/) (minerit în pool), [`vidi-scan/`](../vidi-scan/) (privește lanțul), [`vidi-wallet/`](../vidi-wallet/) (chei și plăți).
+6. Surori: [`vidi-node/`](https://github.com/vidichain/vidi-node/) (regulile lanțului), [`vidi-models/`](https://github.com/vidichain/vidi-models/) (ponderile), [`vidi-pool/`](https://github.com/vidichain/vidi-pool/) (minerit în pool), [`vidi-scan/`](https://github.com/vidichain/vidi-scan/) (privește lanțul), [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/) (chei și plăți).
 
 ## Ce refuză minerul (fețe fail-closed)
 
@@ -210,7 +210,7 @@ Coduri de ieșire: `0` curat; `1` refuz local tipizat; `2` argument greșit sau 
 - `vidi-mine-<version>-x64.msi` — bază de date Windows Installer (x64), instalează în `Program Files\vidi-mine` printr-un wizard standard.
 - `vidi-mine_<version>-1_amd64.deb` — pachet Debian (amd64), instalează `/usr/bin/mine_8b_net` plus documentația sub `/usr/share/doc/vidi-mine/`.
 
-Fiecare instalator livrează un `BUILD-INFO.txt` (commit git, versiuni de toolchain, matrice de backenduri), astfel încât fiecare descărcare poate fi urmărită până la arborele exact care l-a construit. Ponderile modelului **nu** fac parte din niciun instalator — ele sunt versionate și ancorate prin hash separat prin [`vidi-models`](../vidi-models/) (`fetch`, apoi `verify`) înainte ca minerul să pornească. Kernelurile CUDA acoperă sm_86 / sm_89 / sm_120 (seriile RTX 30 / 40 / 50); orice altceva eșuează fail-closed la pornire în loc să ghicească, iar backendul de referință WGSL rămâne fallback-ul portabil.
+Fiecare instalator livrează un `BUILD-INFO.txt` (commit git, versiuni de toolchain, matrice de backenduri), astfel încât fiecare descărcare poate fi urmărită până la arborele exact care l-a construit. Ponderile modelului **nu** fac parte din niciun instalator — ele sunt versionate și ancorate prin hash separat prin [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, apoi `verify`) înainte ca minerul să pornească. Kernelurile CUDA acoperă sm_86 / sm_89 / sm_120 (seriile RTX 30 / 40 / 50); orice altceva eșuează fail-closed la pornire în loc să ghicească, iar backendul de referință WGSL rămâne fallback-ul portabil.
 
 ## Licență
 
@@ -220,4 +220,4 @@ Apache-2.0 — vezi [`LICENSE`](LICENSE) și [`NOTICE`](NOTICE) terți.
 
 ---
 
-> Notă de traducere: această traducere este sincronizată cu textul [English](README.md) din 2026-12-12. Textul englez este canonic; traducerile îl urmează.
+> Notă de traducere: această traducere este sincronizată cu textul [English](README.md) din 2026-12-13. Textul englez este canonic; traducerile îl urmează.

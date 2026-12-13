@@ -2,7 +2,7 @@
 
 **Bahasa Indonesia** · [English](README.md) · [العربية](README.ar.md) · [Deutsch](README.de.md) · [Ελληνικά](README.el.md) · [Español](README.es.md) · [简体中文](README.zh.md) · [Hrvatski](README.hr.md) · [עברית](README.he.md) · [Français](README.fr.md) · [Italiano](README.it.md) · [日本語](README.ja.md) · [Nederlands](README.nl.md) · [한국어](README.ko.md) · [Polski](README.pl.md) · [Português](README.pt.md) · [Русский](README.ru.md) · [Română](README.ro.md) · [Türkçe](README.tr.md) · [Slovenčina](README.sk.md) · [Svenska](README.sv.md)
 
-Tambang VIDI pada GPU konsumen: kerja penambangannya adalah forward pass Transformer int8 yang sungguhan pada GPU, dan setiap blok diverifikasi oleh peer yang menghitungnya ulang secara bit-exact. Ini adalah aplikasi penambang dari proyek peluncuran adil VIDI; basis kernel judge-loop berada di [`vidi-kernels/`](../vidi-kernels/) dan aturan rantai di [`vidi-node/`](../vidi-node/).
+Tambang VIDI pada GPU konsumen: kerja penambangannya adalah forward pass Transformer int8 yang sungguhan pada GPU, dan setiap blok diverifikasi oleh peer yang menghitungnya ulang secara bit-exact. Ini adalah aplikasi penambang dari proyek peluncuran adil VIDI; basis kernel judge-loop berada di [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) dan aturan rantai di [`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -95,11 +95,11 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-Dependensi path lintas-workspace (berlaku di dalam monorepo ini): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opsional (`vidi-kernels`), `vidi-sdk` (dev-dependency: sisi kesesuaian kesetaraan byte demi byte untuk pembangun transaksi penerusan yang mandiri). Basis beku dibaca dari `vidi-kernels` pada saat generasi.
+Dependensi path lintas-workspace (berlaku di dalam monorepo ini): `tnet-core` (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` opsional (`vidi-kernels`), `vidi-sdk` (dev-dependency: sisi kesesuaian kesetaraan byte demi byte untuk pembangun transaksi penerusan yang mandiri). Basis beku dibaca dari `vidi-kernels` pada saat generasi. Pada klon mandiri, simpan checkout repositori saudara di samping repositori ini, pada jalur yang dirujuk manifes: `vidi-kernels`, `vidi-node`, dan `vidi-sdk` (untuk rangkaian pengujian).
 
 ## Mulai cepat
 
-1. Ambil (fetch) dan verifikasi paket bobot serta fixtures dengan [`vidi-models`](../vidi-models/) (`fetch`, lalu `verify`; keduanya memeriksa SHA256SUMS). Paket dikirim sebagai artefak rilis — tidak pernah di git.
+1. Ambil (fetch) dan verifikasi paket bobot serta fixtures dengan [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, lalu `verify`; keduanya memeriksa SHA256SUMS). Paket dikirim sebagai artefak rilis — tidak pernah di git.
 2. Generasi, lalu bangun (lihat di atas).
 3. Jalankan sebuah node dan catat alamat `--rpc`-nya. Baku node adalah `127.0.0.1:9211` sedangkan penambang ini baku ke `127.0.0.1:9111` — atur `TN_NODE_RPC` secara eksplisit; kedua nilai baku tidak cocok.
 4. Ekspor `TN_PACK_DIR` dan `TN_U4DIR`, lalu jalankan `./target/release/mine_8b_net`.
@@ -189,11 +189,11 @@ Kode keluar: `0` bersih; `1` penolakan lokal bertipe; `2` argumen buruk atau kon
 ## Jalur membaca (jika Anda ingin mempelajari kodenya)
 
 1. README ini — bentuk sistemnya.
-2. [`vidi-kernels/`](../vidi-kernels/) — judge loop (`mine_8b.rs`): perhitungan yang harus direproduksi secara bit-exact oleh setiap penambang dan verifier.
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — judge loop (`mine_8b.rs`): perhitungan yang harus direproduksi secara bit-exact oleh setiap penambang dan verifier.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — bagaimana artefak dirakit (baca komentar header lebih dulu).
 4. [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs) — loop jaringan: RPC node, klien pool, submit hit, server verify, penerusan.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — pin-pin yang menjaga artefak tetap jujur (kesegaran + sisi argumen).
-6. Saudara: [`vidi-node/`](../vidi-node/) (aturan rantai), [`vidi-models/`](../vidi-models/) (bobot), [`vidi-pool/`](../vidi-pool/) (penambangan ter-pool), [`vidi-scan/`](../vidi-scan/) (mengamati rantai), [`vidi-wallet/`](../vidi-wallet/) (kunci dan pembayaran).
+6. Saudara: [`vidi-node/`](https://github.com/vidichain/vidi-node/) (aturan rantai), [`vidi-models/`](https://github.com/vidichain/vidi-models/) (bobot), [`vidi-pool/`](https://github.com/vidichain/vidi-pool/) (penambangan ter-pool), [`vidi-scan/`](https://github.com/vidichain/vidi-scan/) (mengamati rantai), [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/) (kunci dan pembayaran).
 
 ## Apa yang ditolak penambang (sisi-sisi fail-closed)
 
@@ -210,7 +210,7 @@ Kode keluar: `0` bersih; `1` penolakan lokal bertipe; `2` argumen buruk atau kon
 - `vidi-mine-<version>-x64.msi` — basis data Windows Installer (x64), memasang ke `Program Files\vidi-mine` melalui wizard standar.
 - `vidi-mine_<version>-1_amd64.deb` — paket Debian (amd64), memasang `/usr/bin/mine_8b_net` plus dokumen di bawah `/usr/share/doc/vidi-mine/`.
 
-Setiap penginstal membawa `BUILD-INFO.txt` (commit git, versi toolchain, matriks backend) sehingga setiap unduhan dapat dilacak ke pohon persis yang membangunnya. Bobot model **bukan** bagian dari penginstal mana pun — bobot dibuat versi dan dijangkarkan hash secara terpisah melalui [`vidi-models`](../vidi-models/) (`fetch`, lalu `verify`) sebelum penambang mulai. Kernel CUDA mencakup sm_86 / sm_89 / sm_120 (seri RTX 30 / 40 / 50); apa pun di luar itu fail-closed saat startup alih-alih menebak, dan backend referensi WGSL tetap menjadi fallback portabel.
+Setiap penginstal membawa `BUILD-INFO.txt` (commit git, versi toolchain, matriks backend) sehingga setiap unduhan dapat dilacak ke pohon persis yang membangunnya. Bobot model **bukan** bagian dari penginstal mana pun — bobot dibuat versi dan dijangkarkan hash secara terpisah melalui [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, lalu `verify`) sebelum penambang mulai. Kernel CUDA mencakup sm_86 / sm_89 / sm_120 (seri RTX 30 / 40 / 50); apa pun di luar itu fail-closed saat startup alih-alih menebak, dan backend referensi WGSL tetap menjadi fallback portabel.
 
 ## Lisensi
 
@@ -220,4 +220,4 @@ Apache-2.0 — lihat [`LICENSE`](LICENSE) dan [`NOTICE`](NOTICE) pihak ketiga.
 
 ---
 
-> Catatan terjemahan: terjemahan ini disinkronkan dengan teks [English](README.md) bertanggal 2026-12-12. Teks bahasa Inggris bersifat kanonik; terjemahan mengikutinya.
+> Catatan terjemahan: terjemahan ini disinkronkan dengan teks [English](README.md) bertanggal 2026-12-13. Teks bahasa Inggris bersifat kanonik; terjemahan mengikutinya.

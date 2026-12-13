@@ -2,7 +2,7 @@
 
 **日本語** · [English](README.md) · [العربية](README.ar.md) · [Bahasa Indonesia](README.id.md) · [Deutsch](README.de.md) · [Ελληνικά](README.el.md) · [Español](README.es.md) · [简体中文](README.zh.md) · [Hrvatski](README.hr.md) · [עברית](README.he.md) · [Français](README.fr.md) · [Italiano](README.it.md) · [Nederlands](README.nl.md) · [한국어](README.ko.md) · [Polski](README.pl.md) · [Português](README.pt.md) · [Русский](README.ru.md) · [Română](README.ro.md) · [Türkçe](README.tr.md) · [Slovenčina](README.sk.md) · [Svenska](README.sv.md)
 
-コンシューマー GPU で VIDI を掘る：マイニング作業とは、GPU 上で実行される本物の int8 Transformer フォワードパスであり、すべてのブロックはピアがビット単位で再計算することで検証されます。これは VIDI 公平ローンチプロジェクトのマイナーアプリケーションです。判定ループのカーネル基盤は [`vidi-kernels/`](../vidi-kernels/) に、チェーンのルールは [`vidi-node/`](../vidi-node/) にあります。
+コンシューマー GPU で VIDI を掘る：マイニング作業とは、GPU 上で実行される本物の int8 Transformer フォワードパスであり、すべてのブロックはピアがビット単位で再計算することで検証されます。これは VIDI 公平ローンチプロジェクトのマイナーアプリケーションです。判定ループのカーネル基盤は [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) に、チェーンのルールは [`vidi-node/`](https://github.com/vidichain/vidi-node/) にあります。
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -95,11 +95,11 @@ python tools/gen_mine_8b_net.py && cargo build --release
 cargo build --release --features cuda
 ```
 
-ワークスペースをまたぐパス依存（このモノレポ内で有効）：`tnet-core`（`vidi-node`）、`pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda`（オプション、`vidi-kernels`）、`vidi-sdk`（dev-dependency：自己完結型 forward-tx ビルダーのためのバイト等価適合面）。凍結された基盤は、生成時に `vidi-kernels` から読み込まれます。
+ワークスペースをまたぐパス依存（このモノレポ内で有効）：`tnet-core`（`vidi-node`）、`pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda`（オプション、`vidi-kernels`）、`vidi-sdk`（dev-dependency：自己完結型 forward-tx ビルダーのためのバイト等価適合面）。凍結された基盤は、生成時に `vidi-kernels` から読み込まれます。 スタンドアロンでクローンした場合は、マニフェストが参照するパスに合わせて、兄弟リポジトリのチェックアウト（`vidi-kernels`、`vidi-node`、テストスイート用の `vidi-sdk`）をこのリポジトリの隣に配置してください。
 
 ## クイックスタート
 
-1. [`vidi-models`](../vidi-models/) で重みパックとフィクスチャを取得・検証する（`fetch` の次に `verify`、どちらも SHA256SUMS を確認）。パックはリリース成果物として配られます——git には決して入りません。
+1. [`vidi-models`](https://github.com/vidichain/vidi-models/) で重みパックとフィクスチャを取得・検証する（`fetch` の次に `verify`、どちらも SHA256SUMS を確認）。パックはリリース成果物として配られます——git には決して入りません。
 2. 生成してからビルド（上記参照）。
 3. ノードを起動し、その `--rpc` アドレスを控える。ノードの既定値は `127.0.0.1:9211`、このマイナーの既定値は `127.0.0.1:9111`——2 つの既定値は一致しないので、`TN_NODE_RPC` を明示的に設定してください。
 4. `TN_PACK_DIR` と `TN_U4DIR` をエクスポートし、`./target/release/mine_8b_net` を実行する。
@@ -189,11 +189,11 @@ VRAM の実行時ノブ（リンクされた `kernels-cuda` が読み込む、�
 ## 読む順の道筋（コードを学びたい人のために）
 
 1. この README——システムの形状。
-2. [`vidi-kernels/`](../vidi-kernels/)——判定ループ（`mine_8b.rs`）：すべてのマイナーと検証者がビット単位で再現すべき計算。
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/)——判定ループ（`mine_8b.rs`）：すべてのマイナーと検証者がビット単位で再現すべき計算。
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py)——生成物の組み立て方（まずヘッダーコメントを読む）。
 4. [`tools/mine_8b_net_tail.rs`](tools/mine_8b_net_tail.rs)——ネットワークループ：ノード RPC、プールクライアント、ヒット提出、検証サーバー、フォワーディング。
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/)——生成物を正直に保つピン（新鮮さ + 引数の面）。
-6. 兄弟リポジトリ：[`vidi-node/`](../vidi-node/)（チェーンのルール）、[`vidi-models/`](../vidi-models/)（重み）、[`vidi-pool/`](../vidi-pool/)（プールマイニング）、[`vidi-scan/`](../vidi-scan/)（チェーンを眺める）、[`vidi-wallet/`](../vidi-wallet/)（鍵と支払い）。
+6. 兄弟リポジトリ：[`vidi-node/`](https://github.com/vidichain/vidi-node/)（チェーンのルール）、[`vidi-models/`](https://github.com/vidichain/vidi-models/)（重み）、[`vidi-pool/`](https://github.com/vidichain/vidi-pool/)（プールマイニング）、[`vidi-scan/`](https://github.com/vidichain/vidi-scan/)（チェーンを眺める）、[`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/)（鍵と支払い）。
 
 ## マイナーが拒むもの（fail-closed の面）
 
@@ -210,7 +210,7 @@ VRAM の実行時ノブ（リンクされた `kernels-cuda` が読み込む、�
 - `vidi-mine-<version>-x64.msi`——Windows Installer データベース（x64）。標準のウィザードで `Program Files\vidi-mine` にインストールします。
 - `vidi-mine_<version>-1_amd64.deb`——Debian パッケージ（amd64）。`/usr/bin/mine_8b_net` と `/usr/share/doc/vidi-mine/` 以下のドキュメントをインストールします。
 
-どのインストーラーも `BUILD-INFO.txt`（git コミット、ツールチェーンのバージョン、バックエンドマトリクス）を同梱しており、各ダウンロードをそれをビルドした正確なツリーにまで辿れます。モデルの重みは**どのインストーラーの一部でもありません**——それらは [`vidi-models`](../vidi-models/)（`fetch` の次に `verify`）を通じて別個にバージョン管理されハッシュでアンカーされ、マイナーの開始前に整えます。CUDA カーネルは sm_86 / sm_89 / sm_120（RTX 30 / 40 / 50 シリーズ）をカバーします；それ以外は推測するのではなく起動時に fail-closed となり、WGSL リファレンスバックエンドが移植性のあるフォールバックであり続けます。
+どのインストーラーも `BUILD-INFO.txt`（git コミット、ツールチェーンのバージョン、バックエンドマトリクス）を同梱しており、各ダウンロードをそれをビルドした正確なツリーにまで辿れます。モデルの重みは**どのインストーラーの一部でもありません**——それらは [`vidi-models`](https://github.com/vidichain/vidi-models/)（`fetch` の次に `verify`）を通じて別個にバージョン管理されハッシュでアンカーされ、マイナーの開始前に整えます。CUDA カーネルは sm_86 / sm_89 / sm_120（RTX 30 / 40 / 50 シリーズ）をカバーします；それ以外は推測するのではなく起動時に fail-closed となり、WGSL リファレンスバックエンドが移植性のあるフォールバックであり続けます。
 
 ## ライセンス
 
@@ -220,4 +220,4 @@ Apache-2.0——[`LICENSE`](LICENSE) とサードパーティの [`NOTICE`](NOTI
 
 ---
 
-> 訳注：この訳文は 2026-12-12 付の英文 README（[English](README.md)）に同期されています。英文本文が正典であり、各言語の訳はそれに従います。
+> 訳注：この訳文は 2026-12-13 付の英文 README（[English](README.md)）に同期されています。英文本文が正典であり、各言語の訳はそれに従います。

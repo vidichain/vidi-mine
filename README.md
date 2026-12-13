@@ -5,8 +5,8 @@
 Mine VIDI on consumer GPUs: the mining work is a real int8 Transformer
 forward pass on the GPU, and every block is verified by peers recomputing it
 bit-exactly. This is the miner application of the VIDI fair-launch project;
-the judge-loop kernel base lives in [`vidi-kernels/`](../vidi-kernels/) and
-the chain rules in [`vidi-node/`](../vidi-node/).
+the judge-loop kernel base lives in [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) and
+the chain rules in [`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
@@ -131,12 +131,12 @@ cargo build --release --features cuda
 Cross-workspace path dependencies (valid inside this monorepo): `tnet-core`
 (`vidi-node`), `pow2-pcg64` + `vidi-kernels-ref` + `kernels-cuda` optional
 (`vidi-kernels`), `vidi-sdk` (dev-dependency: the byte-equality conformance face for the self-contained forward-tx builder).
-The frozen base is read from `vidi-kernels` at generation time.
+The frozen base is read from `vidi-kernels` at generation time. On a standalone clone, keep the sibling checkouts beside this repository at the paths the manifest references (`vidi-kernels`, `vidi-node`, and `vidi-sdk` for the test suite).
 
 ## Quick start
 
 1. Fetch and verify the weight pack and fixtures with
-   [`vidi-models`](../vidi-models/) (`fetch`, then `verify`; both check
+   [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, then `verify`; both check
    SHA256SUMS). The pack ships as a release artifact — never in git.
 2. Generate, then build (see above).
 3. Start a node and note its `--rpc` address. The node's default is
@@ -271,7 +271,7 @@ rounds.
 ## Reading path (if you want to learn the code)
 
 1. This README — the shape of the system.
-2. [`vidi-kernels/`](../vidi-kernels/) — the judge loop (`mine_8b.rs`): the
+2. [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) — the judge loop (`mine_8b.rs`): the
    computation every miner and verifier must reproduce bit-exactly.
 3. [`tools/gen_mine_8b_net.py`](tools/gen_mine_8b_net.py) — how the artifact
    is assembled (read the header comments first).
@@ -279,11 +279,11 @@ rounds.
    loop: node RPC, pool client, hit submit, verify server, forwarding.
 5. [`crates/vidi-mine/tests/`](crates/vidi-mine/tests/) — the pins that keep
    the artifact honest (freshness + argument faces).
-6. Siblings: [`vidi-node/`](../vidi-node/) (chain rules),
-   [`vidi-models/`](../vidi-models/) (weights),
-   [`vidi-pool/`](../vidi-pool/) (pooled mining),
-   [`vidi-scan/`](../vidi-scan/) (watch the chain),
-   [`vidi-wallet/`](../vidi-wallet/) (keys and payments).
+6. Siblings: [`vidi-node/`](https://github.com/vidichain/vidi-node/) (chain rules),
+   [`vidi-models/`](https://github.com/vidichain/vidi-models/) (weights),
+   [`vidi-pool/`](https://github.com/vidichain/vidi-pool/) (pooled mining),
+   [`vidi-scan/`](https://github.com/vidichain/vidi-scan/) (watch the chain),
+   [`vidi-wallet/`](https://github.com/vidichain/vidi-wallet/) (keys and payments).
 
 ## What the miner refuses (fail-closed faces)
 
@@ -315,7 +315,7 @@ rounds.
 Every installer ships a `BUILD-INFO.txt` (git commit, toolchain versions,
 backend matrix) so each download can be traced to the exact tree that built
 it. The model weights are **not** part of any installer — they are versioned
-and hash-anchored separately through [`vidi-models`](../vidi-models/)
+and hash-anchored separately through [`vidi-models`](https://github.com/vidichain/vidi-models/)
 (`fetch`, then `verify`) before the miner starts. The CUDA kernels cover
 sm_86 / sm_89 / sm_120 (RTX 30 / 40 / 50 series); anything else fails closed
 at startup rather than guessing, and the WGSL reference backend remains the
@@ -339,5 +339,5 @@ were official.
 ---
 
 > Translation note: each [`README.<lang>.md`](README.md) in this directory is
-> synced to this English text (dated 2026-12-12). The English text is
+> synced to this English text (dated 2026-12-13). The English text is
 > canonical; translations follow it.
