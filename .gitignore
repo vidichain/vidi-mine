@@ -6,3 +6,4 @@
 *.key
 mined_blocks.jsonl
 *.log
+/.local-scratch/
