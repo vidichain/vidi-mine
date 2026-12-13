@@ -1780,7 +1780,16 @@
         // (The macro lives INSIDE the closure, after `line`: macro_rules!
         // binds local identifiers at the definition site's scope, so `line`
         // must be visible there.)
-        let got: Option<(u64, String)> = (|| {
+        // D-3: the route to the node drops packets in RTO-sized steps —
+        // measured 150 probes against the pinned endpoint: ~58% carry a
+        // +0.5..2.3s retransmission step (p99 connect 2.2s / read 3.3s),
+        // so the old 3s/5s budgets sat BELOW the tail and the tail ended
+        // as a failed poll. A failed poll is not cheap: the unit mines on
+        // the stale tip and prices the wrong height's coinbase. One
+        // immediate in-place retry absorbs the single-RTO shape (its
+        // retransmission already burned the second), and the budgets
+        // widen above the measured p99.
+        let poll_once = || {
             let mut line = String::new();
             macro_rules! poll_step {
                 ($step:expr, $opt:expr) => {
@@ -1798,11 +1807,11 @@
             // unreachable branch below and stall the control plane exactly when
             // the node is restarting (2026-11-30 stall family). Resolution
             // failure shares the silent node-down semantics.
-            let Ok(mut link) = dial_node(&node_rpc, Some(std::time::Duration::from_secs(3)))
+            let Ok(mut link) = dial_node(&node_rpc, Some(std::time::Duration::from_secs(5)))
             else {
                 return None; // node down/loading: the normal case, silent
             };
-            poll_step!("set_read_timeout", link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok());
+            poll_step!("set_read_timeout", link.set_read_timeout(Some(std::time::Duration::from_secs(8))).ok());
             poll_step!("send", link.write_all(b"{\"tip\":null}\n").ok());
             let mut r = std::io::BufReader::new(link);
             poll_step!("read", read_line_capped(&mut r, &mut line).ok());
@@ -1811,7 +1820,15 @@
             let height = poll_step!("height u64", t["height"].as_u64());
             let hash = poll_step!("hash str", t["hash"].as_str());
             Some((height, hash.to_string()))
-        })();
+        };
+        let mut got = poll_once();
+        if got.is_none() {
+            // the retry is immediate on purpose: the RTO that killed the
+            // first attempt already burned its second, and the warmed path
+            // answers within one RTT
+            got = poll_once();
+        }
+        let got: Option<(u64, String)> = got;
         match got {
             Some(t) => tip = Some(t),
             None => {
