@@ -2759,6 +2759,15 @@ fn main() {
         std::collections::HashMap::new();
     let mut fwd_retry_at: std::collections::HashMap<u64, std::time::Instant> =
         std::collections::HashMap::new();
+    // Closed obligations: heights whose forward the pool has answered with a
+    // final face (our tx funded the round, the round was already funded or
+    // paid, the verified transfer landed as excess, or the round is gone).
+    // Re-enqueue paths (seal advance, journal replay, ack timeout) reopen
+    // such rounds; the h=522 window of 2026-12-13 minted four redundant
+    // forwards for one settled round that way. A resolved height never
+    // mints another tx — the forwarder drains them before it looks.
+    let mut fwd_resolved: std::collections::HashSet<u64> =
+        std::collections::HashSet::new();
     // Rate limiter for the blocked-gate state lines: (state key, last print).
     let mut fwd_note: Option<(String, std::time::Instant)> = None;
     // Payment serialization: one funding tx in flight at a time. With an
@@ -3632,6 +3641,9 @@ fn main() {
                             fwd_in_flight = None; // confirmed: the queue may advance
                             fwd_in_flight_tx = None;
                         }
+                        // A final face: the round needs no further forward —
+                        // seal it shut against every re-enqueue path.
+                        fwd_resolved.insert(ack_h);
                     } else {
                         // Classification (S2-b index-latency discipline):
                         //  - unknown round (the pool restarted and its memory
@@ -3678,6 +3690,9 @@ fn main() {
                                 fwd_in_flight = None; // the round is gone: release the queue
                                 fwd_in_flight_tx = None;
                             }
+                            // The round can never be forwarded again — seal
+                            // it shut like any other final face.
+                            fwd_resolved.insert(ack_h);
                         } else {
                             let first = *fwd_attempt_at
                                 .entry(ack_h)
@@ -4271,6 +4286,10 @@ fn main() {
                 }
             }
         }
+        // Closed obligations never re-enter the forwarder: drain resolved
+        // heights before the builder looks, wherever a re-enqueue path left
+        // them in the queue.
+        pending_fwd.retain(|h| !fwd_resolved.contains(h));
         if !fwd_stopped && fwd_may_send(fwd_in_flight) {
             if let Some(pl) = &pool {
                 if pl.committed && !pending_fwd.is_empty() {
