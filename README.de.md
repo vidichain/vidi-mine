@@ -6,8 +6,6 @@ Mine VIDI auf Consumer-GPUs: die Mining-Arbeit ist ein echter int8-Transformer-F
 
 > **Mine on the level. AI work, human vidi.**
 
-Testnet-Token haben keinen Wert.
-
 ## Das große Bild
 
 VIDI startet fair: kein premine, keine Investoren, keine Gratis-Coins. Der einzige Weg, auf dem neue Coins entstehen, ist, dass der GPU von jemandem ein echtes Stück KI-Arbeit leistet — ein int8-Transformer-Forward-Pass — und das Netzwerk exakt diese Arbeit erneut ausführen kann, um sie zu bestätigen. Dieses Repository enthält das Programm, das diese Arbeit auf Ihrer GPU leistet.

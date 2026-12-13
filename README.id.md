@@ -6,8 +6,6 @@ Tambang VIDI pada GPU konsumen: kerja penambangannya adalah forward pass Transfo
 
 > **Mine on the level. AI work, human vidi.**
 
-Token testnet tidak memiliki nilai.
-
 ## Gambaran besar
 
 VIDI diluncurkan secara adil: tanpa premine, tanpa investor, tanpa koin gratis. Satu-satunya cara koin baru muncul adalah GPU seseorang mengerjakan sepotong pekerjaan AI yang sungguhan — satu forward pass Transformer int8 — dan jaringan dapat menjalankan ulang pekerjaan persis itu untuk mengonfirmasinya. Repositori ini berisi program yang melakukan pekerjaan itu pada GPU Anda.

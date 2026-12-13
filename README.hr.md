@@ -6,8 +6,6 @@ Rudarite VIDI na GPU-ima za krajnje korisnike: rudarski posao je pravi int8 Tran
 
 > **Mine on the level. AI work, human vidi.**
 
-Tokeni testne mreže nemaju vrijednost.
-
 ## Velika slika
 
 VIDI starta pošteno: bez premine, bez ulagača, bez besplatnih kovanica. Jedini način na koji nastaju nove kovanice jest da nečiji GPU izvede pravi komad AI posla — jedan int8 Transformer prolaz unaprijed — i da točno taj posao mreža može ponovno odvrnuti kako bi ga potvrdila. Ovo repozitorij sadrži program koji taj posao izvodi na vašem GPU-u.

@@ -6,8 +6,6 @@
 
 > **Mine on the level. AI work, human vidi.**
 
-Tokeny testnetu nemajú hodnotu.
-
 ## Veľký obraz
 
 VIDI sa spúšťa férovo: žiadny premine, žiadni investori, žiadne mince zadarmo. Jediný spôsob, ako vznikajú nové mince, je ten, že GPU niekoho vykoná skutočný kus práce AI — jeden int8 forward priechod Transformer — a sieť môže túto presnú prácu spustiť znova, aby ju potvrdila. Tento repozitár obsahuje program, ktorý túto prácu vykonáva na vašom GPU.

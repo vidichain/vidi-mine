@@ -9,8 +9,6 @@ GPU, e ogni blocco viene verificato dai peer che lo ricalcolano in modo identico
 
 > **Mine on the level. AI work, human vidi.**
 
-I token del testnet non hanno valore.
-
 ## Il quadro generale
 
 VIDI nasce con un lancio equo: niente premine, niente investitori, niente monete gratuite. L'unico

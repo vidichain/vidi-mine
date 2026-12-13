@@ -10,8 +10,6 @@ loop) leeft in [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/) en 
 
 > **Mine on the level. AI work, human vidi.**
 
-Testnet-tokens hebben geen waarde.
-
 ## Het grote plaatje
 
 VIDI lanceert eerlijk: geen premine, geen investeerders, geen gratis munten. De enige manier waarop

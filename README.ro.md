@@ -6,8 +6,6 @@ Minează VIDI pe GPU-uri de consum: munca de minerit este o trecere înainte Tra
 
 > **Mine on the level. AI work, human vidi.**
 
-Tokenii de testnet nu au valoare.
-
 ## Imaginea de ansamblu
 
 VIDI se lansează corect: fără premine, fără investitori, fără monete gratuite. Singura modalitate prin care apar monete noi este ca GPU-ul cuiva să facă o bucată reală de muncă AI — o trecere înainte Transformer int8 — iar rețeaua poate rula din nou exact acea muncă pentru a o confirma. Acest depozit conține programul care face acea muncă pe GPU-ul tău.

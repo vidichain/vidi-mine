@@ -10,8 +10,6 @@ julgamento vive em [`vidi-kernels/`](https://github.com/vidichain/vidi-kernels/)
 
 > **Mine on the level. AI work, human vidi.**
 
-Os tokens da testnet não têm valor.
-
 ## O panorama geral
 
 A VIDI lança de forma justa: sem pré-mineração, sem investidores, sem moedas de graça. A única

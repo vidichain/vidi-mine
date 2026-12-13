@@ -10,8 +10,6 @@ de la chaîne dans [`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
-Les jetons du testnet n'ont aucune valeur.
-
 ## Vue d'ensemble
 
 VIDI se lance équitablement : pas de pré-minage, pas d'investisseurs, pas de pièces gratuites. La

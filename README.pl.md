@@ -6,8 +6,6 @@ Wydobywaj VIDI na GPU konsumenckich: praca wydobywcza to prawdziwy przebieg w pr
 
 > **Mine on the level. AI work, human vidi.**
 
-Tokeny testnetu nie mają wartości.
-
 ## Obraz całości
 
 VIDI startuje uczciwie: bez premine, bez inwestorów, bez darmowych monet. Jedyny sposób, w jaki nowe monety powstają, polega na tym, że GPU kogoś wykonuje prawdziwą pracę AI — jeden przebieg w przód Transformer int8 — a sieć może uruchomić tę dokładną pracę ponownie, by ją potwierdzić. To repozytorium zawiera program, który wykonuje tę pracę na Twoim GPU.

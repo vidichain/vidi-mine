@@ -6,8 +6,6 @@ Minera VIDI på konsument-GPU:er: gruvdriftsarbetet är en verklig int8-Transfor
 
 > **Mine on the level. AI work, human vidi.**
 
-Testnätets tokens har inget värde.
-
 ## Den stora bilden
 
 VIDI lanseras rättvist: ingen premine, inga investorer, inga gratis mynt. Det enda sättet nya mynt uppstår på är att någons GPU gör ett verkligt stycke AI-arbete — en int8-Transformer forward pass — och att nätverket kan köra om exakt det arbetet för att bekräfta det. Det här repot innehåller programmet som gör det arbetet på ditt GPU.

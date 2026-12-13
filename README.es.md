@@ -10,8 +10,6 @@ del bucle de juicio vive en [`vidi-kernels/`](https://github.com/vidichain/vidi-
 
 > **Mine on the level. AI work, human vidi.**
 
-Los tokens del testnet no tienen valor.
-
 ## El panorama general
 
 VIDI lanza de forma justa: sin preminería, sin inversores, sin monedas gratis. La única forma en que

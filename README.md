@@ -10,8 +10,6 @@ the chain rules in [`vidi-node/`](https://github.com/vidichain/vidi-node/).
 
 > **Mine on the level. AI work, human vidi.**
 
-Testnet tokens have no value.
-
 ## The big picture
 
 VIDI launches fairly: no premine, no investors, no free coins. The only way

@@ -6,8 +6,6 @@ VIDI'yi tüketici GPU'larında madenleştirin: madencilik işi, GPU üzerinde ge
 
 > **Mine on the level. AI work, human vidi.**
 
-Testnet tokenları değersizdir.
-
 ## Büyük resim
 
 VIDI adil başlar: ön kazım yok, yatırımcı yok, bedava coin yok. Yeni coinlerin var oluşunun tek yolu, birinin GPU'sunun gerçek bir AI işi parçası yapması — tek bir int8 Transformer ileri geçişi — ve ağın, onu teyit etmek için o tam işi yeniden koşturabilmesidir. Bu depo, o işi sizin GPU'nuzda yapan programı içerir.
