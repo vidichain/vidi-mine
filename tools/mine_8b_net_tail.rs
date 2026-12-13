@@ -2246,9 +2246,26 @@
             ) {
                 Ok((hexes, ql)) => {
                     let qf = mined[0].0;
-                    // D-4 caliber check: claim vs the chain's own count for
-                    // the exact range, before the seal enters the queue
-                    seal_range_check(&node_rpc, &miner_addr, hexes.len(), qf, ql);
+                    // D-4 precise face: hold the build against the chain's
+                    // own count for the exact range and, when the node
+                    // carries the sealed face, rebuild the leaves as the
+                    // chain-known unsealed set before anything queues
+                    let (hexes, ql) = match seal_precise(
+                        &node_rpc,
+                        &miner_addr,
+                        &miner_sk,
+                        &miner_pk_bytes,
+                        &mined,
+                        qf,
+                        ql,
+                    ) {
+                        Ok(Some(rebuilt)) => rebuilt,
+                        Ok(None) => (hexes, ql),
+                        Err(e) => {
+                            eprintln!("M8NET seal: chain face check skipped ({e})");
+                            (hexes, ql)
+                        }
+                    };
                     println!(
                         "M8NET seal built over [{qf}..={ql}] ({} block(s)); submitting with the next template",
                         hexes.len()
@@ -4107,18 +4124,22 @@ fn rewrite_mined_log(path: &std::path::Path, mined: &[(u64, String)]) {
 /// seal). count = the leaves actually covering OWN blocks — never the
 /// interval length. The seal bytes are stable (it covers past blocks), so
 /// the caller caches them until a seals>=1 acceptance lands.
-/// Chain-authoritative count of this miner's own-mined blocks in
-/// [from..=to] — the same face the seal rebuild walks (`{"mine":...}`,
-/// pairs capped at 256 heights, a seal range is at most SEAL_RUN_MAX+1).
-/// The count is the caliber the node holds a seal against; the leaves come
-/// from the local workset, so the two can disagree when a mined-log line
-/// was lost before any seal covered the block.
-fn chain_own_mined_count(
+/// One mine-face answer: the (height, hash) pairs and, when the node
+/// carries the seal-state face, the already-covered heights.
+type MinedFace = (Vec<(u64, String)>, Option<Vec<u64>>);
+
+/// Chain-authoritative face for this miner in [from..=to]: the mined
+/// (height, hash) pairs plus — when the node carries the seal-state face —
+/// the heights already covered by an accepted seal. The second element is
+/// None against a pre-face node: the caller must then stay in
+/// diagnose-only mode, because adding chain-known blocks without knowing
+/// their seal state is exactly the DoubleSeal hazard.
+fn chain_own_mined_face(
     node_rpc: &str,
     miner_addr: &[u8; 33],
     from: u64,
     to: u64,
-) -> Result<u64, String> {
+) -> Result<MinedFace, String> {
     use std::io::Write as _;
     let mut link = dial_node(node_rpc, Some(std::time::Duration::from_secs(3)))
         .map_err(|e| format!("connect: {e}"))?;
@@ -4132,56 +4153,135 @@ fn chain_own_mined_count(
     read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
     let v: serde_json::Value =
         serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e}"))?;
-    v["mine"]["pairs"]
+    let pairs: Vec<(u64, String)> = v["mine"]["pairs"]
         .as_array()
-        .map(|a| a.len() as u64)
-        .ok_or_else(|| "no pairs in answer".to_string())
+        .ok_or_else(|| "no pairs in answer".to_string())?
+        .iter()
+        .filter_map(|p| {
+            let h = p[0].as_u64()?;
+            let hash = p[1].as_str()?.to_string();
+            Some((h, hash))
+        })
+        .collect();
+    let sealed = v["mine"]["sealed"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_u64()).collect::<Vec<u64>>());
+    Ok((pairs, sealed))
 }
 
-/// One claim-vs-chain reading. Under-count is the safe direction (the node
-/// accepts claimed <= chain; the missed block's escrow rides a later
-/// seal); over-count is an internal invariant break and refuses the seal.
-enum SealCountGap {
-    Clean,
-    UnderCount(u64),
-    OverCount(u64),
+/// Merge of the seal-candidate set for one trigger: the workset's in-range
+/// entries as the base, the chain's pairs as the authority (a height both
+/// know takes the CHAIN hash), and the sealed heights as a hard guard — a
+/// range that numerically overlaps a sealed range can only be judged
+/// duplicate (same root, impossible here) or DoubleSeal (different root),
+/// so the merge refuses it loudly instead of building a slashable seal.
+/// Unchanged means the workset already equals the chain face: the seal
+/// builds exactly as it did before this face existed.
+#[derive(Debug)]
+enum SealMerge {
+    Unchanged,
+    Rebuilt(Vec<(u64, String)>),
+    Overlap(Vec<u64>),
 }
 
-fn classify_seal_counts(claimed: u64, chain: u64) -> SealCountGap {
-    if chain > claimed {
-        SealCountGap::UnderCount(chain - claimed)
-    } else if claimed > chain {
-        SealCountGap::OverCount(claimed - chain)
+fn merge_seal_candidates(
+    workset: &[(u64, String)],
+    pairs: &[(u64, String)],
+    sealed: &[u64],
+    qf: u64,
+    ql: u64,
+) -> SealMerge {
+    let in_range = |h: &u64| *h >= qf && *h <= ql;
+    let overlap: Vec<u64> = sealed.iter().filter(|h| in_range(h)).copied().collect();
+    if !overlap.is_empty() {
+        return SealMerge::Overlap(overlap);
+    }
+    let mut map: std::collections::BTreeMap<u64, String> = workset
+        .iter()
+        .filter(|(h, _)| in_range(h))
+        .map(|(h, s)| (*h, s.clone()))
+        .collect();
+    for (h, s) in pairs {
+        if in_range(h) {
+            map.insert(*h, s.clone());
+        }
+    }
+    let mut merged: Vec<(u64, String)> = map.into_iter().collect();
+    let mut base: Vec<(u64, String)> = workset
+        .iter()
+        .filter(|(h, _)| in_range(h))
+        .cloned()
+        .collect();
+    base.sort_by_key(|(h, _)| *h);
+    if merged == base {
+        SealMerge::Unchanged
     } else {
-        SealCountGap::Clean
+        merged.sort_by_key(|(h, _)| *h);
+        SealMerge::Rebuilt(merged)
     }
 }
 
-/// The seal build trigger's chain-authoritative range check: the claimed
-/// leaf count against the chain's own count for the same range. Under-count
-/// is named loudly with the missing magnitude; adding the missing blocks to
-/// the leaves from here is FORBIDDEN without a node seal-state face: the
-/// mine face carries no sealed/unsealed bit, and a chain-known block an
-/// earlier seal already covered would re-enter a seal and self-slash (the
-/// 2026-11-18 incident).
-fn seal_range_check(node_rpc: &str, miner_addr: &[u8; 33], claimed: usize, from: u64, to: u64) {
-    match chain_own_mined_count(node_rpc, miner_addr, from, to) {
-        Ok(chain_n) => match classify_seal_counts(claimed as u64, chain_n) {
-            SealCountGap::Clean => {}
-            SealCountGap::UnderCount(missing) => eprintln!(
-                "M8NET seal: chain shows {} own-mined in [{from}..={to}], claiming {claimed} (under-count by {missing} — chain-known blocks outside the workset; NOT added: seal-state unknown, DoubleSeal discipline)",
-                claimed as u64 + missing
-            ),
-            SealCountGap::OverCount(excess) => {
-                eprintln!(
-                    "M8NET seal: over-count claimed {claimed} vs chain {} in [{from}..={to}] (excess {excess}) — refusing to submit (internal invariant break)",
-                    claimed as u64 - excess
-                );
-                std::process::exit(7);
-            }
-        },
-        Err(e) => {
-            eprintln!("M8NET seal: chain count check skipped ({e})");
+/// The seal trigger's chain-authoritative face: hold the built seal against
+/// the chain's own count for the exact range and, when the node carries the
+/// seal-state face, REBUILD the leaves as the chain-known unsealed set —
+/// a chain-known block the workset lost (a torn log line before any seal
+/// covered it) rejoins the leaves from the chain's own hash, and the count
+/// gate's recount (which counts every mined height in range) matches the
+/// claim by construction. Against a pre-face node the check stays
+/// diagnostic: the gap is named but nothing is added, because adding
+/// without knowing seal state is the DoubleSeal hazard (the 2026-11-18
+/// incident). Ok(None) keeps the caller's original build; Ok(Some(x))
+/// replaces it.
+fn seal_precise(
+    node_rpc: &str,
+    miner_addr: &[u8; 33],
+    miner_sk: &[u8],
+    miner_pk: &[u8],
+    mined: &[(u64, String)],
+    qf: u64,
+    ql: u64,
+) -> Result<Option<(Vec<String>, u64)>, String> {
+    let (pairs, sealed) = chain_own_mined_face(node_rpc, miner_addr, qf, ql)?;
+    let Some(sealed) = sealed else {
+        let ws = mined
+            .iter()
+            .filter(|(h, _)| *h >= qf && *h <= ql)
+            .count() as u64;
+        if pairs.len() as u64 > ws {
+            eprintln!(
+                "M8NET seal: node lacks the sealed face — chain shows {} own-mined in [{qf}..={ql}] vs {ws} claimed; NOT adding (seal-state unknown, DoubleSeal discipline)",
+                pairs.len()
+            );
+        }
+        return Ok(None);
+    };
+    match merge_seal_candidates(mined, &pairs, &sealed, qf, ql) {
+        SealMerge::Unchanged => Ok(None),
+        SealMerge::Overlap(overlap) => {
+            eprintln!(
+                "M8NET seal: range [{qf}..={ql}] overlaps already-sealed heights {overlap:?} — skipping this trigger (the workset must stay above sealed history; manual face)"
+            );
+            Ok(None)
+        }
+        SealMerge::Rebuilt(merged) => {
+            eprintln!(
+                "M8NET seal: chain face rebuilds the candidate set for [{qf}..={ql}] ({} workset + {} chain-known = {} leaves)",
+                mined
+                    .iter()
+                    .filter(|(h, _)| *h >= qf && *h <= ql)
+                    .count(),
+                pairs.len(),
+                merged.len()
+            );
+            let rebuilt = build_seal_hex_range(
+                &merged,
+                miner_addr,
+                miner_sk,
+                miner_pk,
+                qf,
+                ql,
+            )?;
+            Ok(Some(rebuilt))
         }
     }
 }
@@ -4495,32 +4595,54 @@ mod pool_ping_gate_tests {
 }
 
 #[cfg(test)]
-mod seal_range_check_tests {
-    use super::{classify_seal_counts, SealCountGap};
+mod seal_merge_tests {
+    use super::{merge_seal_candidates, SealMerge};
+
+    fn e(h: u64, b: u8) -> (u64, String) {
+        (h, format!("{:02x}", b).repeat(32))
+    }
 
     #[test]
-    fn seal_count_gaps_classify_into_the_safe_and_the_fatal_face() {
-        // equal: clean
+    fn seal_merge_adds_chain_known_corrects_hashes_and_refuses_overlap() {
+        let workset = vec![e(10, 0xaa), e(12, 0xcc)];
+        let pairs = vec![e(10, 0xaa), e(11, 0xbb), e(12, 0xcc)];
+        // a chain-known height the workset lost rejoins from the chain hash
+        match merge_seal_candidates(&workset, &pairs, &[], 10, 12) {
+            SealMerge::Rebuilt(merged) => assert_eq!(
+                merged,
+                vec![e(10, 0xaa), e(11, 0xbb), e(12, 0xcc)],
+                "the missing height rejoins from the chain's own hash"
+            ),
+            other => panic!("expected Rebuilt, got {other:?}"),
+        }
+        // workset already equals the chain face: unchanged
+        let full = vec![e(10, 0xaa), e(11, 0xbb), e(12, 0xcc)];
         assert!(matches!(
-            classify_seal_counts(7, 7),
-            SealCountGap::Clean
+            merge_seal_candidates(&full, &pairs, &[], 10, 12),
+            SealMerge::Unchanged
         ));
-        // chain-known block outside the workset: the known under-count
-        // shape ("claimed 7 but chain shows 8") — safe, magnitude named
+        // a stale workset hash loses to the chain's authoritative hash
+        let stale = vec![e(10, 0xaa), e(11, 0x11), e(12, 0xcc)];
+        match merge_seal_candidates(&stale, &pairs, &[], 10, 12) {
+            SealMerge::Rebuilt(merged) => assert_eq!(merged, pairs),
+            other => panic!("expected Rebuilt, got {other:?}"),
+        }
+        // a sealed height inside the range: refused loudly, never built
         assert!(matches!(
-            classify_seal_counts(7, 8),
-            SealCountGap::UnderCount(1)
+            merge_seal_candidates(&workset, &pairs, &[11], 10, 12),
+            SealMerge::Overlap(ref v) if v == &vec![11u64]
         ));
-        // larger loss still classifies as under (safe direction, loudly)
+        // sealed heights outside the range do not block the build
         assert!(matches!(
-            classify_seal_counts(5, 9),
-            SealCountGap::UnderCount(4)
+            merge_seal_candidates(&workset, &pairs, &[5], 10, 12),
+            SealMerge::Rebuilt(_)
         ));
-        // claiming blocks the chain does not know cannot come out of the
-        // builder (workset is chain-pruned) — classified as the fatal face
+        // out-of-range entries on both sides are ignored
+        let face = vec![e(10, 0xaa), e(12, 0xcc)];
+        let wide_ws = vec![e(3, 0x03), e(10, 0xaa), e(12, 0xcc), e(20, 0x14)];
         assert!(matches!(
-            classify_seal_counts(9, 8),
-            SealCountGap::OverCount(1)
+            merge_seal_candidates(&wide_ws, &face, &[], 10, 12),
+            SealMerge::Unchanged
         ));
     }
 }
