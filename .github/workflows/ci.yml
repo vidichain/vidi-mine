@@ -4,6 +4,18 @@ on:
     branches: [main]
   pull_request:
 
+# The miner resolves its path dependencies against sibling checkouts of the
+# published vidichain repositories (see README, "Cross-workspace path
+# dependencies"): tnet-core (vidi-node), pow2-pcg64 + vidi-kernels-ref
+# (vidi-kernels), and the vidi-sdk dev-dependency for the forward-tx
+# conformance tests. The optional kernels-cuda stays out of CI because its
+# build script hard-requires nvcc. The standalone repository therefore
+# clones those faces beside its own checkout before cargo loads the
+# workspace; gen_freshness joins the gate because the frozen base it
+# byte-compares against rides in the sibling checkout. The clones track
+# main until the first release stamps exact revisions here, bumped
+# together with each artifact regeneration.
+
 jobs:
   cpu-gates:
     # The deterministic CPU faces. The GPU mining loop and the WGSL/CUDA
@@ -12,6 +24,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: checkout the sibling repositories the manifest references
+        run: |
+          git clone --depth 1 https://github.com/vidichain/vidi-kernels ../vidi-kernels
+          git clone --depth 1 https://github.com/vidichain/vidi-node ../vidi-node
+          git clone --depth 1 https://github.com/vidichain/vidi-sdk ../vidi-sdk
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -22,8 +39,7 @@ jobs:
         run: cargo test --release -p vidi-mine --test p148_spawn_pins
       - name: forward-tx conformance (self-contained builder vs sdk)
         run: cargo test --release -p vidi-mine fwd_
+      - name: artifact freshness (byte-equal to a fresh generator run)
+        run: cargo test --release -p vidi-mine --test gen_freshness
       - name: clippy
         run: cargo clippy
-      # gen_freshness (the byte-compare against a fresh generator run) is
-      # monorepo-bound: it reads the frozen base from the sibling
-      # vidi-kernels checkout. It runs in the development repo, not here.
