@@ -1872,12 +1872,6 @@
             println!("M8NET stop-file detected, exiting gracefully");
             break;
         }
-        if pending_hit.is_some() || pending_hit_pool.is_some() {
-            // a hit is in flight: the loop top serves verify jobs and consumes
-            // the answer — mining another unit for this height would be wasted
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            continue;
-        }
         // S2-b: keep the pool session alive — connect with backoff, degrade
         // to loud solo after 3 strikes, re-ring on the long clock (hello
         // re-entry is designed-in: the pool keys everything off the miner's
@@ -1888,6 +1882,11 @@
         // unanswered past 90s drops the liveness flag — the re-ring below
         // picks it up the same pass (re-hello, re-report, state survives
         // per the journal).
+        // This face runs BEFORE the pending-hit drain below it: a pool
+        // restart while a hit sits in flight used to wedge the loop inside
+        // the drain (sleep + continue, pool faces starved), so the session
+        // never noticed its own death — no zombie detection, no re-ring,
+        // and the unit loop itself starved with it (the 2026-12-13 stall).
         let live = pool
             .as_ref()
             .filter(|pl| pl.up.load(std::sync::atomic::Ordering::Relaxed));
@@ -1989,6 +1988,14 @@
                     }
                 }
             }
+        }
+        if pending_hit.is_some() || pending_hit_pool.is_some() {
+            // a hit is in flight: the loop top serves verify jobs and consumes
+            // the answer — mining another unit for this height would be wasted.
+            // The pool session face above already ran this pass, so a dead
+            // pool revives the session even while this drain holds the loop.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            continue;
         }
         // Ack-timeout sweep: the pool answers a forward report inline on the
         // same socket, so an ack that never lands means the FIFO desynced
