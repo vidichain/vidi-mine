@@ -13,6 +13,19 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 
+# Cross-version glibc builds (optional): set CARGO_BIN=cargo-zigbuild and
+# GLIBC_TARGET=x86_64-unknown-linux-gnu.2.31 (or .2.17) to cross-link the
+# miner against an older glibc than the build host's - the deb floor and
+# BUILD-INFO follow whatever the binary actually references. The default
+# build with the plain host toolchain is unchanged.
+CARGO_BIN="${CARGO_BIN:-cargo}"
+TARGET_DIR_SUFFIX=""
+TARGET_FLAG=""
+if [ -n "${GLIBC_TARGET:-}" ]; then
+    TARGET_FLAG="--target $GLIBC_TARGET"
+    TARGET_DIR_SUFFIX="${GLIBC_TARGET%%.*}/"
+fi
+
 VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/vidi-mine/Cargo.toml | head -1)
 [ -n "$VERSION" ] || { echo "cannot read crate version" >&2; exit 1; }
 DEB_VERSION="$VERSION-1"
@@ -24,8 +37,8 @@ DEB_VERSION="$VERSION-1"
 # succeeds. Seed it with `cp -al target target-relpkg` first to reuse dep
 # artifacts via hardlinks.
 export CARGO_TARGET_DIR="$ROOT/target-relpkg"
-cargo build --release --features cuda -p vidi-mine
-BIN=target-relpkg/release/mine_8b_net
+"$CARGO_BIN" build --release --features cuda $TARGET_FLAG -p vidi-mine
+BIN="target-relpkg/${TARGET_DIR_SUFFIX}release/mine_8b_net"
 [ -x "$BIN" ] || { echo "build did not produce $BIN" >&2; exit 1; }
 
 # 2. staging tree
@@ -55,7 +68,7 @@ INSTALLED_SIZE=$(du -sk --exclude=DEBIAN "$PKG" | cut -f1)
     echo "host: linux/amd64, deb"
     echo "rustc: $RUSTC_V"
     echo "nvcc: $NVCC_V"
-    echo "glibc: built against $GLIBC_V - the deb requires at least this glibc"
+    echo "glibc: binary floor $GLIBC_FLOOR (objdump-derived, what the deb Depends on); build host had $GLIBC_V"
     echo "backends: wgsl (reference) + cuda (performance; sm_86/sm_89/sm_120 SASS embedded, other compute capabilities fail closed)"
     echo "weights: NOT bundled - fetch and verify them with vidi-models (SHA256SUMS) before mining"
 } > "$PKG/usr/share/doc/vidi-mine/BUILD-INFO.txt"

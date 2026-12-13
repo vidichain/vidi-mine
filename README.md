@@ -133,6 +133,10 @@ The frozen base is read from `vidi-kernels` at generation time. On a standalone 
 
 ## Quick start
 
+For the full walk-through — installer packages, hash verification, the
+GPU/VRAM matrix (including the 8 GB and 4 GB recipes) and the exit-code
+table — see [`docs/MINING.md`](docs/MINING.md).
+
 1. Fetch and verify the weight pack and fixtures with
    [`vidi-models`](https://github.com/vidichain/vidi-models/) (`fetch`, then `verify`; both check
    SHA256SUMS). The pack ships as a release artifact — never in git.
