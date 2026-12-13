@@ -66,6 +66,11 @@ HEADER = """\
 //! TN_STOP_FILE. The node-RPC dial face is TLS-capable: TN_NODE_TLS=1 +
 //! TN_NODE_PIN (comma-separated cert fingerprints) dial the node through the
 //! node's own transport module (path-included before main); unset = plaintext.]
+// The frozen judge-loop base predates the manual_is_multiple_of lint and is
+// copied verbatim from kernels (mine_8b.rs); its two `% N == 0` spellings
+// live in kernels-owned code this repo must not hand-edit, so the lint is
+// allowed at crate level with the reason stated here.
+#![allow(clippy::manual_is_multiple_of)]
 """
 
 # E6 RPC TLS (C4/C5): the network loop dials the node RPC plane through
