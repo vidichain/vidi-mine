@@ -365,6 +365,12 @@
                         fail(&mut w, "missing nonce/height");
                         return;
                     };
+                    // heartbeat gate judged before enqueue: the accepted
+                    // frame below and the progress loop share it
+                    let hb = match std::env::var("TN_VERIFY_HEARTBEAT") {
+                        Ok(v) => !(v == "0" || v.eq_ignore_ascii_case("false")),
+                        Err(_) => true,
+                    };
                     if let Err(_full) = job_tx.try_send((
                         seed_a,
                         vnonce,
@@ -377,18 +383,26 @@
                         fail(&mut w, "verify queue full (busy)");
                         return;
                     }
+                    // accepted frame the moment the job is enqueued: the
+                    // silent gap between "request delivered" and "recompute
+                    // actually started" (pack I/O, jobs ahead in the queue)
+                    // used to ride on the 90s quiet window with nothing
+                    // re-arming it, so a slow startup looked like a dead
+                    // session. Same frame type as the heartbeat — the
+                    // ordering's line loop re-arms on the vrb key alone and
+                    // never inspects the payload (verified in the node
+                    // source), while TN_VERIFY_HEARTBEAT=0 keeps the old
+                    // one-line face for a pre-line-loop ordering that
+                    // cannot skip progress lines at all.
+                    if hb {
+                        let _ = w.write_all(b"{\"vrb\":{\"phase\":\"accepted\"}}\n");
+                    }
                     // V2-2: stream {"vrb":...} progress lines while the job
                     // runs. ON by default at release: the ordering's line loop
                     // re-arms its quiet deadline on each frame, and a slow GPU
                     // (228s observed on a 3060 under mining load) would
                     // otherwise be cut at the 90s silent window even though
-                    // the peer is healthy and recomputing. `TN_VERIFY_HEARTBEAT=0`
-                    // (or `false`) restores the old one-line face for a
-                    // pre-line-loop ordering that cannot skip progress lines.
-                    let hb = match std::env::var("TN_VERIFY_HEARTBEAT") {
-                        Ok(v) => !(v == "0" || v.eq_ignore_ascii_case("false")),
-                        Err(_) => true,
-                    };
+                    // the peer is healthy and recomputing.
                     let answer = if hb {
                         let mut waited: u64 = 0;
                         loop {
