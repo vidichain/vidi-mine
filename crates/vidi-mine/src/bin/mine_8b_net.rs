@@ -2665,8 +2665,13 @@ fn main() {
     // obligations off the miner pk, so a restarted miner that forgot its
     // unreported rounds (and the tx ids already built for them) left those
     // rounds to age into DELINQUENT in silence. Journal next to the key:
-    // `P <h>` pending funding, `A <h> <tx>` built and awaiting the ack —
-    // reloaded as re-reports so the pool's idempotent answers close them.
+    // `P <h>` pending funding, `A <h> <tx> [nonce]` built and awaiting the
+    // ack — reloaded as re-reports so the pool's idempotent answers close
+    // them. The optional nonce is the one the tx was built at: restored
+    // entries carry it into fwd_unmined, so the acct-face prune retires a
+    // tx that mined during the downtime the moment the first acct face
+    // lands; journals written before the field existed restore as u64::MAX
+    // and wait to be named, as before.
     let fwd_journal = {
         let mut p = key_path.clone().into_os_string();
         p.push(".fwd.journal");
@@ -2690,14 +2695,17 @@ fn main() {
                         }
                         // the built tx still occupies the node nonce until it
                         // mines: keep it in the offset across restarts too.
-                        // The journal carries no build nonce — u64::MAX keeps
-                        // a restored entry until an ack or a settlement names
-                        // its tx (the acct prune never drops it).
+                        // A nonce on the line restores the entry fully armed
+                        // (the acct prune drops it the moment the face moves
+                        // past it); a nonce-less legacy line restores as
+                        // u64::MAX and waits to be named by an ack or a
+                        // settlement, as before.
+                        let n = it.next().and_then(|n| n.parse::<u64>().ok());
                         if !fwd_unmined
                             .iter()
                             .any(|(x, t, _)| *x == h && t == tx)
                         {
-                            fwd_unmined.push((h, tx.to_string(), u64::MAX));
+                            fwd_unmined.push((h, tx.to_string(), n.unwrap_or(u64::MAX)));
                         }
                     }
                 }
@@ -3238,10 +3246,19 @@ fn main() {
                 snap.push_str(&format!("P {h}\n"));
             }
             for (h, tx, _) in &awaiting_fwd_ack {
-                snap.push_str(&format!("A {h} {tx}\n"));
+                // the build nonce rides the line when fwd_unmined knows it,
+                // so a restart restores the entry fully armed for the
+                // acct-face prune; entries it cannot name stay nonce-less
+                match fwd_unmined.iter().find(|(fh, ft, _)| fh == h && ft == tx) {
+                    Some((_, _, n)) => snap.push_str(&format!("A {h} {tx} {n}\n")),
+                    None => snap.push_str(&format!("A {h} {tx}\n")),
+                }
             }
             for (h, tx) in &fwd_rereport {
-                snap.push_str(&format!("A {h} {tx}\n"));
+                match fwd_unmined.iter().find(|(fh, ft, _)| fh == h && ft == tx) {
+                    Some((_, _, n)) => snap.push_str(&format!("A {h} {tx} {n}\n")),
+                    None => snap.push_str(&format!("A {h} {tx}\n")),
+                }
             }
             if snap != fwd_journal_last {
                 let tmp =
