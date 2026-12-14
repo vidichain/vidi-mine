@@ -257,9 +257,64 @@
     // live verify-connection cap: thread-per-connection with no bound let a
     // connection flood accumulate threads and fds
     let verify_conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // jobs sitting in the verify queue right now (incremented before the
+    // enqueue by the acceptor, decremented per drained job): the loop reads
+    // it before fetching a template so verification never queues behind a
+    // mining unit — see the yields gate at the template fetch.
+    let pending_verify_jobs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Wedge watchdog (driver-reset face): an nvlddmkm-class GPU reset can
+    // wedge the main thread mid-unit or mid-seal — every stamp site below
+    // goes silent, the verify listener dies with the queue, the STOP file
+    // is never polled again, and the process holds its VRAM until an
+    // operator force-kills it (2026-12-14: a 3h57m chain freeze this way).
+    // The supervisor thread watches a heartbeat the main thread stamps at
+    // the loop top and at every drain boundary; past M8NET_WATCHDOG_SECS
+    // (default 660 — above the heaviest honest unit, a ~500s contended
+    // recompute, and above the ~230s solo recompute) it exits the process
+    // so the fleet SOP relaunches clean instead of zombie-holding the GPU.
+    static WEDGE_HEARTBEAT_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let wedge_beat = || {
+        WEDGE_HEARTBEAT_MS.store(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    };
+    wedge_beat(); // armed before the loop: startup init counts as alive
+    {
+        let watchdog_secs = std::env::var("M8NET_WATCHDOG_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v >= 60)
+            .unwrap_or(660);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let last = WEDGE_HEARTBEAT_MS.load(std::sync::atomic::Ordering::Relaxed);
+            if last == 0 {
+                continue; // unarmed
+            }
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let silent = now_ms.saturating_sub(last) / 1000;
+            if silent >= watchdog_secs {
+                eprintln!(
+                    "M8NET WATCHDOG: main-thread heartbeat silent for {silent}s (limit {watchdog_secs}s) — wedged (driver-reset face); exiting so the fleet relaunches clean"
+                );
+                std::process::exit(8);
+            }
+        });
+    }
     {
         let l = std::net::TcpListener::bind(&miner_rpc_listen).expect("bind miner verify rpc");
         let verify_conns = verify_conns.clone();
+        // the acceptor gets its own handle: the move closure below must not
+        // take the main thread's Arc (the drain decrements through it)
+        let pending_verify_jobs = std::sync::Arc::clone(&pending_verify_jobs);
         std::thread::spawn(move || {
             for st in l.incoming() {
                 let Ok(s) = st else { continue };
@@ -276,6 +331,7 @@
                 }
                 verify_conns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let job_tx = job_tx.clone();
+                let pending_verify_jobs = std::sync::Arc::clone(&pending_verify_jobs);
                 let verify_conns = verify_conns.clone();
                 std::thread::spawn(move || {
                     let _conn_guard = ConnGuard(verify_conns);
@@ -371,6 +427,12 @@
                         Ok(v) => !(v == "0" || v.eq_ignore_ascii_case("false")),
                         Err(_) => true,
                     };
+                    // Increment BEFORE the enqueue: the drain's decrement is
+                    // then always preceded by this add (send happens-before
+                    // recv), so the counter can never strand above zero and
+                    // starve the yields gate. A failed send decrements its
+                    // own add back.
+                    pending_verify_jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if let Err(_full) = job_tx.try_send((
                         seed_a,
                         vnonce,
@@ -378,6 +440,7 @@
                         miner_a,
                         back,
                     )) {
+                        pending_verify_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         // queue full: answer busy (the node retries later)
                         // instead of parking an unbounded pending set
                         fail(&mut w, "verify queue full (busy)");
@@ -433,7 +496,17 @@
                     };
                     match answer {
                         Ok(resp) => {
-                            let _ = w.write_all(resp.as_bytes());
+                            // a verdict computed but written to a socket the
+                            // peer already closed is a LOST item — the node
+                            // re-dispatches and the local PASS line looks
+                            // like a lie (the 2026-12-14 R4 scare: PASS ×2
+                            // computed, no SIGNED for 30 min, zero trace of
+                            // why). Fail loudly here.
+                            if let Err(e) = w.write_all(resp.as_bytes()) {
+                                eprintln!(
+                                    "M8NET verify: verdict delivery failed (peer gone): {e} — item lost"
+                                );
+                            }
                         }
                         Err(e) => fail(&mut w, &e),
                     }
@@ -491,6 +564,21 @@
     // later build behind a nonce gap — so retirement follows the chain,
     // never the clock.
     let mut fwd_unmined: Vec<(u64, String, u64)> = Vec::new();
+    // Closed obligations: heights whose forward the pool has answered with a
+    // final face (our tx funded the round, the round was already funded or
+    // paid, the verified transfer landed as excess, or the round is gone).
+    // Re-enqueue paths (seal advance, journal replay, ack timeout) reopen
+    // such rounds; the h=522 window of 2026-12-13 minted four redundant
+    // forwards for one settled round that way. A resolved height never
+    // mints another tx — the forwarder drains them before it looks.
+    // PERSISTED (journal line `R <h>`): the set now survives a restart.
+    // The h=535 orphan re-forward of 2026-12-14 was a restart whose journal
+    // replay re-armed a round the pool had already settled — the replay
+    // could not know the height was resolved because only the ack arms
+    // (in-memory) wrote the set. The paid push and both ack arms insert;
+    // the journal snapshot carries the face; the replay reloads it.
+    let mut fwd_resolved: std::collections::HashSet<u64> =
+        std::collections::HashSet::new();
     // Batch B: forwarder state must survive a process restart. The pool keys
     // obligations off the miner pk, so a restarted miner that forgot its
     // unreported rounds (and the tx ids already built for them) left those
@@ -539,14 +627,22 @@
                         }
                     }
                 }
+                (Some("R"), Some(h), None) => {
+                    // persisted terminal face: the pool settled this round —
+                    // never re-forward it, even across a restart
+                    if let Ok(h) = h.parse::<u64>() {
+                        fwd_resolved.insert(h);
+                    }
+                }
                 _ => {}
             }
         }
-        if !pending_fwd.is_empty() || !fwd_rereport.is_empty() {
+        if !pending_fwd.is_empty() || !fwd_rereport.is_empty() || !fwd_resolved.is_empty() {
             println!(
-                "M8NET fwd journal: {} pending round(s), {} re-report(s) reloaded",
+                "M8NET fwd journal: {} pending round(s), {} re-report(s), {} resolved reloaded",
                 pending_fwd.len(),
-                fwd_rereport.len()
+                fwd_rereport.len(),
+                fwd_resolved.len()
             );
         }
     }
@@ -573,15 +669,6 @@
         std::collections::HashMap::new();
     let mut fwd_retry_at: std::collections::HashMap<u64, std::time::Instant> =
         std::collections::HashMap::new();
-    // Closed obligations: heights whose forward the pool has answered with a
-    // final face (our tx funded the round, the round was already funded or
-    // paid, the verified transfer landed as excess, or the round is gone).
-    // Re-enqueue paths (seal advance, journal replay, ack timeout) reopen
-    // such rounds; the h=522 window of 2026-12-13 minted four redundant
-    // forwards for one settled round that way. A resolved height never
-    // mints another tx — the forwarder drains them before it looks.
-    let mut fwd_resolved: std::collections::HashSet<u64> =
-        std::collections::HashSet::new();
     // Rate limiter for the blocked-gate state lines: (state key, last print).
     let mut fwd_note: Option<(String, std::time::Instant)> = None;
     // Payment serialization: one funding tx in flight at a time. With an
@@ -1099,6 +1186,9 @@
                     None => snap.push_str(&format!("A {h} {tx}\n")),
                 }
             }
+            for h in &fwd_resolved {
+                snap.push_str(&format!("R {h}\n"));
+            }
             if snap != fwd_journal_last {
                 let tmp =
                     std::path::PathBuf::from(format!("{}.tmp", fwd_journal.display()));
@@ -1114,6 +1204,7 @@
         // so the log always moves and `M8NET alive` is externally
         // observable liveness (see the declaration above for why the
         // stats line alone cannot do this).
+        wedge_beat();
         if t_alive.elapsed().as_secs() >= alive_secs {
             println!(
                 "M8NET alive tip={} hits={n_hit}",
@@ -1236,6 +1327,7 @@
         // ordering verifies through). ok=false rejections sign through the
         // zeroed-slot branch: a lying rejection is attributable to this key.
         while let Ok((vseed, vnonce, vheight, vminer, back)) = job_rx.try_recv() {
+            pending_verify_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             // re-probe the stop file at EVERY job boundary — the queue
             // drains serially (one full forward per job) and the loop-bottom
             // probe is unreachable while it runs; without this a busy verify
@@ -1376,6 +1468,7 @@
             // main loop past the heartbeat interval (each job is a full
             // forward) and the log mtime went stale mid-drain — the exact
             // frozen-mtime false-alarm face the heartbeat was built to kill
+            wedge_beat();
             if t_alive.elapsed().as_secs() >= alive_secs {
                 println!("M8NET alive (verify drain) tip={} hits={n_hit}",
                     tip.as_ref().map(|(th, _)| *th).unwrap_or(0));
@@ -1575,6 +1668,13 @@
                 // a settlement naming OUR tx proves it mined: that forward
                 // no longer occupies the node nonce
                 fwd_unmined.retain(|(h, t, _)| !(*h == pd_h && t == tx));
+                // terminal-state gate: the pool paid this round — the height
+                // is resolved and never re-enters the forwarder, even after
+                // a restart (the journal carries the face; the h=535 orphan
+                // re-forward of 2026-12-14 was a restart without it)
+                if pd_h != 0 {
+                    fwd_resolved.insert(pd_h);
+                }
                 eprintln!(
                     "M8NET pool paid h={}: {} atoms (tx {}..) — settlement receipt landed",
                     pd["height"].as_u64().unwrap_or(0),
@@ -1778,6 +1878,7 @@
             }
             // same drain-interior liveness face as the verify drain (a
             // spotcheck recompute is a full forward too)
+            wedge_beat();
             if t_alive.elapsed().as_secs() >= alive_secs {
                 println!("M8NET alive (spotcheck drain) tip={} hits={n_hit}",
                     tip.as_ref().map(|(th, _)| *th).unwrap_or(0));
@@ -2329,6 +2430,19 @@
         // rejects txs that cannot pay the base charge (fee < base_fee ×
         // weight).
         let tpl_seals = seal_queue.first().map(|c| c.0.clone()).unwrap_or_default();
+        // Verify yields: a judgment queued behind a mining unit waits the
+        // whole unit (~460s on a loaded 3060) and then recomputes UNDER the
+        // next unit's GPU load (~500s measured vs ~230s solo) — the pair
+        // blew every verify budget line and drove the 27-minute UNSIGNED
+        // stall of 2026-12-14. Before fetching a template, hand the round
+        // back to the loop top while verify work is pending: the drain runs
+        // it on an idle GPU and the next loop mines. Bounded above by the
+        // queue cap (16) — a hostile verify flood cannot pin the miner
+        // forever, and the node's own judgment cadence is per accepted
+        // block.
+        if pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            continue;
+        }
         let tpl_req = serde_json::json!({"template": {"miner": hexs(&miner_addr),
             "seals": tpl_seals}});
         let got_tpl: Result<TemplateOffer, String> = (|| {
