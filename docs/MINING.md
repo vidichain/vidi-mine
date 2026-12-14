@@ -242,6 +242,17 @@ OS entropy and ACL-hardened at birth. It is the key the coinbase pays.
   project will never ask for it. `*.key` is git-ignored, but git is not a
   backup.
 
+## 6.5 Forward verification and chain stalls
+
+The pool counts a forward as paid only when the chain index shows the
+transfer inside a block. While the chain is stalled no such block exists,
+so forward reports stay `unverified` and the miner parks them: it does not
+strike the account, does not re-send a second forward for the same round,
+and each parked transfer resolves on the first block after the chain moves.
+A transfer that has landed but is not yet indexed prints the same line with
+`benign in-flight` and re-checks on the next sweep. Five consecutive
+refusals stop the forwarder for the session; a fresh pool session re-arms it.
+
 ## 7. Stop it properly
 
 Touch the stop sentinel and let the current unit finish:
