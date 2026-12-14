@@ -4,10 +4,10 @@
     // Judge-loop semantics = the cloned segment above, verbatim (sampler/consume/draws_bytes/
     // chacha20_block/embed_x0/q16/gemm/layer loop); only the domain-string substitutions below
     // apply (annotated case by case):
-    //   pow_seed:      b"norma/pow/seed/v1" -> b"vidi/test/v0/pow/seed/v1" (pow_seed_test_net)
-    //   draws domain:  b"norma/draws/v1"    -> b"vidi/test/v0/draws/v1"   (call sites)
-    //   fx prefix:     b"norma/fx/v1|"      -> b"vidi/test/v0/fx/v1|"     (logits/pow, two places)
-    //   pow tag:       b"norma/pow/v1|"     -> b"vidi/test/v0/pow/v1|"    (tag assembly site)
+    //   pow_seed:      b"norma/pow/seed/v1" -> b"vidi/mainnet/v0/pow/seed/v1" (pow_seed_test_net)
+    //   draws domain:  b"norma/draws/v1"    -> b"vidi/mainnet/v0/draws/v1"   (call sites)
+    //   fx prefix:     b"norma/fx/v1|"      -> b"vidi/mainnet/v0/fx/v1|"     (logits/pow, two places)
+    //   pow tag:       b"norma/pow/v1|"     -> b"vidi/mainnet/v0/pow/v1|"    (tag assembly site)
     // Prompt generation = pow2-pcg64::prompt_from_seed (G1 gate 110/110 bit-exact; PCG64 ported to Rust).
     // =========================================================================
     use std::io::Write as _;
@@ -19,13 +19,13 @@
     let _ = (&n_man, &target_bits, &height_v, &miner_b, &tx_root_b, &trace);
 
     /// [Domain-string substitution note] mine_8b.rs:1230 `pow_seed` wrapped in its testnet form:
-    /// domain string b"norma/pow/seed/v1" -> b"vidi/test/v0/pow/seed/v1", everything else verbatim.
+    /// domain string b"norma/pow/seed/v1" -> b"vidi/mainnet/v0/pow/seed/v1", everything else verbatim.
     /// Kept for the generator's clone-integrity probe (the substituted domain string lives here);
     /// v0.3 block seeds derive through tnet-core's pow_seed_v03 (envelope binding) instead.
     #[allow(dead_code)]
     fn pow_seed_test_net(prev: &[u8], miner: &[u8], nonce: u64, height: u64) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"vidi/test/v0/pow/seed/v1");
+        h.update(b"vidi/mainnet/v0/pow/seed/v1");
         h.update(prev);
         h.update(miner);
         h.update(nonce.to_le_bytes());
@@ -1050,7 +1050,7 @@
     };
 
     // ---- mining main loop
-    let dom_draws: &[u8] = b"vidi/test/v0/draws/v1"; // [domain-string substitution note] norma/draws/v1 -> test
+    let dom_draws: &[u8] = b"vidi/mainnet/v0/draws/v1"; // [domain-string substitution note] norma/draws/v1 -> test
     let mut tip: Option<(u64, String)> = None; // (height, tip-hash hex — the v0.3 tip face)
     let mut nonce: u64 = {
         let t = std::time::SystemTime::now()
@@ -1351,10 +1351,10 @@
                 };
                 let dr = draws_bytes(&vseed, 4, dom_draws);
                 let (toks, ld) = forward_unit(&vseed, &dr, prompt)?;
-                let tag = format!("vidi/test/v0/pow/v1|{ld}"); // [domain-string substitution note]
+                let tag = format!("vidi/mainnet/v0/pow/v1|{ld}"); // [domain-string substitution note]
                 let pd = {
                     let mut hh = Sha256::new();
-                    hh.update(b"vidi/test/v0/fx/v1|"); // [domain-string substitution note]
+                    hh.update(b"vidi/mainnet/v0/fx/v1|"); // [domain-string substitution note]
                     hh.update(tag.as_bytes());
                     hh.update(b"|int64|(4,)|");
                     for t in &toks {
@@ -1841,10 +1841,10 @@
                 let prompt = pow2_pcg64::prompt_from_seed(&seed_a, 151936, 384);
                 let dr = draws_bytes(&seed_a, 4, dom_draws);
                 let (toks, ld) = forward_unit(&seed_a, &dr, prompt)?;
-                let tag = format!("vidi/test/v0/pow/v1|{ld}"); // [domain-string substitution note]
+                let tag = format!("vidi/mainnet/v0/pow/v1|{ld}"); // [domain-string substitution note]
                 let pd = {
                     let mut hh = Sha256::new();
-                    hh.update(b"vidi/test/v0/fx/v1|"); // [domain-string substitution note]
+                    hh.update(b"vidi/mainnet/v0/fx/v1|"); // [domain-string substitution note]
                     hh.update(tag.as_bytes());
                     hh.update(b"|int64|(4,)|");
                     for t in &toks {
@@ -2900,8 +2900,8 @@
         // pow_digest (fx face; the same domains the node's cheap layer recomputes)
         let pd_hex: String = {
             let mut hh = Sha256::new();
-            hh.update(b"vidi/test/v0/fx/v1|"); // [domain-string substitution note] same fx face as forward_unit
-            hh.update(format!("vidi/test/v0/pow/v1|{logits_digest}").as_bytes());
+            hh.update(b"vidi/mainnet/v0/fx/v1|"); // [domain-string substitution note] same fx face as forward_unit
+            hh.update(format!("vidi/mainnet/v0/pow/v1|{logits_digest}").as_bytes());
             hh.update(b"|");
             hh.update(b"int64");
             hh.update(b"|");
@@ -3609,7 +3609,7 @@ fn node_tls_face() -> &'static Option<std::sync::Arc<rustls::ClientConfig>> {
             .collect();
         // Q1 three-state lives in the transport module (client_face) — the
         // miner reuses it verbatim rather than re-deciding locally.
-        let face = tls::client_face(&pins, "vidi/test");
+        let face = tls::client_face(&pins, tnet_core::keys::NETWORK);
         match face {
             Ok(f) => {
                 if pins.is_empty() {

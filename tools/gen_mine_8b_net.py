@@ -470,7 +470,7 @@ def main() -> None:
     # source in the tree for the next cargo build to consume.
     for probe in ["fn rne_f64", "fn pow_seed(", "fn chacha20_block(", "fn draws_bytes(",
                   "fn smp1_rne_shift", "fn sampler(", "fn consume(", "embed_x0 = |",
-                  "vidi/test/v0/pow/seed/v1", "vidi/test/v0/draws/v1", "vidi/test/v0/fx/v1|"]:
+                  "vidi/mainnet/v0/pow/seed/v1", "vidi/mainnet/v0/draws/v1", "vidi/mainnet/v0/fx/v1|"]:
         assert probe in out, f"clone integrity: {probe} missing"
     # frozen norma domain strings must not appear in the new network-loop segment
     tail_pos = out.find("Network loop (mine_8b_net new segment")
