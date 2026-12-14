@@ -3313,10 +3313,10 @@ fn main() {
         != 0
     {
         match rebuild_mined_from_chain(&node_rpc, &miner_addr, &mut mined) {
-            Ok((known_missing, corrected, pruned)) => {
-                if known_missing + corrected + pruned > 0 {
+            Ok((known_missing, corrected, pruned, collapsed)) => {
+                if known_missing + corrected + pruned + collapsed > 0 {
                     println!(
-                        "M8NET seal memory rebuild: +{known_missing} from chain (already-sealed history: excluded from the seal workset), {corrected} corrected, {pruned} ghost(s) pruned; {} workset entries",
+                        "M8NET seal memory rebuild: +{known_missing} from chain (already-sealed history: excluded from the seal workset), {corrected} corrected, {pruned} ghost(s) pruned, {collapsed} duplicate-height entry(ies) collapsed; {} workset entries",
                         mined.len()
                     );
                     rewrite_mined_log(&mined_log_path, &mined);
@@ -3429,7 +3429,7 @@ fn main() {
                         // block carried seals (covered entries leave the set
                         // BEFORE the next seal is built — re-sealing a covered
                         // range is a DoubleSeal slash).
-                        mined.push((*ph, bh.clone()));
+                        record_mined(&mut mined, *ph, &bh);
                         append_mined_log(&mined_log_path, *ph, &bh);
                         // S2-b §4: the accepted block opens the forwarding
                         // obligation (settle pools, committed hello only —
@@ -3473,7 +3473,7 @@ fn main() {
                                 "M8NET HIT h={ph} (recovered: hitr said {err_text:?} but tip == our hash) nonce={pnonce} unit_ms={punit_ms:.0} hash={}.. toks={ptoks:?}",
                                 &pbh[..16.min(pbh.len())]
                             );
-                            mined.push((*ph, pbh.clone()));
+                            record_mined(&mut mined, *ph, pbh);
                             append_mined_log(&mined_log_path, *ph, pbh);
                             // S2-b §4: same obligation hook on the recovered
                             // landing (hitr said stale but the chain has our
@@ -3913,7 +3913,7 @@ fn main() {
                         if ok { " ack" } else { " tip-reconciled" },
                         &pbh2[..16.min(pbh2.len())]
                     );
-                    mined.push((ph2, pbh2.clone()));
+                    record_mined(&mut mined, ph2, &pbh2);
                     append_mined_log(&mined_log_path, ph2, &pbh2);
                     if let Some((_, qf, ql)) = seal_queue.first().cloned() {
                         mined.retain(|(mh, _)| *mh > ql);
@@ -3956,7 +3956,7 @@ fn main() {
                                     "M8NET HIT h={ph2} (direct resubmit) nonce={pnonce2} unit_ms={punit2:.0} hash={}..",
                                     &pbh2[..16.min(pbh2.len())]
                                 );
-                                mined.push((ph2, pbh2.clone()));
+                                record_mined(&mut mined, ph2, &pbh2);
                                 append_mined_log(&mined_log_path, ph2, &pbh2);
                                 if let Some((_, qf, ql)) = seal_queue.first().cloned() {
                                     mined.retain(|(mh, _)| *mh > ql);
@@ -6626,6 +6626,16 @@ fn seal_precise(
                     .count(),
                 merged.len()
             );
+            // Invariant right before the build: the rebuilt candidate set
+            // is height-unique and its leaf count equals the chain's own
+            // count for the exact range. A mismatch fails loud (the miner
+            // exits; the boot reconcile dedupes) rather than reaching the
+            // node's count gate and bisecting into drops.
+            let chain_n = pairs.iter().filter(|(h, _)| *h >= qf && *h <= ql).count();
+            if let Err(e) = seal_workset_invariant(&merged, qf, ql, Some(chain_n)) {
+                eprintln!("M8NET FATAL: {e}");
+                std::process::exit(9);
+            }
             let (hexes, ql) = build_seal_hex_range(
                 &merged,
                 miner_addr,
@@ -6639,6 +6649,44 @@ fn seal_precise(
     }
 }
 
+/// The pre-build invariant for one seal range: the candidate heights in
+/// [first..=last] are strictly unique, and when the chain face was
+/// reachable (`chain_count = Some(n)`) the leaf count equals the chain's
+/// own count for that range. A violation means the seal would claim a
+/// count the node is certain to refuse ("seal count mismatch" — the old
+/// silent refusal path bisected and dropped the esccrow: h=651..656,
+/// 2026-12-14). Returns the leaf count.
+fn seal_workset_invariant(
+    workset: &[(u64, String)],
+    first: u64,
+    last: u64,
+    chain_count: Option<usize>,
+) -> Result<usize, String> {
+    let mut seen: Vec<u64> = Vec::new();
+    for (h, _) in workset {
+        if *h < first || *h > last {
+            continue;
+        }
+        if let Some(prev) = seen.last() {
+            if *h <= *prev {
+                return Err(format!(
+                    "seal workset invariant: heights in [{first}..={last}] are not strictly unique (saw h={h} after h={prev}) — a duplicate leaf would claim two blocks for one chain block"
+                ));
+            }
+        }
+        seen.push(*h);
+    }
+    if let Some(n) = chain_count {
+        if seen.len() != n {
+            return Err(format!(
+                "seal workset invariant: {} leaf(ves) in [{first}..={last}] vs chain-confirmed count {n} — the node's count gate would refuse this seal",
+                seen.len()
+            ));
+        }
+    }
+    Ok(seen.len())
+}
+
 fn build_seal_hex_range(
     mined: &[(u64, String)],
     miner_addr: &[u8; 33],
@@ -6650,6 +6698,11 @@ fn build_seal_hex_range(
     if mined.is_empty() {
         return Err("no mined blocks".into());
     }
+    // Invariant right before the build: strictly unique heights in the
+    // range (and, when the chain face was reachable, the count matches it).
+    // A trip is a seal the node is certain to refuse; fail loud here
+    // instead of letting the refusal path silently bisect into drops.
+    seal_workset_invariant(mined, first, last, None)?;
     let last = mined.last().unwrap().0.min(last);
     let mut leaves = Vec::new();
     let mut actual_last = last;
@@ -6761,18 +6814,20 @@ fn merge_chain_pairs(
 /// reconciles `mined` with the chain's word: cache hash mismatches are
 /// corrected to the chain; cache-missing heights are counted (excluded)
 /// but never inserted (see merge_chain_pairs — DoubleSeal fix). Returns
-/// (known_missing, corrected, pruned).
+/// (known_missing, corrected, pruned, collapsed).
 /// P1: after the merge, cache entries at heights the chain does NOT
 /// confirm as mined by us are pruned as duplicate-era ghosts — unlanded
 /// candidates the pre-832906d pool answered ok:true to. Pruning is the
 /// under-count direction (an honest under-count only forgoes escrow that
 /// burns recoverably after the window; an over-count poisons seals — the
 /// 2026-11-18 doctrine, same fail-closed side).
+/// P2 (2026-12-14): after the prune, duplicate heights collapse to ONE
+/// entry (see dedupe_mined_heights) — the single canonical dedupe point.
 fn rebuild_mined_from_chain(
     node_rpc: &str,
     miner_addr: &[u8; 33],
     mined: &mut Vec<(u64, String)>,
-) -> Result<(usize, usize, usize), String> {
+) -> Result<(usize, usize, usize, usize), String> {
     let q = |msg: &str| -> Result<serde_json::Value, String> {
         use std::io::Write as _;
         let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
@@ -6840,7 +6895,69 @@ fn rebuild_mined_from_chain(
             "M8NET seal memory reconcile: pruned {pruned} ghost entry(ies)              (chain-unconfirmed heights — duplicate-era candidates)"
         );
     }
-    Ok((excluded, corrected, pruned))
+    // P2: one entry per height. A double-hit-era jsonl can hold two
+    // candidates for the same height (two relay acks, one landed: 651x2..
+    // 654x2 + 655 on the 2026-12-14 4090 jsonl). A duplicate leaf makes the
+    // seal claim two blocks for one chain block, the node refuses it with
+    // "seal count mismatch", and the old silent bisect path then dropped
+    // every entry (h=651..656 escrow lost). Chain-confirmed hash wins.
+    // This runs on every reconcile, not only at load, so it stays the one
+    // canonical dedupe point even if a double-hit is recorded mid-session.
+    let collapsed = dedupe_mined_heights(mined, &confirmed);
+    if collapsed > 0 {
+        eprintln!(
+            "M8NET seal memory reconcile: collapsed {collapsed} duplicate-height entry(ies) to one per height (chain-confirmed hash kept)"
+        );
+    }
+    Ok((excluded, corrected, pruned, collapsed))
+}
+
+/// Record a mined block in the seal workset: one entry per height. An ack
+/// for a height already recorded (a double-hit relay race: two candidates,
+/// one landed) must not duplicate the leaf — the seal count would claim two
+/// blocks for one chain block. The first record stands; the chain face
+/// corrects its hash at the next reconcile / seal_precise rebuild.
+fn record_mined(mined: &mut Vec<(u64, String)>, h: u64, hash: &str) {
+    if let Some(e) = mined.iter_mut().find(|(mh, _)| *mh == h) {
+        if e.1 != hash {
+            eprintln!(
+                "M8NET seal memory: duplicate height h={h} (second candidate) not recorded — one entry per height"
+            );
+        } else {
+            eprintln!(
+                "M8NET seal memory: h={h} already recorded (repeat ack) — not recorded again"
+            );
+        }
+        return;
+    }
+    mined.push((h, hash.to_string()));
+}
+
+/// Collapse duplicate heights in the seal workset to ONE entry per height.
+/// A duplicate-height workset (two candidates recorded for the same height
+/// during the 180s re-relay era; one landed) would put two leaves in one
+/// seal — the node's count gate then sees claimed > chain (2026-12-14:
+/// "claimed 10 but chain shows 5", the old bisect path dropped h=651..656).
+/// The chain-confirmed hash wins where the map has the height; otherwise
+/// the FIRST occurrence in file order is kept (`sort_by_key` is stable and
+/// `mined` is already sorted by height when this runs). `mined` holds only
+/// chain-confirmed heights (the prune pass runs before this). Returns the
+/// number of entries collapsed.
+fn dedupe_mined_heights(
+    mined: &mut Vec<(u64, String)>,
+    confirmed: &std::collections::HashMap<u64, String>,
+) -> usize {
+    let before = mined.len();
+    let mut out: Vec<(u64, String)> = Vec::with_capacity(mined.len());
+    for (h, hash) in mined.drain(..) {
+        if out.last().map(|(lh, _)| *lh == h).unwrap_or(false) {
+            continue;
+        }
+        let hash = confirmed.get(&h).cloned().unwrap_or(hash);
+        out.push((h, hash));
+    }
+    *mined = out;
+    before - mined.len()
 }
 
 fn hexb_v(s: &str) -> Result<Vec<u8>, String> {
@@ -6911,6 +7028,111 @@ mod seal_memory_tests {
         merge_chain_pairs(&mut mined, &pairs, &mut corrected, &mut excluded).unwrap();
         assert_eq!(mined.first().unwrap().0, 10, "oldest seal candidate must be a tracked entry");
         assert_eq!(excluded, 2);
+    }
+
+    /// 2026-12-14 regression (the 4090 h=651..656 escrow loss): a workset
+    /// holding two candidates for one height (the double-hit era jsonl)
+    /// collapses to ONE entry per height, carrying the hash the chain
+    /// confirms. The already-clean workset is unchanged (zero collapsed).
+    #[test]
+    fn duplicate_heights_collapse_to_one_entry_with_the_chain_hash() {
+        let mut mined = vec![
+            (10u64, hex64(0xaa)),
+            (10u64, hex64(0xbb)),
+            (12u64, hex64(0xcc)),
+            (13u64, hex64(0xdd)),
+            (13u64, hex64(0xee)),
+        ];
+        let mut confirmed = std::collections::HashMap::new();
+        confirmed.insert(10u64, hex64(0x0a));
+        confirmed.insert(12u64, hex64(0xcc));
+        confirmed.insert(13u64, hex64(0x0d));
+        let collapsed = dedupe_mined_heights(&mut mined, &confirmed);
+        assert_eq!(collapsed, 2, "two duplicate entries collapsed");
+        assert_eq!(
+            mined,
+            vec![(10u64, hex64(0x0a)), (12u64, hex64(0xcc)), (13u64, hex64(0x0d))],
+            "one entry per height; the chain-confirmed hash wins"
+        );
+        // the already-clean case is unchanged
+        let mut clean = vec![
+            (10u64, hex64(0x0a)),
+            (12u64, hex64(0xcc)),
+            (13u64, hex64(0x0d)),
+        ];
+        assert_eq!(dedupe_mined_heights(&mut clean, &confirmed), 0);
+        assert_eq!(clean.len(), 3);
+    }
+
+    /// Without a chain-confirmed hash (a height the chain does not confirm
+    /// is pruned before this runs, so this is the defensive spelling), the
+    /// first occurrence in file order is the one kept.
+    #[test]
+    fn duplicate_height_without_chain_hash_keeps_the_first_file_order_entry() {
+        let mut mined = vec![(10u64, hex64(0xaa)), (10u64, hex64(0xbb))];
+        let confirmed = std::collections::HashMap::new();
+        assert_eq!(dedupe_mined_heights(&mut mined, &confirmed), 1);
+        assert_eq!(
+            mined,
+            vec![(10u64, hex64(0xaa))],
+            "first occurrence in file order kept"
+        );
+    }
+
+    /// The pre-build invariant: a duplicate height in the range fails the
+    /// check (the seal would claim two blocks for one chain block), and the
+    /// chain-confirmed count is enforced when given.
+    #[test]
+    fn seal_workset_invariant_refuses_a_duplicate_height_and_a_count_mismatch() {
+        let dup = vec![(10u64, hex64(0xaa)), (10u64, hex64(0xbb))];
+        let err = seal_workset_invariant(&dup, 10, 10, None).unwrap_err();
+        assert!(err.contains("not strictly unique"), "{err}");
+        let clean = vec![(10u64, hex64(0xaa)), (11u64, hex64(0xbb))];
+        assert_eq!(seal_workset_invariant(&clean, 10, 11, None).unwrap(), 2);
+        assert_eq!(seal_workset_invariant(&clean, 10, 11, Some(2)).unwrap(), 2);
+        // leaves vs the chain's own count: 2 leaves, chain says 3 -> fail
+        let err = seal_workset_invariant(&clean, 10, 11, Some(3)).unwrap_err();
+        assert!(err.contains("chain-confirmed count 3"), "{err}");
+    }
+
+    /// The build itself refuses a duplicate-height workset loudly (the
+    /// guard sits at the top of build_seal_hex_range, so every path that
+    /// builds a seal — trigger, chain-face rebuild, bisect — is covered).
+    #[test]
+    fn build_seal_refuses_a_duplicate_height_workset() {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x5Au8; 32]);
+        let addr = tnet_core::v03::addr_bytes_of_pk(&pk);
+        let dup = vec![(10u64, hex64(0xaa)), (10u64, hex64(0xbb))];
+        let err = build_seal_hex_range(&dup, &addr, &sk, &pk, 10, 10).unwrap_err();
+        assert!(err.contains("not strictly unique"), "{err}");
+        let clean = vec![(10u64, hex64(0xaa))];
+        let (hexes, last) = build_seal_hex_range(&clean, &addr, &sk, &pk, 10, 10).unwrap();
+        assert_eq!(hexes.len(), 1);
+        assert_eq!(last, 10);
+    }
+
+    /// merge_seal_candidates rebuilds from the chain pairs: a workset that
+    /// carries duplicate heights collapses to the chain face, so the leaves
+    /// the builder takes equal the chain's own count in the range.
+    #[test]
+    fn merged_chain_face_carries_the_chain_count_not_the_duplicate_workset_count() {
+        let workset = vec![
+            (10u64, hex64(0xaa)),
+            (10u64, hex64(0xbb)),
+            (11u64, hex64(0xcc)),
+        ];
+        let pairs = vec![(10u64, hex64(0xaa)), (11u64, hex64(0xcc))];
+        match merge_seal_candidates(&workset, &pairs, &[], 10, 11) {
+            SealMerge::Rebuilt(merged) => {
+                assert_eq!(merged, pairs);
+                assert_eq!(
+                    seal_workset_invariant(&merged, 10, 11, Some(pairs.len())).unwrap(),
+                    2,
+                    "leaves == chain-confirmed count"
+                );
+            }
+            other => panic!("expected Rebuilt, got {other:?}"),
+        }
     }
 }
 
