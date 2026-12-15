@@ -9,8 +9,7 @@ of hidden.
 
 ## 0. Status before you start
 
-- **Genesis: 2026-12-17 12:00 UTC.** The network you can join today is the
-  testnet; the mainnet opens at genesis.
+- **Genesis: 2026-12-17 12:00 UTC.** The network is the mainnet.
 - **The weight pack is not in git and is not in the installer.** It is a
   release artifact of tens of gigabytes, distributed and verified by
   [`vidi-models`](https://github.com/vidichain/vidi-models). The pack
