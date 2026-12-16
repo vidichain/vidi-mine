@@ -9,7 +9,8 @@ of hidden.
 
 ## 0. Status before you start
 
-- **Genesis: 2026-12-17 12:00 UTC.** The network is the mainnet.
+- **Genesis: 2026-12-17 12:00 UTC.** The network you can join today is the
+  testnet; the mainnet opens at genesis.
 - **The weight pack is not in git and is not in the installer.** It is a
   release artifact of tens of gigabytes, distributed and verified by
   [`vidi-models`](https://github.com/vidichain/vidi-models). The pack
@@ -157,8 +158,8 @@ defaults will not connect. Set one address on both sides:
 
 ```sh
 export TN_NODE_RPC=127.0.0.1:9211      # your own node
-# or the public relay node:
-export TN_NODE_RPC=relay.vidichain.com:9211
+# or a public testnet node:
+export TN_NODE_RPC=seed0.vidichain.com:9211
 ```
 
 The public node is plaintext on the testnet. If you dial a TLS face, set
@@ -189,7 +190,7 @@ minimum set:
 # Linux / macOS shell
 export TN_PACK_DIR=/data/vidi/pack-8b-int8
 export TN_U4DIR=/data/vidi/u4-mining
-export TN_NODE_RPC=relay.vidichain.com:9211
+export TN_NODE_RPC=seed0.vidichain.com:9211
 export TN_POOL_ADDR=pool.vidichain.com:9131      # omit for solo
 ./mine_8b_net --backend cuda
 ```
@@ -198,7 +199,7 @@ export TN_POOL_ADDR=pool.vidichain.com:9131      # omit for solo
 # Windows PowerShell
 $env:TN_PACK_DIR = "D:\vidi\pack-8b-int8"
 $env:TN_U4DIR    = "D:\vidi\u4-mining"
-$env:TN_NODE_RPC = "relay.vidichain.com:9211"
+$env:TN_NODE_RPC = "seed0.vidichain.com:9211"
 $env:TN_POOL_ADDR = "pool.vidichain.com:9131"   # omit for solo
 & "C:\Program Files\vidi-mine\mine_8b_net.exe" --backend cuda
 ```
@@ -278,8 +279,6 @@ Exit codes are the fastest diagnosis:
 | `3` | CUDA KAT / load failure (explicit `cuda` never falls back) |
 | `4` | key / ACL problem |
 | `5`–`7` | encode / wire-face / seal-build failure |
-| `8` | internal watchdog exit — the main-thread heartbeat went silent past `M8NET_WATCHDOG_SECS` (default 900); the process exits so an external keeper can relaunch it clean |
-| `9` | seal-workset invariant FATAL (duplicate mined heights in the ledger) — reconcile before restarting |
 
 | symptom | likely cause | fix |
 |---|---|---|

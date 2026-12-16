@@ -3410,7 +3410,25 @@ fn main() {
                         .map(|o| o["ok"].as_bool().unwrap_or(false))
                         .unwrap_or(false);
                     if ok {
-                        let bh = answer.as_ref().unwrap()["hitr"]["hash"].as_str().unwrap_or("?").to_string();
+                        let hitr = &answer.as_ref().unwrap()["hitr"];
+                        let bh_raw = hitr["hash"].as_str().unwrap_or("").to_string();
+                        let forwarded = hitr["forwarded"].as_bool().unwrap_or(false);
+                        // Wire-equality gate (ordering face): the ordering node
+                        // echoes the accepted hash. A follower answers ok:true
+                        // with only "forwarded":true — no hash echo rides the
+                        // forwarded ack (same additive shape as the pool-relay
+                        // ack). A hash-less forwarded ack is not a wire-face
+                        // mismatch: record with the local hash and reconcile
+                        // against the chain tip like the pool-ack face. A
+                        // present-but-different hash stays FATAL.
+                        let forwarded_ack = bh_raw.is_empty() && forwarded;
+                        let bh = if forwarded_ack {
+                            pbh.clone()
+                        } else if bh_raw.is_empty() {
+                            "?".to_string()
+                        } else {
+                            bh_raw
+                        };
                         // gate: the node's hash must equal the hash of what we built
                         if bh != *pbh {
                             eprintln!(
@@ -3421,7 +3439,8 @@ fn main() {
                             std::process::exit(6);
                         }
                         println!(
-                            "M8NET HIT h={ph} nonce={pnonce} unit_ms={punit_ms:.0} hash={}.. toks={ptoks:?}",
+                            "M8NET HIT h={ph}{} nonce={pnonce} unit_ms={punit_ms:.0} hash={}.. toks={ptoks:?}",
+                            if forwarded_ack { " (forwarded ack)" } else { "" },
                             &bh[..16.min(bh.len())]
                         );
                         // C3/C4 bookkeeping: persist the mined block as a seal
@@ -3925,29 +3944,7 @@ fn main() {
                         );
                     }
                     let fwd_h = ph2;
-                    // Forward duty gate (genesis rehearsal F-R6 guardrail,
-                    // 2026-12-15): a committed miner must fund a round only
-                    // when a round actually opened for this height. The pool's
-                    // bootstrap arm now answers ok:true with the additive
-                    // `round_opened:false` (the block landed and is recorded,
-                    // but no round exists — a forward here would send real
-                    // money to the pool wallet with no obligation to settle
-                    // it back). Legacy acks carry `"round":<n>` exactly when
-                    // a round opened; a tip-reconciled hit (no ack at all)
-                    // keeps the legacy duty push, since an opened-but-unacked
-                    // round must still be funded or it goes delinquent.
-                    let round_opened = ack
-                        .as_ref()
-                        .map(|a| {
-                            if a["round_opened"].is_boolean() {
-                                a["round_opened"].as_bool().unwrap_or(true)
-                            } else {
-                                a["round"].is_u64()
-                            }
-                        })
-                        .unwrap_or(true);
-                    if round_opened
-                        && pool.as_ref().map(|pl| pl.committed).unwrap_or(false)
+                    if pool.as_ref().map(|pl| pl.committed).unwrap_or(false)
                         && !pending_fwd.contains(&fwd_h)
                     {
                         pending_fwd.push(fwd_h);
