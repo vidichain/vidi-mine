@@ -3413,31 +3413,21 @@ fn main() {
                         let hitr = &answer.as_ref().unwrap()["hitr"];
                         let bh_raw = hitr["hash"].as_str().unwrap_or("").to_string();
                         let forwarded = hitr["forwarded"].as_bool().unwrap_or(false);
-                        // Wire-equality gate (ordering face): the ordering node
-                        // echoes the accepted hash. A follower answers ok:true
-                        // with only "forwarded":true — no hash echo rides the
-                        // forwarded ack (same additive shape as the pool-relay
-                        // ack). A hash-less forwarded ack is not a wire-face
-                        // mismatch: record with the local hash and reconcile
-                        // against the chain tip like the pool-ack face. A
-                        // present-but-different hash stays FATAL.
-                        let forwarded_ack = bh_raw.is_empty() && forwarded;
-                        let bh = if forwarded_ack {
-                            pbh.clone()
-                        } else if bh_raw.is_empty() {
-                            "?".to_string()
-                        } else {
-                            bh_raw
+                        // Wire-equality gate: the ordering node echoes the
+                        // accepted hash; a hash-less forwarded ack records
+                        // with the local hash and reconciles against the
+                        // tip like the pool-ack face. See hitr_gate.
+                        let (bh, forwarded_ack) = match hitr_gate(&bh_raw, forwarded, pbh) {
+                            Ok(v) => v,
+                            Err(()) => {
+                                eprintln!(
+                                    "M8NET FATAL: node hash {}.. != local hash {}.. (wire-face mismatch); stopping",
+                                    if bh_raw.is_empty() { "?" } else { &bh_raw[..16.min(bh_raw.len())] },
+                                    &pbh[..16]
+                                );
+                                std::process::exit(6);
+                            }
                         };
-                        // gate: the node's hash must equal the hash of what we built
-                        if bh != *pbh {
-                            eprintln!(
-                                "M8NET FATAL: node hash {}.. != local hash {}.. (wire-face mismatch); stopping",
-                                &bh[..16.min(bh.len())],
-                                &pbh[..16]
-                            );
-                            std::process::exit(6);
-                        }
                         println!(
                             "M8NET HIT h={ph}{} nonce={pnonce} unit_ms={punit_ms:.0} hash={}.. toks={ptoks:?}",
                             if forwarded_ack { " (forwarded ack)" } else { "" },
@@ -5300,6 +5290,27 @@ fn main() {
 }
 
 // ---- network-loop helpers (new; not part of the cloned segment)
+/// The hitr wire-equality gate: `Ok((bh, forwarded_ack))` with the hash to
+/// record — the echoed hash, or the local hash for a hash-less forwarded
+/// ack (a follower answers ok:true with only "forwarded":true, the same
+/// additive shape as the pool-relay ack) — or `Err(())` for a wire-face
+/// mismatch (FATAL): a present-but-different hash is corruption on any
+/// face, and a hash-less ack without the forwarded flag is an unknown face.
+fn hitr_gate(bh_raw: &str, forwarded: bool, pbh: &str) -> Result<(String, bool), ()> {
+    let forwarded_ack = bh_raw.is_empty() && forwarded;
+    let bh = if forwarded_ack {
+        pbh.to_string()
+    } else if bh_raw.is_empty() {
+        "?".to_string()
+    } else {
+        bh_raw.to_string()
+    };
+    if bh != pbh {
+        return Err(());
+    }
+    Ok((bh, forwarded_ack))
+}
+
 /// STOP-file probe (): one helper so every starvation-prone drain and
 /// wait path probes the SAME file the SAME way. The control plane
 /// (restart-a4/watchdog) signals only through this file; drains that can hold
@@ -7808,5 +7819,40 @@ mod node_dial_tls_tests {
         peer.join().expect("tls: server thread");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hitr_gate_tests {
+    use super::hitr_gate;
+
+    #[test]
+    fn hashless_forwarded_ack_takes_the_local_hash() {
+        // a follower's forwarded ack (old node face): ok:true, no hash —
+        // the hit records with the local hash and reconciles at the tip
+        let (bh, ack) = hitr_gate("", true, "abcd1234").expect("forwarded ack must pass");
+        assert_eq!(bh, "abcd1234");
+        assert!(ack, "hashless forwarded ack is flagged for the log marker");
+    }
+
+    #[test]
+    fn echoed_hash_must_match_the_local_hash() {
+        let (bh, ack) = hitr_gate("abcd1234", false, "abcd1234").expect("matching echo passes");
+        assert_eq!(bh, "abcd1234");
+        assert!(!ack);
+    }
+
+    #[test]
+    fn present_but_different_hash_is_fatal_on_any_face() {
+        assert!(hitr_gate("deadbeef", false, "abcd1234").is_err());
+        assert!(
+            hitr_gate("deadbeef", true, "abcd1234").is_err(),
+            "a wrong hash is corruption even on the forwarded face"
+        );
+    }
+
+    #[test]
+    fn hashless_without_forwarded_is_an_unknown_face_fatal() {
+        assert!(hitr_gate("", false, "abcd1234").is_err());
     }
 }
