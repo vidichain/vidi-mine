@@ -3925,7 +3925,29 @@ fn main() {
                         );
                     }
                     let fwd_h = ph2;
-                    if pool.as_ref().map(|pl| pl.committed).unwrap_or(false)
+                    // Forward duty gate (genesis rehearsal F-R6 guardrail,
+                    // 2026-12-15): a committed miner must fund a round only
+                    // when a round actually opened for this height. The pool's
+                    // bootstrap arm now answers ok:true with the additive
+                    // `round_opened:false` (the block landed and is recorded,
+                    // but no round exists — a forward here would send real
+                    // money to the pool wallet with no obligation to settle
+                    // it back). Legacy acks carry `"round":<n>` exactly when
+                    // a round opened; a tip-reconciled hit (no ack at all)
+                    // keeps the legacy duty push, since an opened-but-unacked
+                    // round must still be funded or it goes delinquent.
+                    let round_opened = ack
+                        .as_ref()
+                        .map(|a| {
+                            if a["round_opened"].is_boolean() {
+                                a["round_opened"].as_bool().unwrap_or(true)
+                            } else {
+                                a["round"].is_u64()
+                            }
+                        })
+                        .unwrap_or(true);
+                    if round_opened
+                        && pool.as_ref().map(|pl| pl.committed).unwrap_or(false)
                         && !pending_fwd.contains(&fwd_h)
                     {
                         pending_fwd.push(fwd_h);
