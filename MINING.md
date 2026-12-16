@@ -16,7 +16,7 @@ of hidden.
   publication and the launch announcement ship together; until the
   announcement names a source, `fetch` has nothing to fetch. Do not trust
   a pack from anywhere else.
-- **Release v0.1.0 of this miner is published** with a Windows MSI, a
+- **Release v0.2.1 of this miner is published** with a Windows MSI, a
   Debian package, `SHA256SUMS.txt` and a detached GPG signature. The site's
   hash ledger at [vidichain.com/downloads.html](https://vidichain.com/downloads.html)
   is the independent check for the launch artifacts.
@@ -28,7 +28,7 @@ of hidden.
 | GPU | An NVIDIA GPU (Turing or newer) for the CUDA backend; any Vulkan-capable adapter for the WGSL reference backend — no NVIDIA driver needed for that path |
 | VRAM | 12 GB-class for the reference path; 8 GB and 4 GB cards work with the streaming knobs in §2.4 |
 | Disk | Tens of gigabytes for the pack; an SSD, because the first run reads the whole pack |
-| OS | Windows 10/11 x64; Linux amd64 with glibc >= 2.17 (the deb declares this floor — Ubuntu 18.04, Debian 10, CentOS 8 and anything newer qualify) and `libvulkan1`; an NVIDIA driver is required only when you select the CUDA backend — the driver API is resolved at runtime, so driverless machines run the WGSL path and every non-CUDA face |
+| OS | Windows 10/11 x64; Linux amd64 with glibc >= 2.43 (the floor the deb actually declares — cutting-edge 2026 distributions only; on older LTS releases build from source) and `libvulkan1`; an NVIDIA driver is required only when you select the CUDA backend — the driver API is resolved at runtime, so driverless machines run the WGSL path and every non-CUDA face |
 | Network | Outbound access to a node RPC; a pool is optional |
 | Toolchain | Only for the source build: Rust, Python 3, and `nvcc` for the CUDA feature |
 
@@ -60,9 +60,9 @@ gpg --verify SHA256SUMS.txt.sig SHA256SUMS.txt
 
 - **Windows:** run the MSI. It installs per-machine (administrator
   approval prompt) to `C:\Program Files\vidi-mine\mine_8b_net.exe`.
-- **Linux:** `sudo dpkg -i vidi-mine_0.1.0-1_amd64.deb`, then
+- **Linux:** `sudo dpkg -i vidi-mine_0.2.1-1_amd64.deb`, then
   `mine_8b_net` is on `PATH`. The package declares its floor
-  (`libc6 >= 2.17`, `libvulkan1`) and the package manager refuses older
+  (`libc6 >= 2.43`, `libvulkan1`) and the package manager refuses older
   distributions instead of letting them crash later. The CUDA driver API is
   resolved at runtime (dlopen), so the binary starts on machines without an
   NVIDIA driver; only `--backend cuda` needs one, and its absence fails as
@@ -289,7 +289,7 @@ Exit codes are the fastest diagnosis:
 | CUDA out of memory | card below the tier | `VRAM_LAYER_STREAM=1`, then `VRAM_LAYER_HOST=pread` |
 | connect refused / timeout at startup | node RPC default mismatch | set `TN_NODE_RPC` explicitly |
 | process exits 4 on first run | key file ACL / permissions | run with a writable working directory; never copy a key across users |
-| installer refused by dpkg (dependency error) | glibc < 2.17 (Linux) | upgrade the distribution or build from source |
+| installer refused by dpkg (dependency error) | glibc < 2.43 (Linux) | upgrade the distribution or build from source |
 | cuda backend exits 3 naming the driver | no NVIDIA driver installed | install a driver, or run the WGSL backend (`--backend auto` falls back on its own) |
 | pack verify fails `UNLISTED file` | stale files in the target directory | fetch into a fresh, empty directory |
 | `UNANCHORED` from verify | no external anchor supplied | get the anchor from the release note or chain status |
