@@ -12,7 +12,8 @@ of hidden.
 - **Genesis: 2026-12-17 12:00 UTC.** The network you can join today is the
   testnet; the mainnet opens at genesis.
 - **The weight pack is not in git and is not in the installer.** It is a
-  release artifact of tens of gigabytes: the 55 volume files live on the
+  release artifact of tens of gigabytes: the 60 volume files (55 weight
+  volumes plus 5 expected-tape shards) live on the
   GitHub release
   [pack-qwen3-8b-n388-v1](https://github.com/vidichain/vidi-models/releases/tag/pack-qwen3-8b-n388-v1)
   of [`vidi-models`](https://github.com/vidichain/vidi-models), and the
@@ -201,9 +202,10 @@ fingerprint on its startup line.
   [vidichain.com/start.html](https://vidichain.com/start.html), not your
   miner address — to carry a signed forwarding commitment in the hello; if
   the pool refuses it, the miner retries without it and stays on solo
-  accounting, loudly. Without `TN_POOL_WALLET` set at all, every forward
-  fails and the miner stops auto-forwarding after five attempts — on the
-  official pool it is required.
+  accounting, loudly. Without `TN_POOL_WALLET` set at all, the hello
+  carries no forwarding commitment and the forwarder stays idle for the
+  session — no funding payment is ever attempted, so nothing strikes; on
+  the official pool it is required.
 
 Pool accounting lives on [pool-net.vidichain.com](https://pool-net.vidichain.com/).
 
@@ -268,6 +270,9 @@ OS entropy and ACL-hardened at birth. It is the key the coinbase pays.
 - Back it up before the first coin exists. A lost key means lost coinbase —
   there is no recovery path.
 - `mine_8b_net --print-pk` prints the public key and the address and exits.
+  It reads an existing key file — a fresh machine has none until the first
+  full boot generates one (that needs the pack, a GPU and the node face),
+  so before that it exits 4 naming the missing file.
 - Never commit it, never paste it anywhere, never send it to anyone. The
   project will never ask for it. `*.key` is git-ignored, but git is not a
   backup.
@@ -306,10 +311,11 @@ Exit codes are the fastest diagnosis:
 | `0` | clean exit (stop sentinel honored) |
 | `1` | typed local refusal |
 | `2` | bad argument or TLS config — judged after the pack read and GPU init (seconds, not milliseconds) |
-| `3` | CUDA KAT / load failure (explicit `cuda` never falls back) |
+| `3` | CUDA KAT / load failure (explicit `cuda` never falls back), or pack digest mismatch (V3) |
 | `4` | key / ACL problem |
 | `5`–`7` | encode / wire-face / seal-build failure |
 | `8` | wedge watchdog fired: main-thread heartbeat silent past `M8NET_WATCHDOG_SECS` (default 660) |
+| `9` | seal workset invariant violation during the in-round seal trigger (stale or corrupt seal memory) |
 
 | symptom | likely cause | fix |
 |---|---|---|
@@ -319,7 +325,7 @@ Exit codes are the fastest diagnosis:
 | CUDA out of memory | card below the tier | `VRAM_LAYER_STREAM=1`, then `VRAM_LAYER_HOST=pread` |
 | connect refused / timeout at startup | node RPC default mismatch | set `TN_NODE_RPC` explicitly |
 | `node unreachable, retrying in 3s` forever | node down, or a TLS-only node dialed with `TN_NODE_TLS` unset, or TLS on with the pin missing or wrong | set `TN_NODE_TLS=1` and `TN_NODE_PIN` together (public values on downloads.html); the miner retries by design — fix the env, then stop and restart |
-| process exits 4 on first run | key file ACL / permissions | run with a writable working directory; never copy a key across users |
+| process exits 4 on first run | key file ACL / permissions, or `--print-pk` on a machine with no key yet | run with a writable working directory; never copy a key across users; the key is born at the first full boot |
 | installer refused by dpkg (dependency error) | glibc < 2.43 (Linux) | upgrade the distribution or build from source |
 | cuda backend exits 3 naming the driver | no NVIDIA driver installed | install a driver, or run the WGSL backend (`--backend auto` falls back on its own) |
 | pack verify fails `UNLISTED file` | stale files in the target directory | fetch into a fresh, empty directory |

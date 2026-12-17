@@ -12,7 +12,8 @@ of hidden.
 - **Genesis: 2026-12-17 12:00 UTC.** The network you can join today is the
   testnet; the mainnet opens at genesis.
 - **The weight pack is not in git and is not in the installer.** It is a
-  release artifact of tens of gigabytes: the 60 volume files (55 weight volumes plus 5 expected-tape shards) live on the
+  release artifact of tens of gigabytes: the 60 volume files (55 weight
+  volumes plus 5 expected-tape shards) live on the
   GitHub release
   [pack-qwen3-8b-n388-v1](https://github.com/vidichain/vidi-models/releases/tag/pack-qwen3-8b-n388-v1)
   of [`vidi-models`](https://github.com/vidichain/vidi-models), and the
@@ -310,11 +311,11 @@ Exit codes are the fastest diagnosis:
 | `0` | clean exit (stop sentinel honored) |
 | `1` | typed local refusal |
 | `2` | bad argument or TLS config — judged after the pack read and GPU init (seconds, not milliseconds) |
-| `3` | CUDA KAT / load failure (explicit `cuda` never falls back) |
+| `3` | CUDA KAT / load failure (explicit `cuda` never falls back), or pack digest mismatch (V3) |
 | `4` | key / ACL problem |
 | `5`–`7` | encode / wire-face / seal-build failure |
 | `8` | wedge watchdog fired: main-thread heartbeat silent past `M8NET_WATCHDOG_SECS` (default 660) |
-| `9` | seal workset invariant violation during the startup chain-face rebuild (stale or corrupt seal memory) |
+| `9` | seal workset invariant violation during the in-round seal trigger (stale or corrupt seal memory) |
 
 | symptom | likely cause | fix |
 |---|---|---|

@@ -247,11 +247,11 @@ operator knobs.
 
 Exit codes: `0` clean; `1` typed local refusal; `2` bad argument or TLS
 config (judged after the pack read and GPU init — seconds, not
-milliseconds); `3` CUDA KAT/load failure (explicit cuda never falls back);
-`4` key/ACL problem; `5`–`7` encode / wire-face / seal-build failures; `8`
+milliseconds); `3` CUDA KAT/load failure (explicit cuda never falls back), or pack
+digest mismatch (V3); `4` key/ACL problem; `5`–`7` encode / wire-face / seal-build failures; `8`
 wedge watchdog fired (main-thread heartbeat silent past
 `M8NET_WATCHDOG_SECS`); `9` seal workset invariant violated during the
-startup chain-face rebuild — all loud, all before or between rounds.
+in-round seal trigger — all loud, all before or between rounds.
 
 ## Glossary
 
