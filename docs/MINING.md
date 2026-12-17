@@ -13,11 +13,13 @@ of hidden.
   testnet; the mainnet opens at genesis.
 - **The weight pack is not in git and is not in the installer.** It is a
   release artifact of tens of gigabytes, distributed and verified by
-  [`vidi-models`](https://github.com/vidichain/vidi-models). The pack
-  publication and the launch announcement ship together; until the
-  announcement names a source, `fetch` has nothing to fetch. Do not trust
-  a pack from anywhere else.
-- **Release v0.1.0 of this miner is published** with a Windows MSI, a
+  [`vidi-models`](https://github.com/vidichain/vidi-models). The published
+  packs are checkable today: per-volume `SHA256SUMS` lives at
+  [vidilab.vidichain.com/packs/](https://vidilab.vidichain.com/packs/) —
+  run `sha256sum -c` and every volume must report OK. The on-chain anchor
+  for the `SHA256SUMS` digest ships with the launch announcement. Do not
+  trust a pack from anywhere else.
+- **Release v0.2.1 of this miner is published** with a Windows MSI, a
   Debian package, `SHA256SUMS.txt` and a detached GPG signature. The site's
   hash ledger at [vidichain.com/downloads.html](https://vidichain.com/downloads.html)
   is the independent check for the launch artifacts.
@@ -29,7 +31,7 @@ of hidden.
 | GPU | An NVIDIA GPU (Turing or newer) for the CUDA backend; any Vulkan-capable adapter for the WGSL reference backend — no NVIDIA driver needed for that path |
 | VRAM | 12 GB-class for the reference path; 8 GB and 4 GB cards work with the streaming knobs in §2.4 |
 | Disk | Tens of gigabytes for the pack; an SSD, because the first run reads the whole pack |
-| OS | Windows 10/11 x64; Linux amd64 with glibc >= 2.17 (the deb declares this floor — Ubuntu 18.04, Debian 10, CentOS 8 and anything newer qualify) and `libvulkan1`; an NVIDIA driver is required only when you select the CUDA backend — the driver API is resolved at runtime, so driverless machines run the WGSL path and every non-CUDA face |
+| OS | Windows 10/11 x64; Linux amd64 with glibc >= 2.43 (the deb declares this floor — Ubuntu 26.10 or newer ships it; check yours with `ldd --version`) and `libvulkan1`; an NVIDIA driver is required only when you select the CUDA backend — the driver API is resolved at runtime, so driverless machines run the WGSL path and every non-CUDA face |
 | Network | Outbound access to a node RPC; a pool is optional |
 | Toolchain | Only for the source build: Rust, Python 3, and `nvcc` for the CUDA feature |
 
@@ -61,9 +63,9 @@ gpg --verify SHA256SUMS.txt.sig SHA256SUMS.txt
 
 - **Windows:** run the MSI. It installs per-machine (administrator
   approval prompt) to `C:\Program Files\vidi-mine\mine_8b_net.exe`.
-- **Linux:** `sudo dpkg -i vidi-mine_0.1.0-1_amd64.deb`, then
+- **Linux:** `sudo dpkg -i vidi-mine_0.2.1-1_amd64.deb`, then
   `mine_8b_net` is on `PATH`. The package declares its floor
-  (`libc6 >= 2.17`, `libvulkan1`) and the package manager refuses older
+  (`libc6 >= 2.43`, `libvulkan1`) and the package manager refuses older
   distributions instead of letting them crash later. The CUDA driver API is
   resolved at runtime (dlopen), so the binary starts on machines without an
   NVIDIA driver; only `--backend cuda` needs one, and its absence fails as
@@ -95,7 +97,11 @@ freshness test turns red when the artifact drifts from the generator.
 A release you cannot check is a release you should not run. The verification
 above is the whole point of the `SHA256SUMS.txt.sig` asset: `sha256sum -c`
 proves transport integrity, `gpg --verify` proves the list is the one that
-was released.
+was released. The release signing key's public half ships in this
+repository at [`docs/release-key.asc`](release-key.asc) (ed25519,
+fingerprint `1659F64EDC803F84960E191CEE0E807E385F62FD`); import it, confirm
+the fingerprint against a second channel, and trust the signature only on
+a match.
 
 ### 2.4 VRAM knobs
 
@@ -144,6 +150,13 @@ Then point the miner at both directories:
 | `TN_PACK_DIR` | int8 weight pack | `manifest.json`, `expected/` |
 | `TN_U4DIR` | mining fixtures | `fixtures.json` |
 
+The fixtures directory ships as its own small artifact — `fixtures.json`
+and `prompts.bin` with their own `SHA256SUMS` — published alongside the
+packs at [vidilab.vidichain.com/packs/u4-mining/](https://vidilab.vidichain.com/packs/u4-mining/):
+download the directory, run `sha256sum -c SHA256SUMS` inside it, and set
+`TN_U4DIR` to it. The miner re-derives the per-height inputs from the
+chain at startup; the file must exist for the boot read regardless.
+
 Both have build-time development defaults baked into the binary. Always set
 them explicitly — a release binary run without them looks for a path from
 the machine it was compiled on and exits 1 on the missing manifest.
@@ -158,14 +171,18 @@ defaults will not connect. Set one address on both sides:
 
 ```sh
 export TN_NODE_RPC=127.0.0.1:9211      # your own node
-# or a public testnet node:
-export TN_NODE_RPC=seed0.vidichain.com:9211
+# or the public RPC relay:
+export TN_NODE_RPC=relay.vidichain.com:9211
 ```
 
-The public node is plaintext on the testnet. If you dial a TLS face, set
-`TN_NODE_TLS=1` and, when you have fingerprints, `TN_NODE_PIN` (comma-
-separated SHA-256 hex) — any other `TN_NODE_TLS` value exits 2 before GPU
-initialization.
+The mainnet RPC is TLS-only and pinned. Set `TN_NODE_TLS=1` and
+`TN_NODE_PIN` (comma-separated SHA-256 hex fingerprints) — without a pin
+the miner refuses to dial on mainnet, and any other `TN_NODE_TLS` value
+exits 2 before GPU initialization. The public pin value is published on
+the site's hash ledger ([downloads.html](https://vidichain.com/downloads.html),
+section "Mainnet identity"); a node you run yourself prints its own
+fingerprint on its startup line. On the testnet an unpinned TLS dial
+warns and proceeds.
 
 ### 4.2 Pool or solo
 
@@ -175,9 +192,12 @@ initialization.
   has zero pool fee and pro-rata settlement: units that clear the pool's
   share target are reported as shares, and a hit opens a settlement
   obligation the miner forwards to the pool wallet, one funding payment at
-  a time. Send `TN_POOL_WALLET` to carry a signed forwarding commitment in
-  the hello; if the pool refuses it, the miner retries without it and stays
-  on solo accounting, loudly.
+  a time. Send `TN_POOL_WALLET` — the pool's own settlement wallet, the
+  value shown in the mining-page command at
+  [vidichain.com/start.html](https://vidichain.com/start.html), not your
+  miner address — to carry a signed forwarding commitment in the hello; if
+  the pool refuses it, the miner retries without it and stays on solo
+  accounting, loudly.
 
 Pool accounting lives on [pool-net.vidichain.com](https://pool-net.vidichain.com/).
 
@@ -190,7 +210,9 @@ minimum set:
 # Linux / macOS shell
 export TN_PACK_DIR=/data/vidi/pack-8b-int8
 export TN_U4DIR=/data/vidi/u4-mining
-export TN_NODE_RPC=seed0.vidichain.com:9211
+export TN_NODE_RPC=relay.vidichain.com:9211
+export TN_NODE_TLS=1
+export TN_NODE_PIN=7160bc1e0de91079
 export TN_POOL_ADDR=pool.vidichain.com:9131      # omit for solo
 ./mine_8b_net --backend cuda
 ```
@@ -199,7 +221,9 @@ export TN_POOL_ADDR=pool.vidichain.com:9131      # omit for solo
 # Windows PowerShell
 $env:TN_PACK_DIR = "D:\vidi\pack-8b-int8"
 $env:TN_U4DIR    = "D:\vidi\u4-mining"
-$env:TN_NODE_RPC = "seed0.vidichain.com:9211"
+$env:TN_NODE_RPC = "relay.vidichain.com:9211"
+$env:TN_NODE_TLS = "1"
+$env:TN_NODE_PIN = "7160bc1e0de91079"
 $env:TN_POOL_ADDR = "pool.vidichain.com:9131"   # omit for solo
 & "C:\Program Files\vidi-mine\mine_8b_net.exe" --backend cuda
 ```
@@ -288,7 +312,7 @@ Exit codes are the fastest diagnosis:
 | CUDA out of memory | card below the tier | `VRAM_LAYER_STREAM=1`, then `VRAM_LAYER_HOST=pread` |
 | connect refused / timeout at startup | node RPC default mismatch | set `TN_NODE_RPC` explicitly |
 | process exits 4 on first run | key file ACL / permissions | run with a writable working directory; never copy a key across users |
-| installer refused by dpkg (dependency error) | glibc < 2.17 (Linux) | upgrade the distribution or build from source |
+| installer refused by dpkg (dependency error) | glibc < 2.43 (Linux) | upgrade the distribution or build from source |
 | cuda backend exits 3 naming the driver | no NVIDIA driver installed | install a driver, or run the WGSL backend (`--backend auto` falls back on its own) |
 | pack verify fails `UNLISTED file` | stale files in the target directory | fetch into a fresh, empty directory |
 | `UNANCHORED` from verify | no external anchor supplied | get the anchor from the release note or chain status |

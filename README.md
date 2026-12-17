@@ -143,7 +143,10 @@ table — see [`docs/MINING.md`](docs/MINING.md).
 2. Generate, then build (see above).
 3. Start a node and note its `--rpc` address. The node's default is
    `127.0.0.1:9211` while this miner defaults to `127.0.0.1:9111` — set
-   `TN_NODE_RPC` explicitly; the two defaults do not match.
+   `TN_NODE_RPC` explicitly; the two defaults do not match. A mainnet
+   node — including the public relay — is TLS-only and pinned: set
+   `TN_NODE_TLS=1` and `TN_NODE_PIN` (see [`docs/MINING.md`](docs/MINING.md)
+   §4.1).
 4. Export `TN_PACK_DIR` and `TN_U4DIR`, then run
    `./target/release/mine_8b_net`.
 5. The first run reads the whole pack and is I/O-bound before it is
@@ -226,7 +229,7 @@ are capped, and lines are capped at 1 MiB.
 | `TN_POOL_ADDR` | pool endpoint `host:port` — unset = solo |
 | `TN_POOL_WALLET` | pool wallet your settled coinbases auto-forward to (signed commitment rides the hello) |
 | `TN_NODE_TLS` | `1`/`true` dials the node through the node's own TLS transport; unset = plaintext; any other value exits 2 |
-| `TN_NODE_PIN` | comma-separated cert fingerprints (SHA256, hex) required by that TLS face; empty = the transport's network-identity policy |
+| `TN_NODE_PIN` | comma-separated cert fingerprints (SHA256, hex) required by that TLS face; empty = warn-allow on the testnet, refused on mainnet — the public pin is on the site's downloads page |
 | `TN_VERIFY_HEARTBEAT` | stream `{"vrb"}` progress frames during verify recompute — **on by default**; the node re-arms its quiet window on each frame (a slow GPU otherwise loses its vote at the 90s silent window). Set `0`/`false` only for a pre-line-loop node that cannot skip progress lines |
 | `M8NET_ALIVE_SECS` | liveness-heartbeat interval (default `300`): `M8NET alive tip=<h> hits=<n>` prints at the loop top **and inside the verify/spotcheck drains**, so the log mtime reflects liveness even while the node is down or a hit is in flight |
 | `TN_BACKEND` | `wgsl` (default) / `cuda` / `auto` — see Backends above |

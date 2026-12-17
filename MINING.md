@@ -9,13 +9,16 @@ of hidden.
 
 ## 0. Status before you start
 
-- **Genesis: 2026-12-17 12:00 UTC.** The network is the mainnet.
+- **Genesis: 2026-12-17 12:00 UTC.** The network you can join today is the
+  testnet; the mainnet opens at genesis.
 - **The weight pack is not in git and is not in the installer.** It is a
   release artifact of tens of gigabytes, distributed and verified by
-  [`vidi-models`](https://github.com/vidichain/vidi-models). The pack
-  publication and the launch announcement ship together; until the
-  announcement names a source, `fetch` has nothing to fetch. Do not trust
-  a pack from anywhere else.
+  [`vidi-models`](https://github.com/vidichain/vidi-models). The published
+  packs are checkable today: per-volume `SHA256SUMS` lives at
+  [vidilab.vidichain.com/packs/](https://vidilab.vidichain.com/packs/) —
+  run `sha256sum -c` and every volume must report OK. The on-chain anchor
+  for the `SHA256SUMS` digest ships with the launch announcement. Do not
+  trust a pack from anywhere else.
 - **Release v0.2.1 of this miner is published** with a Windows MSI, a
   Debian package, `SHA256SUMS.txt` and a detached GPG signature. The site's
   hash ledger at [vidichain.com/downloads.html](https://vidichain.com/downloads.html)
@@ -28,7 +31,7 @@ of hidden.
 | GPU | An NVIDIA GPU (Turing or newer) for the CUDA backend; any Vulkan-capable adapter for the WGSL reference backend — no NVIDIA driver needed for that path |
 | VRAM | 12 GB-class for the reference path; 8 GB and 4 GB cards work with the streaming knobs in §2.4 |
 | Disk | Tens of gigabytes for the pack; an SSD, because the first run reads the whole pack |
-| OS | Windows 10/11 x64; Linux amd64 with glibc >= 2.43 (the floor the deb actually declares — cutting-edge 2026 distributions only; on older LTS releases build from source) and `libvulkan1`; an NVIDIA driver is required only when you select the CUDA backend — the driver API is resolved at runtime, so driverless machines run the WGSL path and every non-CUDA face |
+| OS | Windows 10/11 x64; Linux amd64 with glibc >= 2.43 (the deb declares this floor — Ubuntu 26.10 or newer ships it; check yours with `ldd --version`) and `libvulkan1`; an NVIDIA driver is required only when you select the CUDA backend — the driver API is resolved at runtime, so driverless machines run the WGSL path and every non-CUDA face |
 | Network | Outbound access to a node RPC; a pool is optional |
 | Toolchain | Only for the source build: Rust, Python 3, and `nvcc` for the CUDA feature |
 
@@ -94,7 +97,11 @@ freshness test turns red when the artifact drifts from the generator.
 A release you cannot check is a release you should not run. The verification
 above is the whole point of the `SHA256SUMS.txt.sig` asset: `sha256sum -c`
 proves transport integrity, `gpg --verify` proves the list is the one that
-was released.
+was released. The release signing key's public half ships in this
+repository at [`docs/release-key.asc`](release-key.asc) (ed25519,
+fingerprint `1659F64EDC803F84960E191CEE0E807E385F62FD`); import it, confirm
+the fingerprint against a second channel, and trust the signature only on
+a match.
 
 ### 2.4 VRAM knobs
 
@@ -143,6 +150,13 @@ Then point the miner at both directories:
 | `TN_PACK_DIR` | int8 weight pack | `manifest.json`, `expected/` |
 | `TN_U4DIR` | mining fixtures | `fixtures.json` |
 
+The fixtures directory ships as its own small artifact — `fixtures.json`
+and `prompts.bin` with their own `SHA256SUMS` — published alongside the
+packs at [vidilab.vidichain.com/packs/u4-mining/](https://vidilab.vidichain.com/packs/u4-mining/):
+download the directory, run `sha256sum -c SHA256SUMS` inside it, and set
+`TN_U4DIR` to it. The miner re-derives the per-height inputs from the
+chain at startup; the file must exist for the boot read regardless.
+
 Both have build-time development defaults baked into the binary. Always set
 them explicitly — a release binary run without them looks for a path from
 the machine it was compiled on and exits 1 on the missing manifest.
@@ -157,14 +171,18 @@ defaults will not connect. Set one address on both sides:
 
 ```sh
 export TN_NODE_RPC=127.0.0.1:9211      # your own node
-# or the public relay node:
+# or the public RPC relay:
 export TN_NODE_RPC=relay.vidichain.com:9211
 ```
 
-The public node is plaintext on the testnet. If you dial a TLS face, set
-`TN_NODE_TLS=1` and, when you have fingerprints, `TN_NODE_PIN` (comma-
-separated SHA-256 hex) — any other `TN_NODE_TLS` value exits 2 before GPU
-initialization.
+The mainnet RPC is TLS-only and pinned. Set `TN_NODE_TLS=1` and
+`TN_NODE_PIN` (comma-separated SHA-256 hex fingerprints) — without a pin
+the miner refuses to dial on mainnet, and any other `TN_NODE_TLS` value
+exits 2 before GPU initialization. The public pin value is published on
+the site's hash ledger ([downloads.html](https://vidichain.com/downloads.html),
+section "Mainnet identity"); a node you run yourself prints its own
+fingerprint on its startup line. On the testnet an unpinned TLS dial
+warns and proceeds.
 
 ### 4.2 Pool or solo
 
@@ -174,9 +192,12 @@ initialization.
   has zero pool fee and pro-rata settlement: units that clear the pool's
   share target are reported as shares, and a hit opens a settlement
   obligation the miner forwards to the pool wallet, one funding payment at
-  a time. Send `TN_POOL_WALLET` to carry a signed forwarding commitment in
-  the hello; if the pool refuses it, the miner retries without it and stays
-  on solo accounting, loudly.
+  a time. Send `TN_POOL_WALLET` — the pool's own settlement wallet, the
+  value shown in the mining-page command at
+  [vidichain.com/start.html](https://vidichain.com/start.html), not your
+  miner address — to carry a signed forwarding commitment in the hello; if
+  the pool refuses it, the miner retries without it and stays on solo
+  accounting, loudly.
 
 Pool accounting lives on [pool-net.vidichain.com](https://pool-net.vidichain.com/).
 
@@ -190,6 +211,8 @@ minimum set:
 export TN_PACK_DIR=/data/vidi/pack-8b-int8
 export TN_U4DIR=/data/vidi/u4-mining
 export TN_NODE_RPC=relay.vidichain.com:9211
+export TN_NODE_TLS=1
+export TN_NODE_PIN=7160bc1e0de91079
 export TN_POOL_ADDR=pool.vidichain.com:9131      # omit for solo
 ./mine_8b_net --backend cuda
 ```
@@ -199,6 +222,8 @@ export TN_POOL_ADDR=pool.vidichain.com:9131      # omit for solo
 $env:TN_PACK_DIR = "D:\vidi\pack-8b-int8"
 $env:TN_U4DIR    = "D:\vidi\u4-mining"
 $env:TN_NODE_RPC = "relay.vidichain.com:9211"
+$env:TN_NODE_TLS = "1"
+$env:TN_NODE_PIN = "7160bc1e0de91079"
 $env:TN_POOL_ADDR = "pool.vidichain.com:9131"   # omit for solo
 & "C:\Program Files\vidi-mine\mine_8b_net.exe" --backend cuda
 ```
@@ -278,8 +303,6 @@ Exit codes are the fastest diagnosis:
 | `3` | CUDA KAT / load failure (explicit `cuda` never falls back) |
 | `4` | key / ACL problem |
 | `5`–`7` | encode / wire-face / seal-build failure |
-| `8` | internal watchdog exit — the main-thread heartbeat went silent past `M8NET_WATCHDOG_SECS` (default 900); the process exits so an external keeper can relaunch it clean |
-| `9` | seal-workset invariant FATAL (duplicate mined heights in the ledger) — reconcile before restarting |
 
 | symptom | likely cause | fix |
 |---|---|---|
