@@ -12,13 +12,16 @@ of hidden.
 - **Genesis: 2026-12-17 12:00 UTC.** The network you can join today is the
   testnet; the mainnet opens at genesis.
 - **The weight pack is not in git and is not in the installer.** It is a
-  release artifact of tens of gigabytes, distributed and verified by
-  [`vidi-models`](https://github.com/vidichain/vidi-models). The published
-  packs are checkable today: per-volume `SHA256SUMS` lives at
+  release artifact of tens of gigabytes: the 55 volume files live on the
+  GitHub release
+  [pack-qwen3-8b-n388-v1](https://github.com/vidichain/vidi-models/releases/tag/pack-qwen3-8b-n388-v1)
+  of [`vidi-models`](https://github.com/vidichain/vidi-models), and the
+  per-volume `SHA256SUMS`, the full `SHA256SUMS` and the pack
+  `manifest.json` are mirrored at
   [vidilab.vidichain.com/packs/](https://vidilab.vidichain.com/packs/) —
-  run `sha256sum -c` and every volume must report OK. The on-chain anchor
-  for the `SHA256SUMS` digest ships with the launch announcement. Do not
-  trust a pack from anywhere else.
+  run `sha256sum -c SHA256SUMS.volumes.txt` and every volume must report
+  OK. The on-chain anchor for the `SHA256SUMS` digest ships with the
+  launch announcement. Do not trust a pack from anywhere else.
 - **Release v0.2.1 of this miner is published** with a Windows MSI, a
   Debian package, `SHA256SUMS.txt` and a detached GPG signature. The site's
   hash ledger at [vidichain.com/downloads.html](https://vidichain.com/downloads.html)
@@ -176,13 +179,14 @@ export TN_NODE_RPC=relay.vidichain.com:9211
 ```
 
 The mainnet RPC is TLS-only and pinned. Set `TN_NODE_TLS=1` and
-`TN_NODE_PIN` (comma-separated SHA-256 hex fingerprints) — without a pin
-the miner refuses to dial on mainnet, and any other `TN_NODE_TLS` value
-exits 2 before GPU initialization. The public pin value is published on
-the site's hash ledger ([downloads.html](https://vidichain.com/downloads.html),
+`TN_NODE_PIN` (comma-separated SHA-256 hex fingerprints) together: with
+TLS on and no pin, every certificate is rejected at the handshake and the
+miner just reports the node as unreachable — the pin is what makes the
+dial succeed, on any network. Any other `TN_NODE_TLS` value exits 2 after
+the pack read and GPU init. The public pin value is published on the
+site's hash ledger ([downloads.html](https://vidichain.com/downloads.html),
 section "Mainnet identity"); a node you run yourself prints its own
-fingerprint on its startup line. On the testnet an unpinned TLS dial
-warns and proceeds.
+fingerprint on its startup line.
 
 ### 4.2 Pool or solo
 
@@ -197,7 +201,9 @@ warns and proceeds.
   [vidichain.com/start.html](https://vidichain.com/start.html), not your
   miner address — to carry a signed forwarding commitment in the hello; if
   the pool refuses it, the miner retries without it and stays on solo
-  accounting, loudly.
+  accounting, loudly. Without `TN_POOL_WALLET` set at all, every forward
+  fails and the miner stops auto-forwarding after five attempts — on the
+  official pool it is required.
 
 Pool accounting lives on [pool-net.vidichain.com](https://pool-net.vidichain.com/).
 
@@ -299,10 +305,11 @@ Exit codes are the fastest diagnosis:
 |---|---|
 | `0` | clean exit (stop sentinel honored) |
 | `1` | typed local refusal |
-| `2` | bad argument or TLS config — judged in milliseconds, before GPU init |
+| `2` | bad argument or TLS config — judged after the pack read and GPU init (seconds, not milliseconds) |
 | `3` | CUDA KAT / load failure (explicit `cuda` never falls back) |
 | `4` | key / ACL problem |
 | `5`–`7` | encode / wire-face / seal-build failure |
+| `8` | wedge watchdog fired: main-thread heartbeat silent past `M8NET_WATCHDOG_SECS` (default 660) |
 
 | symptom | likely cause | fix |
 |---|---|---|
@@ -311,6 +318,7 @@ Exit codes are the fastest diagnosis:
 | `CUDA startup KAT failed` | driver/toolkit mismatch, or a capability outside sm_86/89/120 | `--backend wgsl`, or fix the driver |
 | CUDA out of memory | card below the tier | `VRAM_LAYER_STREAM=1`, then `VRAM_LAYER_HOST=pread` |
 | connect refused / timeout at startup | node RPC default mismatch | set `TN_NODE_RPC` explicitly |
+| `node unreachable, retrying in 3s` forever | node down, or a TLS-only node dialed with `TN_NODE_TLS` unset, or TLS on with the pin missing or wrong | set `TN_NODE_TLS=1` and `TN_NODE_PIN` together (public values on downloads.html); the miner retries by design — fix the env, then stop and restart |
 | process exits 4 on first run | key file ACL / permissions | run with a writable working directory; never copy a key across users |
 | installer refused by dpkg (dependency error) | glibc < 2.43 (Linux) | upgrade the distribution or build from source |
 | cuda backend exits 3 naming the driver | no NVIDIA driver installed | install a driver, or run the WGSL backend (`--backend auto` falls back on its own) |

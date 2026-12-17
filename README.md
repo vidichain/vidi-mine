@@ -229,9 +229,10 @@ are capped, and lines are capped at 1 MiB.
 | `TN_POOL_ADDR` | pool endpoint `host:port` — unset = solo |
 | `TN_POOL_WALLET` | pool wallet your settled coinbases auto-forward to (signed commitment rides the hello) |
 | `TN_NODE_TLS` | `1`/`true` dials the node through the node's own TLS transport; unset = plaintext; any other value exits 2 |
-| `TN_NODE_PIN` | comma-separated cert fingerprints (SHA256, hex) required by that TLS face; empty = warn-allow on the testnet, refused on mainnet — the public pin is on the site's downloads page |
+| `TN_NODE_PIN` | comma-separated cert fingerprints (SHA256, hex) required by that TLS face; with TLS on and no pin every certificate is rejected at the handshake and the node reads as unreachable — the public pin is on the site's downloads page |
 | `TN_VERIFY_HEARTBEAT` | stream `{"vrb"}` progress frames during verify recompute — **on by default**; the node re-arms its quiet window on each frame (a slow GPU otherwise loses its vote at the 90s silent window). Set `0`/`false` only for a pre-line-loop node that cannot skip progress lines |
 | `M8NET_ALIVE_SECS` | liveness-heartbeat interval (default `300`): `M8NET alive tip=<h> hits=<n>` prints at the loop top **and inside the verify/spotcheck drains**, so the log mtime reflects liveness even while the node is down or a hit is in flight |
+| `M8NET_WATCHDOG_SECS` | wedge-watchdog window (default `660`, floor `60`): if the main-thread heartbeat goes silent this long the process exits `8` instead of hanging on a wedged GPU |
 | `TN_BACKEND` | `wgsl` (default) / `cuda` / `auto` — see Backends above |
 | `TN_SEAL_TRIGGER` | build a seal every N won blocks (default `16`, floor `1`) |
 | `TN_SEAL_REBUILD` | `0` disables the startup chain-authoritative fixture rebuild |
@@ -245,10 +246,11 @@ Flags: `--print-pk` prints the miner public key + address and exits;
 operator knobs.
 
 Exit codes: `0` clean; `1` typed local refusal; `2` bad argument or TLS
-config (judged in milliseconds, before any GPU init); `3` CUDA KAT/load
-failure (explicit cuda never falls back); `4` key/ACL problem; `5`–`7`
-encode / wire-face / seal-build failures — all loud, all before or between
-rounds.
+config (judged after the pack read and GPU init — seconds, not
+milliseconds); `3` CUDA KAT/load failure (explicit cuda never falls back);
+`4` key/ACL problem; `5`–`7` encode / wire-face / seal-build failures; `8`
+wedge watchdog fired (main-thread heartbeat silent past
+`M8NET_WATCHDOG_SECS`) — all loud, all before or between rounds.
 
 ## Glossary
 
