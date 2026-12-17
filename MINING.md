@@ -269,6 +269,9 @@ OS entropy and ACL-hardened at birth. It is the key the coinbase pays.
 - Back it up before the first coin exists. A lost key means lost coinbase —
   there is no recovery path.
 - `mine_8b_net --print-pk` prints the public key and the address and exits.
+  It reads an existing key file — a fresh machine has none until the first
+  full boot generates one (that needs the pack, a GPU and the node face),
+  so before that it exits 4 naming the missing file.
 - Never commit it, never paste it anywhere, never send it to anyone. The
   project will never ask for it. `*.key` is git-ignored, but git is not a
   backup.
@@ -321,7 +324,7 @@ Exit codes are the fastest diagnosis:
 | CUDA out of memory | card below the tier | `VRAM_LAYER_STREAM=1`, then `VRAM_LAYER_HOST=pread` |
 | connect refused / timeout at startup | node RPC default mismatch | set `TN_NODE_RPC` explicitly |
 | `node unreachable, retrying in 3s` forever | node down, or a TLS-only node dialed with `TN_NODE_TLS` unset, or TLS on with the pin missing or wrong | set `TN_NODE_TLS=1` and `TN_NODE_PIN` together (public values on downloads.html); the miner retries by design — fix the env, then stop and restart |
-| process exits 4 on first run | key file ACL / permissions | run with a writable working directory; never copy a key across users |
+| process exits 4 on first run | key file ACL / permissions, or `--print-pk` on a machine with no key yet | run with a writable working directory; never copy a key across users; the key is born at the first full boot |
 | installer refused by dpkg (dependency error) | glibc < 2.43 (Linux) | upgrade the distribution or build from source |
 | cuda backend exits 3 naming the driver | no NVIDIA driver installed | install a driver, or run the WGSL backend (`--backend auto` falls back on its own) |
 | pack verify fails `UNLISTED file` | stale files in the target directory | fetch into a fresh, empty directory |
