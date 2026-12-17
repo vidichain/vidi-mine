@@ -12,7 +12,7 @@ of hidden.
 - **Genesis: 2026-12-17 12:00 UTC.** The network you can join today is the
   testnet; the mainnet opens at genesis.
 - **The weight pack is not in git and is not in the installer.** It is a
-  release artifact of tens of gigabytes: the 55 volume files live on the
+  release artifact of tens of gigabytes: the 60 volume files (55 weight volumes plus 5 expected-tape shards) live on the
   GitHub release
   [pack-qwen3-8b-n388-v1](https://github.com/vidichain/vidi-models/releases/tag/pack-qwen3-8b-n388-v1)
   of [`vidi-models`](https://github.com/vidichain/vidi-models), and the
@@ -201,9 +201,10 @@ fingerprint on its startup line.
   [vidichain.com/start.html](https://vidichain.com/start.html), not your
   miner address — to carry a signed forwarding commitment in the hello; if
   the pool refuses it, the miner retries without it and stays on solo
-  accounting, loudly. Without `TN_POOL_WALLET` set at all, every forward
-  fails and the miner stops auto-forwarding after five attempts — on the
-  official pool it is required.
+  accounting, loudly. Without `TN_POOL_WALLET` set at all, the hello
+  carries no forwarding commitment and the forwarder stays idle for the
+  session — no funding payment is ever attempted, so nothing strikes; on
+  the official pool it is required.
 
 Pool accounting lives on [pool-net.vidichain.com](https://pool-net.vidichain.com/).
 
@@ -310,6 +311,7 @@ Exit codes are the fastest diagnosis:
 | `4` | key / ACL problem |
 | `5`–`7` | encode / wire-face / seal-build failure |
 | `8` | wedge watchdog fired: main-thread heartbeat silent past `M8NET_WATCHDOG_SECS` (default 660) |
+| `9` | seal workset invariant violation during the startup chain-face rebuild (stale or corrupt seal memory) |
 
 | symptom | likely cause | fix |
 |---|---|---|

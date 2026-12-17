@@ -250,7 +250,8 @@ config (judged after the pack read and GPU init — seconds, not
 milliseconds); `3` CUDA KAT/load failure (explicit cuda never falls back);
 `4` key/ACL problem; `5`–`7` encode / wire-face / seal-build failures; `8`
 wedge watchdog fired (main-thread heartbeat silent past
-`M8NET_WATCHDOG_SECS`) — all loud, all before or between rounds.
+`M8NET_WATCHDOG_SECS`); `9` seal workset invariant violated during the
+startup chain-face rebuild — all loud, all before or between rounds.
 
 ## Glossary
 
