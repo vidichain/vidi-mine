@@ -213,7 +213,9 @@ domains: the verdict itself, a running-pack claim, and a re-execution
 receipt that carries the whole input so a third party can re-run and
 compare). Malformed requests get a typed refusal — they never kill the
 miner. The job queue is bounded (16; beyond it: a busy reply), connections
-are capped, and lines are capped at 1 MiB.
+are capped, and lines are capped at 1 MiB. The listener authenticates
+nothing: keep `TN_MINER_RPC` on loopback (`127.0.0.1`) — an exposed
+listener lets anyone queue recompute jobs and collect signed verdicts.
 
 ## Running reference
 
@@ -222,7 +224,7 @@ are capped, and lines are capped at 1 MiB.
 | `TN_PACK_DIR` | int8 weight pack directory (release artifact, not in git) |
 | `TN_U4DIR` | mining fixtures directory (release artifact, not in git) |
 | `TN_NODE_RPC` | node RPC endpoint (default `127.0.0.1:9111`; the node's own default `--rpc` is `9211`, so set this explicitly) |
-| `TN_MINER_RPC` | local verify-RPC listen address (default `127.0.0.1:9121`) |
+| `TN_MINER_RPC` | verify-RPC listen address (default `127.0.0.1:9121`; keep it loopback — the face authenticates nothing) |
 | `TN_MINER_ID` | miner label (defaults to hostname) |
 | `TN_KEY` | miner key file (4896-byte ML-DSA-87 secret; auto-generated; never commit — `*.key` is git-ignored) |
 | `TN_STOP_FILE` | graceful-stop sentinel file (loop top + every queued-job boundary) |

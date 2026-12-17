@@ -249,7 +249,10 @@ M8NET backend=Cuda
   tensor. Keep it on an SSD; later runs benefit from the page cache.
 - Between hits the miner answers the node's verify RPC
   (`TN_MINER_RPC`, default `127.0.0.1:9121`) with signed recompute verdicts,
-  so one GPU context serves both mining and verification.
+  so one GPU context serves both mining and verification. Keep the listener
+  on loopback: the verify face authenticates nothing — anyone who can reach
+  it can queue recompute jobs and obtain signed verdicts — never point
+  `TN_MINER_RPC` at a public interface.
 - `M8NET alive tip=<h> hits=<n>` prints every `M8NET_ALIVE_SECS` (default
   300) at the loop top and inside verification drains, so log mtime can be
   trusted as liveness.
@@ -271,7 +274,7 @@ OS entropy and ACL-hardened at birth. It is the key the coinbase pays.
   there is no recovery path.
 - `mine_8b_net --print-pk` prints the public key and the address and exits.
   It reads an existing key file — a fresh machine has none until the first
-  full boot generates one (that needs the pack, a GPU and the node face),
+  full boot generates one (that needs the pack and a GPU),
   so before that it exits 4 naming the missing file.
 - Never commit it, never paste it anywhere, never send it to anyone. The
   project will never ask for it. `*.key` is git-ignored, but git is not a
