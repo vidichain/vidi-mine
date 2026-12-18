@@ -2415,6 +2415,33 @@ fn main() {
     node_tls_face();
     let miner_rpc_listen =
         std::env::var("TN_MINER_RPC").unwrap_or_else(|_| "127.0.0.1:9121".into());
+    // A6 close: the verify face authenticates callers with a shared token.
+    // An exposed listener without auth lets any peer queue recompute jobs
+    // (starving mining through the pending-job gate) and collect signed
+    // verdicts over attacker-chosen fields, so a non-loopback bind with no
+    // token refuses to start instead of relying on operator discipline.
+    let verify_token: Option<Vec<u8>> = match std::env::var("TN_VERIFY_TOKEN") {
+        Ok(t) if !t.trim().is_empty() => match hexb_v(t.trim()) {
+            Ok(b) if b.len() >= 16 => Some(b),
+            Ok(_) => {
+                eprintln!(
+                    "M8NET FATAL: TN_VERIFY_TOKEN must be at least 16 bytes of hex (32 hex chars) - refusing a weak verify token"
+                );
+                std::process::exit(2);
+            }
+            Err(e) => {
+                eprintln!("M8NET FATAL: TN_VERIFY_TOKEN is not valid hex ({e}) - refusing to bind the verify face");
+                std::process::exit(2);
+            }
+        },
+        _ => None,
+    };
+    if !bind_is_loopback(&miner_rpc_listen) && verify_token.is_none() {
+        eprintln!(
+            "M8NET FATAL: TN_MINER_RPC binds {miner_rpc_listen} (non-loopback) with no TN_VERIFY_TOKEN - an unauthenticated exposed verify face lets anyone queue jobs and collect signed verdicts; set the token or bind loopback"
+        );
+        std::process::exit(2);
+    }
     let miner_hex: String = miner_hex32.clone();
     println!("M8NET miner={miner_hex}(v1:{_addr_v1}) node={node_rpc} host={}", host_name());
 
@@ -2438,6 +2465,9 @@ fn main() {
         u64,
         u64,
         [u8; 33],
+        // activation-gated vouch-work seeds (one per body vouch, hex32 in the
+        // request's "extra_seeds"); empty = legacy request, no extra forwards
+        Vec<[u8; 32]>,
         std::sync::mpsc::Sender<String>,
     )>(16);
     // live verify-connection cap: thread-per-connection with no bound let a
@@ -2517,6 +2547,7 @@ fn main() {
                 }
                 verify_conns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let job_tx = job_tx.clone();
+                let verify_token = verify_token.clone();
                 let pending_verify_jobs = std::sync::Arc::clone(&pending_verify_jobs);
                 let verify_conns = verify_conns.clone();
                 std::thread::spawn(move || {
@@ -2566,6 +2597,18 @@ fn main() {
                             return;
                         }
                     };
+                    // A6 close: token gate before any deeper request parsing.
+                    // Replay is not a concern - the request is pinned to one
+                    // block's fields, so a replayed line only re-verifies the
+                    // same block.
+                    if let Some(want) = &verify_token {
+                        if let Err(e) =
+                            verify_auth_check(Some(want), v.get("auth").and_then(|a| a.as_str()))
+                        {
+                            fail(&mut w, e);
+                            return;
+                        }
+                    }
                     let Some(vin) = v.get("verify") else {
                         fail(&mut w, "missing verify key");
                         return;
@@ -2607,6 +2650,40 @@ fn main() {
                         fail(&mut w, "missing nonce/height");
                         return;
                     };
+                    // Activation-gated additive section: the node may attach
+                    // one prompt seed per body vouch ("extra_seeds", hex32 in
+                    // body order) — the same round-trip then verifies the
+                    // block unit plus every vouch claim. Absent key = a
+                    // legacy request: no extra forwards, no extra key in the
+                    // answer. A malformed entry is a typed refusal (the node
+                    // retries later), never a partial job.
+                    let extra_seeds: Vec<[u8; 32]> = match vin["extra_seeds"].as_array() {
+                        None => Vec::new(),
+                        Some(arr) => {
+                            let mut out: Vec<[u8; 32]> = Vec::with_capacity(arr.len());
+                            for (i, e) in arr.iter().enumerate() {
+                                let Some(hx) = e.as_str() else {
+                                    fail(&mut w, &format!("extra_seeds[{i}] is not a hex string"));
+                                    return;
+                                };
+                                let eb = match hexb_v(hx) {
+                                    Ok(eb) => eb,
+                                    Err(e) => {
+                                        fail(&mut w, &format!("extra_seeds[{i}] hex: {e}"));
+                                        return;
+                                    }
+                                };
+                                if eb.len() != 32 {
+                                    fail(&mut w, &format!("extra_seeds[{i}] is {}B (want 32)", eb.len()));
+                                    return;
+                                }
+                                let mut s = [0u8; 32];
+                                s.copy_from_slice(&eb);
+                                out.push(s);
+                            }
+                            out
+                        }
+                    };
                     // heartbeat gate judged before enqueue: the accepted
                     // frame below and the progress loop share it
                     let hb = match std::env::var("TN_VERIFY_HEARTBEAT") {
@@ -2624,6 +2701,7 @@ fn main() {
                         vnonce,
                         vheight,
                         miner_a,
+                        extra_seeds,
                         back,
                     )) {
                         pending_verify_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -2649,9 +2727,11 @@ fn main() {
                     // V2-2: stream {"vrb":...} progress lines while the job
                     // runs. ON by default at release: the ordering's line loop
                     // re-arms its quiet deadline on each frame, and a slow GPU
-                    // (228s observed on a 3060 under mining load) would
-                    // otherwise be cut at the 90s silent window even though
-                    // the peer is healthy and recomputing.
+                    // (a 3060 recomputes in ~350-550s solo or under mining
+                    // load alike — the seed0 heartbeat distribution over
+                    // genesis day, 2026-12-18; one 228s observation was the
+                    // outlier) would otherwise be cut at the 90s silent
+                    // window even though the peer is healthy and recomputing.
                     let answer = if hb {
                         let mut waited: u64 = 0;
                         loop {
@@ -3333,11 +3413,12 @@ fn main() {
         }
     }
     // A hit answer in flight: (height, local hash, nonce, unit_ms, toks,
-    // receiver). The submission runs on a background thread because the
-    // node answers hitr only after gpu_recompute — which asks THIS loop to
-    // serve a verify job; an inline blocking read would self-deadlock on
+    // face hex, receiver). The submission runs on a background thread because
+    // the node answers hitr only after gpu_recompute — which asks THIS loop
+    // to serve a verify job; an inline blocking read would self-deadlock on
     // the 30s read timeout (observed live: every hit logged accept-unknown
-    // and the mined-block bookkeeping never ran).
+    // and the mined-block bookkeeping never ran). The face rides the record
+    // so a stale-class rejection can arm the M-b ready-hit slot.
     let mut pending_hit: Option<InFlightHit> = None;
     // pool-relayed hit in flight (S2-b §2 wire contract): (height, local hash,
     // nonce, unit_ms, toks, submitted_at). The ack comes back as {"hit": …}
@@ -3346,6 +3427,63 @@ fn main() {
     type PoolHitSnapshot = (u64, String, u64, f64, Vec<i64>, String, std::time::Instant);
     let mut pending_hit_pool: Option<PoolHitSnapshot> = None;
     let mut pool_hit_ack: Option<serde_json::Value> = None;
+    // M-b ready-hit slot: a mined face held for immediate resubmission —
+    // either a height-mismatch/stale rejection (the work was real; the
+    // ordering just was not on this height yet — resubmit the moment the
+    // tip opens the height) or a second hit for a height whose primary is
+    // still in flight (submitted only if the primary is refused). At most
+    // one slot: the newest face wins, the stale sweep drops anything the
+    // tip has already passed.
+    #[derive(Clone)]
+    struct ReadyHit {
+        height: u64,
+        hash_hex: String,
+        nonce: u64,
+        unit_ms: f64,
+        face_hex: String,
+    }
+    let mut ready_hit: Option<ReadyHit> = None;
+
+    // work-bound vouch producer state. The producer polls the node tip on a
+    // short cadence and, once the vouch face activates on-chain, signs one
+    // work-bound attestation per fresh tip: it grinds the unit nonce until
+    // the forward's pow digest clears VOUCH_TARGET_BITS (expected
+    // 2^VOUCH_TARGET_BITS forwards on this same GPU), signs the claim into
+    // the face and submits it through the node's {"vouch"} RPC. Pre-
+    // activation every tick is one clock check and one cheap tip query —
+    // zero forwards, byte-path untouched. TN_VOUCH_DISABLE=1 parks it.
+    let mut vouch_last_poll = std::time::Instant::now() - std::time::Duration::from_secs(10);
+    let mut vouched_tips: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut vouch_grind_nonce: u128 = 0;
+    let vouch_disabled = std::env::var("TN_VOUCH_DISABLE").ok().as_deref() == Some("1");
+    // B5 window-batched producer (runs only in the batch lane; the legacy
+    // per-tip branch above stays byte-identical on its own lane). The claim
+    // journal rides the key path so a restarted miner re-arms its live/
+    // ground claims instead of re-grinding them (S3 §2.5).
+    let vouch_slice_forwards: u32 = std::env::var("M8NET_VOUCH_SLICE")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(2)
+        .clamp(1, 64);
+    let vouch_journal = {
+        let mut p = key_path.clone().into_os_string();
+        p.push(".vouch.journal");
+        std::path::PathBuf::from(p)
+    };
+    let mut producer = VouchProducer::restore(vouch_journal, &miner_addr);
+
+    // verify-only mode (TN_VERIFY_ONLY=1): the main loop keeps running its
+    // top-half machinery — verdict drain (GPU serves the committee), wedge
+    // heartbeat, STOP sentinel — and only the block-lottery round is gated
+    // off further down. Parking OUTSIDE the loop was the 2026-12-18 bug: the
+    // verdict jobs drain in-loop, so an outer park starved both committee
+    // legs and froze acceptance (h=65, ~50 min).
+    let verify_only = std::env::var("TN_VERIFY_ONLY").ok().as_deref() == Some("1");
+    if verify_only {
+        eprintln!(
+            "M8NET verify-only mode: mining rounds disabled; committee face serving on {miner_rpc_listen}"
+        );
+    }
 
     loop {
         // Persist forwarder state at the loop top (batched: rewrite only when
@@ -3400,7 +3538,7 @@ fn main() {
             t_alive = std::time::Instant::now();
         }
         // consume a hit answer if the background submitter finished one
-        if let Some((ph, pbh, pnonce, punit_ms, ptoks, rx)) = &mut pending_hit {
+        if let Some((ph, pbh, pnonce, punit_ms, ptoks, pface, rx)) = &mut pending_hit {
             match rx.try_recv() {
                 Ok(answer) => {
                     let ok = answer
@@ -3410,6 +3548,12 @@ fn main() {
                         .map(|o| o["ok"].as_bool().unwrap_or(false))
                         .unwrap_or(false);
                     if ok {
+                        // the height is won: a same-height reserve is dead
+                        // weight now (the node accepts one block per height)
+                        if ready_hit.as_ref().map(|r| r.height) == Some(*ph) {
+                            println!("M8NET ready hit h={ph} discarded (the height just landed)");
+                            ready_hit = None;
+                        }
                         let hitr = &answer.as_ref().unwrap()["hitr"];
                         let bh_raw = hitr["hash"].as_str().unwrap_or("").to_string();
                         let forwarded = hitr["forwarded"].as_bool().unwrap_or(false);
@@ -3473,11 +3617,13 @@ fn main() {
                             .and_then(|o| o["err"].as_str())
                             .unwrap_or("")
                             .to_string();
-                        let stale_class = ["height mismatch", "chain advanced", "stale"]
-                            .iter()
-                            .any(|s| err_text.contains(s));
+                        let stale_class = hit_stale_class(&err_text);
                         let landed = stale_class && tip_hash_is(&node_rpc, pbh);
                         if landed {
+                            if ready_hit.as_ref().map(|r| r.height) == Some(*ph) {
+                                println!("M8NET ready hit h={ph} discarded (the height just landed)");
+                                ready_hit = None;
+                            }
                             println!(
                                 "M8NET HIT h={ph} (recovered: hitr said {err_text:?} but tip == our hash) nonce={pnonce} unit_ms={punit_ms:.0} hash={}.. toks={ptoks:?}",
                                 &pbh[..16.min(pbh.len())]
@@ -3504,6 +3650,23 @@ fn main() {
                             }
                         } else {
                             println!("M8NET hit rejected h={ph}: {answer:?}");
+                            // M-b: a stale-class rejection means the work was
+                            // real but the ordering was not on this height (or
+                            // already moved past it) — arm the ready slot so
+                            // the face resubmits the moment its height opens
+                            // again; the tip sweep drops it if the chain moved
+                            // on. A typed non-stale rejection is a dead face —
+                            // never held.
+                            if stale_class && ready_hit.is_none() {
+                                println!("M8NET hit h={ph} face retained for resubmit (ready slot)");
+                                ready_hit = Some(ReadyHit {
+                                    height: *ph,
+                                    hash_hex: pbh.clone(),
+                                    nonce: *pnonce,
+                                    unit_ms: *punit_ms,
+                                    face_hex: pface.clone(),
+                                });
+                            }
                         }
                     }
                     pending_hit = None;
@@ -3521,7 +3684,7 @@ fn main() {
         // (tnet_core::keys::vr_sig_* — the ONE implementation, same builder the
         // ordering verifies through). ok=false rejections sign through the
         // zeroed-slot branch: a lying rejection is attributable to this key.
-        while let Ok((vseed, vnonce, vheight, vminer, back)) = job_rx.try_recv() {
+        while let Ok((vseed, vnonce, vheight, vminer, extra_seeds, back)) = job_rx.try_recv() {
             pending_verify_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             // re-probe the stop file at EVERY job boundary — the queue
             // drains serially (one full forward per job) and the loop-bottom
@@ -3535,6 +3698,87 @@ fn main() {
                 break;
             }
             let t0v = std::time::Instant::now();
+            // Activation-gated vouch-work answers: ONE forward per requested
+            // extra seed, the exact same shape as the block unit
+            // (prompt_from_seed(151936, 384) + draws + digest chain — the
+            // node derived these seeds as
+            // sha256(DOMAIN_VOUCH_WORK || block_hash || signer || nonce)).
+            // A failed forward answers ok=false with zeroed digests — the
+            // entry is never omitted (the signed preimage carries one
+            // (seed, logits) pair per requested seed) and the node's
+            // semantic layer rejects on ok=false. An empty list (legacy
+            // request) runs no extra forwards and adds no key to the answer.
+            let zero32 = "00".repeat(32);
+            let extra_answers: Vec<([u8; 32], String, String, bool)> =
+                extra_forward_answers_with_beats(
+                    &extra_seeds,
+                    |es| {
+                        let unit = (|| -> Result<(String, String, bool), String> {
+                            let prompt = pow2_pcg64::prompt_from_seed(es, 151936, 384);
+                            let dr = draws_bytes(es, 4, dom_draws);
+                            let (toks, ld) = forward_unit(es, &dr, prompt)?;
+                            let tag = format!("vidi/mainnet/v0/pow/v1|{ld}"); // [domain-string substitution note]
+                            let pd = {
+                                let mut hh = Sha256::new();
+                                hh.update(b"vidi/mainnet/v0/fx/v1|"); // [domain-string substitution note]
+                                hh.update(tag.as_bytes());
+                                hh.update(b"|int64|(4,)|");
+                                for t in &toks {
+                                    hh.update(t.to_le_bytes());
+                                }
+                                hh.update(b";");
+                                hexs(&hh.finalize())
+                            };
+                            // the ok verdict reads the single height-derived
+                            // source (S3 §6): vheight is the carrying block
+                            // height the job tuple carries, so a batch-active
+                            // height judges at the batch bits and every
+                            // pre-batch height keeps today's constant —
+                            // monotone, so an 8-bit claim can never be judged
+                            // under a 4-bit target it fails
+                            let ok = tnet_core::validate::check_target_v2(
+                                &pd,
+                                tnet_core::v03::vouch_target_bits_at(vheight),
+                            );
+                            Ok((ld, pd, ok))
+                        })();
+                        match unit {
+                            Ok((ld, pd, ok)) => (*es, ld, pd, ok),
+                            Err(_) => (*es, zero32.clone(), zero32.clone(), false),
+                        }
+                    },
+                    wedge_beat,
+                );
+            // (seed, logits) pairs for the verdict preimage's extra section:
+            // decoded from the answers above (a zeroed-digest failure entry
+            // still binds — the node decodes the same hex it checks).
+            let extra_pairs: Vec<([u8; 32], [u8; 32])> = extra_answers
+                .iter()
+                .map(|(s, ld, _, _)| {
+                    let lg = hexb_v(ld)
+                        .ok()
+                        .filter(|b| b.len() == 32)
+                        .map(|b| {
+                            let mut a = [0u8; 32];
+                            a.copy_from_slice(&b);
+                            a
+                        })
+                        .unwrap_or([0u8; 32]);
+                    (*s, lg)
+                })
+                .collect();
+            // JSON answers, attached ONLY when the request carried
+            // extra_seeds (a legacy request gets a byte-identical answer);
+            // the node builds its expected signature fields from THESE
+            // entries, so the pairs cannot ride unsigned.
+            let extra_json: Vec<serde_json::Value> = extra_answers
+                .iter()
+                .map(|(s, ld, pd, ok)| {
+                    serde_json::json!({
+                        "seed": hexs(s), "logits_digest": ld, "pow_digest": pd, "ok": ok,
+                    })
+                })
+                .collect();
             let resp = match (|| -> Result<(Vec<i64>, String, String, String), String> {
                 let prompt = pow2_pcg64::prompt_from_seed(&vseed, 151936, 384);
                 let ps = {
@@ -3563,11 +3807,17 @@ fn main() {
                 Ok((toks, ld, pd, ps)) => {
                     let mut r = serde_json::json!({"vr": {"ok": true, "err": null,
                         "toks": toks, "logits_digest": ld, "pow_digest": pd, "prompt_sha": ps}});
+                    // additive vouch answers ride only when requested (a
+                    // legacy request keeps its byte-identical answer shape)
+                    if !extra_seeds.is_empty() {
+                        r["vr"]["extra"] = serde_json::Value::Array(extra_json.clone());
+                    }
                     match tnet_core::keys::vr_sig_sign(&miner_sk, &tnet_core::keys::VrSignFields {
                         seed: &vseed, nonce: vnonce, height: vheight, miner: &vminer,
                         ok: true, toks: &r["vr"]["toks"].as_array().cloned().unwrap_or_default()
                             .iter().filter_map(|x| x.as_i64()).collect::<Vec<i64>>(),
                         logits_digest_hex: ld.as_str(), pow_digest_hex: pd.as_str(), prompt_sha_hex: ps.as_str(),
+                        extra: &extra_pairs,
                     }) {
                         Ok(sig) => {
                             r["vr"]["pk"] = serde_json::Value::String(hexs(&miner_pk_bytes));
@@ -3620,9 +3870,15 @@ fn main() {
                 Err(e) => {
                     let mut r = serde_json::json!({"vr": {"ok": false, "err": e, "toks": null,
                         "logits_digest": null, "pow_digest": null, "prompt_sha": null}});
+                    // additive vouch answers ride a rejection verdict too (a
+                    // legacy request keeps its byte-identical answer shape)
+                    if !extra_seeds.is_empty() {
+                        r["vr"]["extra"] = serde_json::Value::Array(extra_json.clone());
+                    }
                     match tnet_core::keys::vr_sig_sign(&miner_sk, &tnet_core::keys::VrSignFields {
                         seed: &vseed, nonce: vnonce, height: vheight, miner: &vminer,
                         ok: false, toks: &[], logits_digest_hex: "", pow_digest_hex: "", prompt_sha_hex: "",
+                        extra: &extra_pairs,
                     }) {
                         Ok(sig) => {
                             r["vr"]["pk"] = serde_json::Value::String(hexs(&miner_pk_bytes));
@@ -3917,6 +4173,10 @@ fn main() {
                     .unwrap_or(false);
                 let tip_landed = !ok && tip_hash_is(&node_rpc, &pbh2);
                 if ok || tip_landed {
+                    if ready_hit.as_ref().map(|r| r.height) == Some(ph2) {
+                        println!("M8NET ready hit h={ph2} discarded (the height just landed)");
+                        ready_hit = None;
+                    }
                     println!(
                         "M8NET HIT h={ph2} (pool relay{}) nonce={pnonce2} unit_ms={punit2:.0} hash={}.. toks={ptoks2:?}",
                         if ok { " ack" } else { " tip-reconciled" },
@@ -3947,8 +4207,11 @@ fn main() {
                     // acceptance per height makes the duplicate safe; without
                     // this the block reward was lost permanently.
                     eprintln!("M8NET hit: pool relay lost h={ph2}; one direct-node resubmit of the same face");
-                    let req2 = serde_json::json!({"hit": {"face": pface2,
-                        "verify_rpc": miner_rpc_listen.clone()}});
+                    let req2 = hit_req(
+                        &pface2,
+                        pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) == 0,
+                        &miner_rpc_listen,
+                    );
                     match hit_submit_once(&node_rpc, &req2, 12) {
                         Ok(v) => {
                             let ok2 = v
@@ -3983,9 +4246,27 @@ fn main() {
                                     pending_fwd.push(fwd_h);
                                 }
                             } else {
+                                let err2 = v
+                                    .get("hitr")
+                                    .and_then(|o| o["err"].as_str())
+                                    .unwrap_or("")
+                                    .to_string();
                                 println!(
                                     "M8NET hit rejected h={ph2} (direct resubmit): hitr ok={ok2} hash={bh2s}"
                                 );
+                                // M-b: the face was real, the ordering was
+                                // simply behind — arm the ready slot exactly
+                                // like the node-path rejection above.
+                                if hit_stale_class(&err2) && ready_hit.is_none() {
+                                    println!("M8NET hit h={ph2} face retained for resubmit (ready slot)");
+                                    ready_hit = Some(ReadyHit {
+                                        height: ph2,
+                                        hash_hex: pbh2.clone(),
+                                        nonce: pnonce2,
+                                        unit_ms: punit2,
+                                        face_hex: pface2.clone(),
+                                    });
+                                }
                             }
                         }
                         Err(e) => {
@@ -3996,6 +4277,26 @@ fn main() {
                     }
                 } else {
                     println!("M8NET hit rejected h={ph2} (pool relay): {ack:?}");
+                    // M-b: the relay's height gate was behind the miner (the
+                    // measured "got N+1 want N" flight-window reject) — the
+                    // face is retained and resubmits the moment the tip opens
+                    // its height, instead of being discarded and re-mined
+                    // (30s+ of lead work lost per the pool deep-dive).
+                    let err3 = ack
+                        .as_ref()
+                        .and_then(|a| a.get("err"))
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("");
+                    if hit_stale_class(err3) && ready_hit.is_none() {
+                        println!("M8NET hit h={ph2} face retained for resubmit (ready slot)");
+                        ready_hit = Some(ReadyHit {
+                            height: ph2,
+                            hash_hex: pbh2.clone(),
+                            nonce: pnonce2,
+                            unit_ms: punit2,
+                            face_hex: pface2.clone(),
+                        });
+                    }
                 }
                 tip = None; // force a tip refresh
             }
@@ -4161,6 +4462,57 @@ fn main() {
         }
         let (tip_h, prev_hex) = tip.clone().unwrap();
         let h = tip_h + 1; // TIP returns the chain-top height; height to mine = +1
+        // M-b ready-hit service: a retained face whose height just OPENED
+        // resubmits FIRST — the forward work is already done, and the
+        // ordering's single-acceptance-per-height makes the resubmit safe;
+        // a retained face the tip has already passed is dead and dropped.
+        // The slot never overlaps an in-flight hit (the promotion guard).
+        if let Some(r) = ready_hit.clone() {
+            if r.height < h {
+                println!("M8NET ready hit h={} dropped (tip passed it)", r.height);
+                ready_hit = None;
+            } else if r.height == h
+                && pending_hit.is_none()
+                && pending_hit_pool.is_none()
+            {
+                println!("M8NET ready hit h={} resubmitting (height opened)", r.height);
+                let advertise =
+                    pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) == 0;
+                let mut dispatched = false;
+                if let Some(pl) = &pool {
+                    let hit_line = hit_req(&r.face_hex, advertise, &miner_rpc_listen)
+                        .to_string();
+                    if pool_write_line(pl, &hit_line) {
+                        pending_hit_pool = Some((
+                            r.height,
+                            r.hash_hex.clone(),
+                            r.nonce,
+                            r.unit_ms,
+                            Vec::new(),
+                            r.face_hex.clone(),
+                            std::time::Instant::now(),
+                        ));
+                        dispatched = true;
+                    }
+                }
+                if !dispatched {
+                    let req = hit_req(&r.face_hex, advertise, &miner_rpc_listen);
+                    let rx = spawn_hit_submit(&node_rpc, req);
+                    pending_hit = Some((
+                        r.height,
+                        r.hash_hex.clone(),
+                        r.nonce,
+                        r.unit_ms,
+                        Vec::new(),
+                        r.face_hex,
+                        rx,
+                    ));
+                }
+                ready_hit = None;
+                tip = None; // force a tip refresh
+                continue;
+            }
+        }
         // C4 partial reconciliation (chain-authoritative): entries beyond the
         // chain tip cannot be real — trim once, on the first tip we see
         {
@@ -4300,14 +4652,17 @@ fn main() {
                 }
             }
         }
-        if pending_hit.is_some() || pending_hit_pool.is_some() {
-            // a hit is in flight: the loop top serves verify jobs and consumes
-            // the answer — mining another unit for this height would be wasted.
-            // The pool session face above already ran this pass, so a dead
-            // pool revives the session even while this drain holds the loop.
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            continue;
-        }
+        // M-a (batch mining): the hit-in-flight PARK is gone. Mining another
+        // unit while the acceptance is pending is exactly the throughput the
+        // pool deep-dive measured as lost ("2 units/67s" against winners
+        // producing a new hit within 2s): the loop now keeps refreshing the
+        // tip and mining through the acceptance window, a same-height hit
+        // lands in the M-b ready slot (submitted only if the primary is
+        // refused), and a next-height hit rides the normal path. The
+        // single-in-flight invariant is untouched — at most one primary hit
+        // plus the ready slot — and the verdict-priority faces above (the
+        // (a) drain and the yields gate at the template fetch) already
+        // bound every GPU unit between committee jobs.
         // Ack-timeout sweep: the pool answers a forward report inline on the
         // same socket, so an ack that never lands means the FIFO desynced
         // (a stale reply drained after a reconnect shifts every match by
@@ -4635,6 +4990,231 @@ fn main() {
         // queue cap (16) — a hostile verify flood cannot pin the miner
         // forever, and the node's own judgment cadence is per accepted
         // block.
+        // work-bound vouch producer tick — runs BEFORE the verify-only gate
+        // so a verdict-only card still vouches (after 3400 its staking
+        // income depends on exactly this). Verdict jobs always go first: the
+        // grind breaks out whenever the committee queue is non-empty and
+        // resumes on a later tick.
+        if !vouch_disabled && vouch_last_poll.elapsed() >= std::time::Duration::from_secs(3) {
+            vouch_last_poll = std::time::Instant::now();
+            let tip_req = serde_json::json!({"tip": {}});
+            let got_tip: Result<(u64, [u8; 32]), String> = (|| {
+                let mut link =
+                    dial_node(&node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+                link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .map_err(|e| format!("set_read_timeout: {e}"))?;
+                link.write_all(format!("{tip_req}\n").as_bytes())
+                    .map_err(|e| format!("send: {e}"))?;
+                let mut r = std::io::BufReader::new(link);
+                let mut line = String::new();
+                read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
+                let v: serde_json::Value = serde_json::from_str(line.trim())
+                    .map_err(|e| format!("decode: {e} (raw={line:?})"))?;
+                let t = v.get("tip").ok_or("missing tip key")?;
+                let th = t["height"].as_u64().ok_or("tip height")?;
+                let hs = t["hash"].as_str().ok_or("tip hash")?;
+                let hb = tnet_core::tx::hex_to_bytes(hs).map_err(|e| format!("tip hash hex: {e}"))?;
+                let arr: [u8; 32] = hb.try_into().map_err(|_| "tip hash length".to_string())?;
+                Ok((th, arr))
+            })();
+            if let Ok((tip_h, tip_hash)) = got_tip {
+                match vouch_producer_lane(tip_h + 1) {
+                    // shipped gates (both None): fully inert — no grind, no
+                    // submit, no probe; even TN_VOUCH_DISABLE is redundant
+                    // while the gates are shut (pinned by the lane test)
+                    VouchLane::Inert => {}
+                    VouchLane::LegacyPerTip => {
+                        if !vouched_tips.contains(&hexs(&tip_hash))
+                        {
+                            let signer = miner_addr;
+                            let (claim, next_nonce) = grind_vouch_work(
+                                &tip_hash,
+                                &signer,
+                                vouch_grind_nonce,
+                                dom_draws,
+                                stop_file_set,
+                                || pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) > 0,
+                                &mut forward_unit,
+                                wedge_beat,
+                            );
+                            vouch_grind_nonce = next_nonce;
+                            if let Some((nonce_bytes, ldb)) = claim {
+                                vouch_grind_nonce += 1;
+                                let mut v = tnet_core::v03::VouchV03 {
+                                    signer,
+                                    block_hash: tip_hash,
+                                    work_nonce: nonce_bytes,
+                                    work_logits: ldb,
+                                    sig: Vec::new(),
+                                };
+                                let built = tnet_core::v03::sign_vouch(&miner_sk, &miner_pk_bytes, &mut v)
+                                    .and_then(|_| tnet_core::v03::encode_vouch_v03(&v));
+                                match built {
+                                    Ok(face) => {
+                                        let req = serde_json::json!({"vouch": {"face": hexs(&face)}});
+                                        let sent: Result<String, String> = (|| {
+                                            let mut link =
+                                                dial_node(&node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+                                            link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                                                .map_err(|e| format!("set_read_timeout: {e}"))?;
+                                            link.write_all(format!("{req}\n").as_bytes())
+                                                .map_err(|e| format!("send: {e}"))?;
+                                            let mut r = std::io::BufReader::new(link);
+                                            let mut line = String::new();
+                                            read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
+                                            Ok(line.trim().to_string())
+                                        })();
+                                        match sent {
+                                            Ok(ans) if vouch_submit_accepted(&ans) => {
+                                                println!("M8NET vouch h={tip_h} submitted: {ans}");
+                                                // only an ACCEPTED submit marks the tip: an
+                                                // interrupted grind (verdict contention /
+                                                // STOP), a failed submit, or a node refusal
+                                                // must retry on the next tick, resuming from
+                                                // the monotonic grind nonce
+                                                if vouched_tips.len() > 1024 {
+                                                    vouched_tips.clear();
+                                                }
+                                                vouched_tips.insert(hexs(&tip_hash));
+                                            }
+                                            Ok(ans) => println!("M8NET vouch h={tip_h} refused: {ans}"),
+                                            Err(e) => eprintln!("M8NET vouch h={tip_h} submit: {e}"),
+                                        }
+                                    }
+                                    Err(e) => eprintln!("M8NET vouch build: {e}"),
+                                }
+                            }
+                        }
+                    }
+                    VouchLane::BatchPipeline => {
+                        // B5 window-batched producer (S3): one tick = advance
+                        // (expiry / reorg probe / re-assert / ground promotion /
+                        // grind abort / re-point) + one 2-forward grind slice.
+                        // Verdict jobs always outrank the slice — the slice's
+                        // per-iteration committee-busy probe breaks to the drain
+                        // within one forward, so the tick can never starve the
+                        // committee. The claim anchors to the tip AT GRIND
+                        // START and the slice reuses that anchor across ticks
+                        // (re-taking the tip mid-attempt would change the grind
+                        // target and waste every forward already spent).
+                        let submit = |face_hex: &str| -> VouchSubmitOutcome {
+                            let req = serde_json::json!({"vouch": {"face": face_hex}});
+                            (|| -> Result<String, String> {
+                                let mut link = dial_node(&node_rpc, None)
+                                    .map_err(|e| format!("connect: {e}"))?;
+                                link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                                    .map_err(|e| format!("set_read_timeout: {e}"))?;
+                                link.write_all(format!("{req}\n").as_bytes())
+                                    .map_err(|e| format!("send: {e}"))?;
+                                let mut r = std::io::BufReader::new(link);
+                                let mut line = String::new();
+                                read_line_capped(&mut r, &mut line)
+                                    .map_err(|e| format!("read: {e}"))?;
+                                Ok(line.trim().to_string())
+                            })()
+                            .map(|ans| {
+                                if vouch_submit_accepted(&ans) {
+                                    VouchSubmitOutcome::Accepted
+                                } else {
+                                    VouchSubmitOutcome::Refused
+                                }
+                            })
+                            .unwrap_or(VouchSubmitOutcome::Transport)
+                        };
+                        let anchor_alive = |hash_hex: &str| -> Result<bool, ()> {
+                            let req = serde_json::json!({"block": {"hash": hash_hex}});
+                            let ans = (|| -> Result<String, String> {
+                                let mut link = dial_node(&node_rpc, None)
+                                    .map_err(|e| format!("connect: {e}"))?;
+                                link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                                    .map_err(|e| format!("set_read_timeout: {e}"))?;
+                                link.write_all(format!("{req}\n").as_bytes())
+                                    .map_err(|e| format!("send: {e}"))?;
+                                let mut r = std::io::BufReader::new(link);
+                                let mut line = String::new();
+                                read_line_capped(&mut r, &mut line)
+                                    .map_err(|e| format!("read: {e}"))?;
+                                Ok(line.trim().to_string())
+                            })()
+                            .map_err(|_| ())?;
+                            let v: serde_json::Value =
+                                serde_json::from_str(&ans).map_err(|_| ())?;
+                            // the typed face: an unknown hash is a definitive
+                            // orphan answer; any other err (or a transport
+                            // failure above) is NOT evidence — the claim stays
+                            if let Some(err) = v.get("err").and_then(|e| e.as_str()) {
+                                if err.starts_with("unknown block hash") {
+                                    Ok(false)
+                                } else {
+                                    Err(())
+                                }
+                            } else {
+                                Ok(true)
+                            }
+                        };
+                        let grind = |anchor: &[u8; 32],
+                                         start_nonce: u128,
+                                         bits: usize,
+                                         max_forwards: u32|
+                         -> (Option<VouchClaim>, u128) {
+                            grind_vouch_work_sliced(
+                                anchor,
+                                &miner_addr,
+                                start_nonce,
+                                dom_draws,
+                                stop_file_set,
+                                || {
+                                    pending_verify_jobs
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                        > 0
+                                },
+                                &mut forward_unit,
+                                wedge_beat,
+                                max_forwards,
+                                bits,
+                            )
+                        };
+                        let sign_encode = |claim: VouchClaim,
+                                           anchor: [u8; 32]|
+                         -> Result<String, String> {
+                            let (nonce_bytes, ldb) = claim;
+                            let mut v = tnet_core::v03::VouchV03 {
+                                signer: miner_addr,
+                                block_hash: anchor,
+                                work_nonce: nonce_bytes,
+                                work_logits: ldb,
+                                sig: Vec::new(),
+                            };
+                            tnet_core::v03::sign_vouch(&miner_sk, &miner_pk_bytes, &mut v)
+                                .and_then(|_| tnet_core::v03::encode_vouch_v03(&v))
+                                .map(|f| hexs(&f))
+                        };
+                        producer.tick(
+                            tip_h,
+                            tip_hash,
+                            vouch_slice_forwards,
+                            grind,
+                            submit,
+                            anchor_alive,
+                            sign_encode,
+                        );
+                    }
+                }
+            }
+        }
+        // verify-only gate: placed AFTER the verdict drain — the loop keeps
+        // draining verdicts (the committee's GPU work), stamping the
+        // heartbeat and honoring STOP; only the block-lottery round below is
+        // skipped. Gating before the drain was the 2026-12-18 freeze.
+        if verify_only {
+            wedge_beat();
+            if stop_file_set() {
+                eprintln!("M8NET STOP sentinel seen (verify-only); exiting");
+                std::process::exit(0);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            continue;
+        }
         if pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) > 0 {
             continue;
         }
@@ -4714,10 +5294,11 @@ fn main() {
                 seals.push(dec);
                 seals_hex.push(hex);
             }
-            // vouches_echo: the verified vouches riding this
+            // vouches_echo: the verified vouch ENTRIES riding this
             // draft — see vouches_of_template (DEFAULT EMPTY: a pre-vouch
-            // template carries no field, byte-compatible both ways)
-            let (vouches, vouches_hex) = vouches_of_template(t)?;
+            // template carries no field, byte-compatible both ways; the
+            // height gates the dual-form REF echo at the batch activation)
+            let (vouches, vouches_hex) = vouches_of_template(t, height)?;
             // the escrow leaf is keyed by (address, height): a root computed
             // for another miner can never match ours — assert the echo
             if t["miner"].as_str().ok_or("template miner")? != hexs(&miner_addr) {
@@ -5194,6 +5775,32 @@ fn main() {
         };
         let my_hash = tnet_core::v03::block_hash_v03(&block).expect("local header hash");
         let bh = hexs(&my_hash);
+        // M-a (batch mining): with a hit already in flight, this face is the
+        // same-height reserve — it goes to the M-b ready slot instead of the
+        // wire, and submits the moment the primary is refused. The lottery
+        // itself keeps mining through the acceptance window (the park is
+        // gone below), so this is the natural second hit of the height.
+        if pending_hit.is_some() || pending_hit_pool.is_some() {
+            if let Some(old) = &ready_hit {
+                println!(
+                    "M8NET ready hit h={} discarded (a newer face takes the slot)",
+                    old.height
+                );
+            }
+            println!(
+                "M8NET hit h={h} held as the ready reserve (a hit for this height is already in flight)"
+            );
+            ready_hit = Some(ReadyHit {
+                height: h,
+                hash_hex: bh.clone(),
+                nonce: nonce.wrapping_sub(1),
+                unit_ms,
+                face_hex: hexs(&face),
+            });
+            tip = None; // force a tip refresh
+            nonce = nonce.wrapping_add(1);
+            continue;
+        }
         // S2-b §2 (wire contract): pool mode relays the hit THROUGH the pool —
         // route_hit forwards it (with the L2 delegation advertisement) to the
         // node and opens the settlement obligation keyed by the block's
@@ -5202,8 +5809,12 @@ fn main() {
         // direct-node submit below (degradation face — the block must not be
         // lost on a pool hiccup).
         if let Some(pl) = &pool {
-            let hit_line = serde_json::json!({"hit": {"face": hexs(&face), "verify_rpc": miner_rpc_listen.clone()}})
-                .to_string();
+            let hit_line = hit_req(
+                &hexs(&face),
+                pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) == 0,
+                &miner_rpc_listen,
+            )
+            .to_string();
             if pool_write_line(pl, &hit_line) {
                 tip = None; // force a tip refresh
                 nonce = nonce.wrapping_add(1);
@@ -5229,67 +5840,33 @@ fn main() {
         // ordering recomputes THIS block on the hitting miner (same backend
         // that produced the hit) instead of its configured fallback verifier.
         // Old orderings ignore the extra field — wire compatible both ways.
-        let req = serde_json::json!({"hit": {"face": hexs(&face), "verify_rpc": miner_rpc_listen.clone()}});
-        let (hit_tx, hit_rx) = std::sync::mpsc::channel::<Result<serde_json::Value, String>>();
-        {
-            let node_rpc = node_rpc.clone();
-            std::thread::spawn(move || {
-                // V2-1/V2-2 (2026-11-18): the ordering may stream {"hitp":...}
-                // progress lines while its GPU verify delegation runs. Read a
-                // LINE LOOP with a quiet deadline (TN_HIT_REPLY_QUIET_S,
-                // default 12): progress re-arms the deadline, the hitr answer
-                // returns. TRUE silence (ordering dead / wedged pre-heartbeat)
-                // triggers SAFE RESUBMIT of the SAME face: same height+bytes
-                // means the ordering's acceptance is single per height — a
-                // duplicate can never double-enter; a stale-class reject is
-                // reconciled at the loop top against the chain tip. Attempts
-                // capped (TN_HIT_SUBMIT_ATTEMPTS, 1..=5, default 3; backoff
-                // 2/4/8s).
-                let answer = (|| -> Result<serde_json::Value, String> {
-                    let attempts: u32 = std::env::var("TN_HIT_SUBMIT_ATTEMPTS")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(3)
-                        .clamp(1, 5);
-                    let quiet: u64 = std::env::var("TN_HIT_REPLY_QUIET_S")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        // 0 → set_read_timeout(ZERO) is Err(InvalidInput) in
-                        // std, which failed EVERY attempt before the request
-                        // was even written; huge values parked the hit (and
-                        // mining) for that long. Sane window: 1..=600s.
-                        .unwrap_or(12)
-                        .clamp(1, 600);
-                    let mut last_err = String::new();
-                    for attempt in 1..=attempts {
-                        if attempt > 1 {
-                            let backoff = 2u64.saturating_pow(attempt - 1).min(8);
-                            eprintln!(
-                                "M8NET hit: quiet reply — resubmit attempt {attempt}/{attempts} (same face, nonce unchanged) after {backoff}s"
-                            );
-                            std::thread::sleep(std::time::Duration::from_secs(backoff));
-                        }
-                        match hit_submit_once(&node_rpc, &req, quiet) {
-                            Ok(v) => return Ok(v),
-                            Err(e) => last_err = e,
-                        }
-                    }
-                    Err(last_err)
-                })();
-                let _ = hit_tx.send(answer);
-            });
-        }
+        // N1: the advertisement yields to a busy verify queue (hit_req).
+        let req = hit_req(
+            &hexs(&face),
+            pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) == 0,
+            &miner_rpc_listen,
+        );
+        let hit_rx = spawn_hit_submit(&node_rpc, req);
         // the answer is consumed at the loop top while verify jobs keep being
         // served; the block is already submitted, so nothing may be mined for
         // this height again
         tip = None; // force a tip refresh
         nonce = nonce.wrapping_add(1);
-        pending_hit = Some((h, bh, nonce - 1, unit_ms, toks.clone(), hit_rx));
+        pending_hit = Some((h, bh, nonce - 1, unit_ms, toks.clone(), hexs(&face), hit_rx));
         continue;
     }
 }
 
 // ---- network-loop helpers (new; not part of the cloned segment)
+/// The stale rejection class: the face was REAL work but the ordering/pool
+/// was not on this height yet (or already moved past it) — the M-b ready
+/// slot retains such a face for resubmit, never a typed non-stale refusal.
+fn hit_stale_class(err_text: &str) -> bool {
+    ["height mismatch", "chain advanced", "stale"]
+        .iter()
+        .any(|s| err_text.contains(s))
+}
+
 /// The hitr wire-equality gate: `Ok((bh, forwarded_ack))` with the hash to
 /// record — the echoed hash, or the local hash for a hash-less forwarded
 /// ack (a follower answers ok:true with only "forwarded":true, the same
@@ -5323,6 +5900,724 @@ fn stop_file_set() -> bool {
         .map(|p| std::fs::metadata(p).is_ok())
         .unwrap_or(false)
 }
+
+/// One completed forward's output: tokens + logits digest hex (the same
+/// (toks, ld) pair every forward path returns).
+type VouchForward = Result<(Vec<i64>, String), String>;
+
+/// A cleared work claim: the nonce the hit ran at + the forward's own
+/// logits digest (both ride the signed vouch face).
+type VouchClaim = ([u8; 32], [u8; 32]);
+
+/// The verdict job's extra forward driver (vouch-work answers): ONE
+/// forward per requested seed, in request order, with the wedge
+/// watchdog fed after EACH forward completes. A vouch-bearing verdict
+/// job runs 1+N full forwards inside one watchdog window — without a
+/// per-extra stamp both committee legs sit silent past
+/// M8NET_WATCHDOG_SECS mid-verdict and the supervisor kills a healthy
+/// miner, so the chain cannot accept vouch-carrying blocks. The beat
+/// is the same stamp the drain boundary uses: a deterministic stamp
+/// per completed forward, no latency guesses. An empty seed list (a
+/// legacy request) runs no forward and stamps nothing.
+fn extra_forward_answers_with_beats<T>(
+    seeds: &[[u8; 32]],
+    mut forward: impl FnMut(&[u8; 32]) -> T,
+    mut beat: impl FnMut(),
+) -> Vec<T> {
+    seeds
+        .iter()
+        .map(|s| {
+            let r = forward(s);
+            // the forward may hold this job for another full-forward
+            // wall clock: stamp the heartbeat at each completion so a
+            // (1+N)-forward job cannot go silent past the watchdog
+            beat();
+            r
+        })
+        .collect()
+}
+
+/// One vouch-producer grind tick: derive the work unit from
+/// (anchor hash, signer, monotonic nonce), forward it, and return the
+/// claim whose pow digest clears [`VOUCH_TARGET_BITS`]. Three liveness
+/// faces ride every iteration:
+/// - verdict-first: the committee queue outranks the grind;
+/// - the STOP sentinel, probed at EVERY iteration boundary with the
+///   drain loop's graceful-exit semantics — a 4096-miss grind at one
+///   full forward per miss would hold the main loop for hours with
+///   the control plane silent; an interrupted tick leaves the claim
+///   empty, so it submits nothing and the tip stays unmarked;
+/// - the wedge beat, stamped after each completed forward, so a miss
+///   streak cannot chain forwards inside a single watchdog window and
+///   get killed mid-grind (~660s watchdog vs one forward per stamp).
+///
+/// Returns (claim, next nonce): claim None leaves the tip unmarked so
+/// the next tick resumes from the monotonic nonce; a hit advances
+/// past its own nonce (the producer's post-claim advance, kept
+/// byte-identical).
+///
+/// Legacy full-attempt shape: the 4096 cap and the shipped
+/// [`VOUCH_TARGET_BITS`] constant, exactly as the A3 liveness pins call
+/// it. The window-batched producer drives [`grind_vouch_work_sliced`]
+/// directly.
+#[allow(clippy::too_many_arguments)] // three liveness probes + the forward/beat pair ride one tick; bundling them hides the face the call site feeds
+fn grind_vouch_work(
+    tip_hash: &[u8; 32],
+    signer: &[u8; 33],
+    start_nonce: u128,
+    dom_draws: &[u8],
+    stop: impl Fn() -> bool,
+    committee_busy: impl Fn() -> bool,
+    forward: impl FnMut(&[u8; 32], &[u8], Vec<i64>) -> VouchForward,
+    beat: impl FnMut(),
+) -> (Option<VouchClaim>, u128) {
+    grind_vouch_work_sliced(
+        tip_hash,
+        signer,
+        start_nonce,
+        dom_draws,
+        stop,
+        committee_busy,
+        forward,
+        beat,
+        4096,
+        tnet_core::v03::VOUCH_TARGET_BITS,
+    )
+}
+
+/// Sliced grind core (B5 producer, S3 §2.4): the same loop, forward and
+/// digest face as [`grind_vouch_work`], bounded by `max_forwards` per call
+/// (the producer passes a 2-forward slice so the grind, the mining lottery
+/// and the verdict drain rotate inside the main loop instead of one grind
+/// holding the card for hours) and targeting `bits` — the producer feeds
+/// `vouch_target_bits_at(anchor_h + 1)` so the grind target stays on the
+/// single height-derived source. Exhausting `max_forwards` without a hit
+/// returns (None, next nonce): the caller keeps the anchor and the nonce in
+/// its continuation state and the next slice resumes exactly where this one
+/// stopped. An anchor change (re-grind) restarts from the monotonic nonce —
+/// the seed binds (hash, signer, nonce), so no work is silently reused.
+#[allow(clippy::too_many_arguments)] // three liveness probes + the forward/beat pair ride one tick; bundling them hides the face the call site feeds
+fn grind_vouch_work_sliced(
+    tip_hash: &[u8; 32],
+    signer: &[u8; 33],
+    start_nonce: u128,
+    dom_draws: &[u8],
+    stop: impl Fn() -> bool,
+    committee_busy: impl Fn() -> bool,
+    mut forward: impl FnMut(&[u8; 32], &[u8], Vec<i64>) -> VouchForward,
+    mut beat: impl FnMut(),
+    max_forwards: u32,
+    bits: usize,
+) -> (Option<VouchClaim>, u128) {
+    let mut nonce = start_nonce;
+    for _ in 0..max_forwards {
+        // verdict-first: the committee queue outranks the grind
+        if committee_busy() {
+            break;
+        }
+        // stop-file probe at every iteration boundary — the loop-bottom
+        // check is unreachable inside a long grind (2026-11-30 starvation
+        // family). Nothing is submitted from an interrupted tick.
+        if stop() {
+            println!("M8NET stop-file detected in vouch grind, stopping (nothing submitted)");
+            break;
+        }
+        let mut nonce_bytes = [0u8; 32];
+        nonce_bytes[16..].copy_from_slice(&nonce.to_be_bytes());
+        let ps = tnet_core::v03::vouch_work_prompt_seed(tip_hash, signer, &nonce_bytes);
+        let prompt = pow2_pcg64::prompt_from_seed(
+            &ps,
+            tnet_core::v03::VOUCH_WORK_VOCAB,
+            tnet_core::v03::VOUCH_WORK_SEQ,
+        );
+        let dr = draws_bytes(&ps, 4, dom_draws);
+        let fwd = forward(&ps, &dr, prompt);
+        // the forward may hold the card for a full unit wall clock:
+        // feed the watchdog per completed forward, miss or hit
+        beat();
+        let (toks, ld) = match fwd {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("M8NET vouch forward: {e}");
+                break;
+            }
+        };
+        let pow_hex = tnet_core::validate::pow_digest_of(&toks, &ld);
+        if tnet_core::validate::check_target_v2(&pow_hex, bits) {
+            let mut ldb = [0u8; 32];
+            let mut ok = true;
+            for i in 0..32 {
+                match u8::from_str_radix(&ld[i * 2..i * 2 + 2], 16) {
+                    Ok(b) => ldb[i] = b,
+                    Err(e) => {
+                        eprintln!("M8NET vouch ld hex: {e}");
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return (Some((nonce_bytes, ldb)), nonce + 1);
+            }
+            break;
+        }
+        nonce += 1;
+    }
+    (None, nonce)
+}
+
+/// The node's vouch-receive answer face: ONLY `{"vouch":{"ok":true,...}}`
+/// counts as a submitted vouch. A connect error, an undecodable body, or
+/// the node's typed `ok:false` refusal all leave the tip unmarked so the
+/// producer retries on the next tick — recording a refused face as vouched
+/// retired that tip's vouch on a failed send (the face never reached the
+/// chain and the tick never came back for it).
+fn vouch_submit_accepted(ans: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(ans)
+        .ok()
+        .and_then(|v| v.get("vouch")?.get("ok")?.as_bool())
+        .unwrap_or(false)
+}
+
+// ---- B5 window-batched vouch producer (S3; seams ruled 2026-12-18) ----
+// The miner grinds ONE claim at a time against a fixed anchor (the tip at
+// grind start), signs it, and submits the FULL face (seam #6: the node, not
+// the miner, assembles Refs — the miner never sees or submits the 97B form).
+// The claim then covers K consecutive carrying bodies anchor-relatively
+// (1 <= carrying - anchor <= vouch_window_at(carrying)); the producer keeps
+// the pipeline full — at most one LIVE (node-accepted, in-window) claim, one
+// GROUND (signed, awaiting promotion) claim and one GRINDING attempt —
+// because at K=8 and the measured 4-7 min block cadence a serial grinder
+// covers only ~72.7% of the duty window (< the 75% compliance line); the
+// overlap cadence is mandatory, not an optimization.
+
+/// The producer lane at a carrying height. Shipped gates are both `None`,
+/// so every height is [`VouchLane::Inert`]: no grind, no submit, no probe —
+/// the producer is fully inert even without TN_VOUCH_DISABLE (pinned).
+/// [`VouchLane::LegacyPerTip`] (vouch gate lit, batch gate shut) keeps the
+/// pre-batch per-tip semantics byte for byte; [`VouchLane::BatchPipeline`]
+/// (batch gate lit) runs the state machine below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VouchLane {
+    Inert,
+    LegacyPerTip,
+    BatchPipeline,
+}
+
+fn vouch_producer_lane_from(
+    vouch_gate: Option<u64>,
+    batch_gate: Option<u64>,
+    carrying_h: u64,
+) -> VouchLane {
+    if tnet_core::v03::vouch_batch_active_from(batch_gate, carrying_h) {
+        VouchLane::BatchPipeline
+    } else if tnet_core::v03::vouches_active_from(vouch_gate, carrying_h) {
+        VouchLane::LegacyPerTip
+    } else {
+        VouchLane::Inert
+    }
+}
+
+fn vouch_producer_lane(carrying_h: u64) -> VouchLane {
+    vouch_producer_lane_from(
+        tnet_core::v03::VOUCH_ACTIVATION_HEIGHT,
+        tnet_core::v03::VOUCH_BATCH_ACTIVATION_HEIGHT,
+        carrying_h,
+    )
+}
+
+/// The node's vouch-receive answer, classified for the producer:
+/// only an ACCEPTED submit may ever mark a claim live (A3). `Refused` is a
+/// deterministic, node-signed semantic failure (poisoning); `Transport` is
+/// a delivery failure (never poisons — the claim retries on a later tick).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VouchSubmitOutcome {
+    Accepted,
+    Refused,
+    Transport,
+}
+
+/// Re-assert cadence (S3 §5.1): re-send the live face every ceil(K/2)
+/// carrying heights so a node restart (RAM buffer lost) re-buffers the
+/// claim within at most half a window.
+fn vouch_reassert_every(window: u64) -> u64 {
+    window.div_ceil(2)
+}
+
+/// Off-by-one (S3 §1.2): the claim's carriers are [anchor+1, anchor+K]; the
+/// body being mined at `tip_h` is the last carrier when
+/// `tip_h == anchor+K-1`; the tip REACHING anchor+K means the last carrier
+/// exists and the claim retires. The `*_from` variant is the injectable
+/// test seam (same convention as the core's `*_from` gates).
+fn vouch_claim_expired_from(anchor_h: u64, tip_h: u64, window: u64) -> bool {
+    tip_h.saturating_sub(anchor_h) >= window
+}
+
+fn vouch_claim_expired_at(anchor_h: u64, tip_h: u64) -> bool {
+    vouch_claim_expired_from(anchor_h, tip_h, tnet_core::v03::vouch_window_at(tip_h))
+}
+
+/// Submission guard (S3 §1.3): only submit while the claim still covers the
+/// NEXT body (tip+1 must be a carrier): `tip - anchor <= K-1`. A claim that
+/// aged past the guard is dropped, never submitted to a guaranteed refusal.
+fn vouch_submit_in_guard_from(anchor_h: u64, tip_h: u64, window: u64) -> bool {
+    match tip_h.checked_sub(anchor_h) {
+        Some(d) => d < window,
+        None => false, // tip behind the anchor: fail-closed, never submit
+    }
+}
+
+fn vouch_submit_in_guard(anchor_h: u64, tip_h: u64) -> bool {
+    vouch_submit_in_guard_from(
+        anchor_h,
+        tip_h,
+        tnet_core::v03::vouch_window_at(tip_h.saturating_add(1)),
+    )
+}
+
+/// Where a finished grind goes: FOR{LIVE} products submit immediately (no
+/// live claim exists); FOR{GROUND} products are held for promotion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VouchGrindFor {
+    Live,
+    Ground,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VouchLiveClaim {
+    face_hex: String,
+    anchor_hash: [u8; 32],
+    anchor_h: u64,
+    last_submit_tip: u64,
+    reasserts: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VouchGroundClaim {
+    face_hex: String,
+    anchor_hash: [u8; 32],
+    anchor_h: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VouchGrindAttempt {
+    anchor: [u8; 32],
+    anchor_h: u64,
+    purpose: VouchGrindFor,
+}
+
+/// Cap: at most 1 live + 1 ground + 1 grinding (ruled seam #9). The struct
+/// fields ARE the cap — there is no representation for a second claim of
+/// any kind.
+#[derive(Default)]
+struct VouchProducer {
+    live: Option<VouchLiveClaim>,
+    ground: Option<VouchGroundClaim>,
+    grinding: Option<VouchGrindAttempt>,
+    /// Monotonic grind nonce (u128), continuous across attempts and claims.
+    /// Not journaled: the seed binds (anchor, signer, nonce), so a restart
+    /// restarting the count is safe — at worst it re-derives an identical
+    /// face for the same anchor, which the node answers idempotently.
+    next_nonce: u128,
+    journal_path: std::path::PathBuf,
+    journal_last: String,
+}
+
+impl VouchProducer {
+    /// Boot replay (S3 §2.5): restore Live/Ground from the journal. A face
+    /// that no longer decodes, or decodes to a DIFFERENT signer, is dropped
+    /// (fail-closed — a swapped key file must not resurrect a foreign
+    /// claim). `expires` is re-derived from anchor_h + K on the fly, never
+    /// journaled, so a K change cannot serve stale arithmetic.
+    fn restore(path: std::path::PathBuf, signer: &[u8; 33]) -> Self {
+        let mut p = VouchProducer {
+            journal_path: path,
+            ..Default::default()
+        };
+        if let Ok(text) = std::fs::read_to_string(&p.journal_path) {
+            for line in text.lines() {
+                let mut it = line.split_whitespace();
+                let kind = it.next();
+                let face = it.next();
+                let anchor_h = it.next().and_then(|h| h.parse::<u64>().ok());
+                let (kind, face, anchor_h) = match (kind, face, anchor_h) {
+                    (Some(k), Some(f), Some(h)) if k == "L" || k == "G" => (k, f, h),
+                    _ => continue,
+                };
+                let claim = (|| -> Option<VouchGroundClaim> {
+                    let bytes = tnet_core::tx::hex_to_bytes(face).ok()?;
+                    let v = tnet_core::v03::decode_vouch_v03(&bytes).ok()?;
+                    if &v.signer != signer {
+                        return None; // foreign identity: fail-closed
+                    }
+                    Some(VouchGroundClaim {
+                        face_hex: face.to_string(),
+                        anchor_hash: v.block_hash,
+                        anchor_h,
+                    })
+                })();
+                let Some(claim) = claim else {
+                    eprintln!(
+                        "M8NET vouch journal: undecodable/foreign {kind} line dropped"
+                    );
+                    continue;
+                };
+                if kind == "L" {
+                    p.live = Some(VouchLiveClaim {
+                        face_hex: claim.face_hex.clone(),
+                        anchor_hash: claim.anchor_hash,
+                        anchor_h: claim.anchor_h,
+                        // unknown submit history after a restart: anchor-honest
+                        // baseline — the re-assert cadence re-buffers within
+                        // half a window, capped by VOUCH_MAX_REASSERTS
+                        last_submit_tip: claim.anchor_h,
+                        reasserts: 0,
+                    });
+                } else {
+                    p.ground = Some(claim);
+                }
+            }
+            if p.live.is_some() || p.ground.is_some() {
+                println!(
+                    "M8NET vouch journal: restored {} live, {} ground claim(s)",
+                    p.live.is_some() as u8,
+                    p.ground.is_some() as u8
+                );
+            }
+        }
+        p.journal_last = p.journal_snapshot();
+        p
+    }
+
+    fn journal_snapshot(&self) -> String {
+        let mut s = String::new();
+        if let Some(l) = &self.live {
+            s.push_str(&format!("L {} {}\n", l.face_hex, l.anchor_h));
+        }
+        if let Some(g) = &self.ground {
+            s.push_str(&format!("G {} {}\n", g.face_hex, g.anchor_h));
+        }
+        s
+    }
+
+    /// Persist the Live/Ground face after every transition (fwd_journal
+    /// discipline: tmp + rename, write only on change). Grinding attempts
+    /// are deliberately not journaled — an in-flight grind restarts from
+    /// the monotonic nonce at zero cost.
+    fn journal(&mut self) {
+        let snap = self.journal_snapshot();
+        if snap != self.journal_last {
+            let tmp =
+                std::path::PathBuf::from(format!("{}.tmp", self.journal_path.display()));
+            if std::fs::write(&tmp, snap.as_bytes()).is_ok()
+                && std::fs::rename(&tmp, &self.journal_path).is_ok()
+            {
+                self.journal_last = snap;
+            }
+        }
+    }
+
+    /// One producer tick at a fresh (tip_h, tip_hash), in S3 §5.3's fixed
+    /// order: advance (expiry / reorg / re-assert / promotion / grind abort
+    /// / re-point), then slice-or-refill. Every RPC face is injected so the
+    /// transition table is unit-testable: `submit` posts a face to the
+    /// node's vouch RPC, `anchor_alive` asks the node's block-by-hash face
+    /// whether the anchor is still held (`Err` = probe failed, fail-safe
+    /// keep), `grind` runs one sliced attempt, `sign_encode` builds the
+    /// signed Full face from a hit.
+    #[allow(clippy::too_many_arguments)] // the four injected RPC faces ride one tick; bundling them hides the machine's seams
+    fn tick<G, S, P, E>(
+        &mut self,
+        tip_h: u64,
+        tip_hash: [u8; 32],
+        slice_forwards: u32,
+        grind: G,
+        mut submit: S,
+        mut anchor_alive: P,
+        sign_encode: E,
+    ) where
+        G: FnMut(&[u8; 32], u128, usize, u32) -> (Option<VouchClaim>, u128),
+        S: FnMut(&str) -> VouchSubmitOutcome,
+        P: FnMut(&str) -> Result<bool, ()>,
+        E: FnMut(VouchClaim, [u8; 32]) -> Result<String, String>,
+    {
+        // -- advance 1: live expiry (S3 §1.2 off-by-one) --
+        if let Some(l) = &self.live {
+            if vouch_claim_expired_at(l.anchor_h, tip_h) {
+                println!(
+                    "M8NET vouch live claim retired (window exhausted) anchor_h={} tip_h={tip_h}",
+                    l.anchor_h
+                );
+                self.live = None;
+                self.journal();
+            }
+        }
+        // -- advance 2: live reorg probe (ruled posture: the node's existing
+        // block-by-hash face; a definitive "not held" drops the claim, a
+        // failed probe keeps it) --
+        if let Some(l) = &self.live {
+            match anchor_alive(&hexs(&l.anchor_hash)) {
+                Err(()) => {} // probe failed: the claim stays (fail-safe)
+                Ok(true) => {}
+                Ok(false) => {
+                    println!(
+                        "M8NET vouch live anchor orphaned (node does not hold it) anchor_h={} — dropping to re-grind",
+                        l.anchor_h
+                    );
+                    self.live = None;
+                    self.journal();
+                }
+            }
+        }
+        // -- advance 3: re-assert (S3 §5.1; a typed refusal poisons — seam #9
+        // keeps logits divergence and transport failures OUT of the
+        // poisoning set, and `Refused` here is exactly the node's typed
+        // ok:false, never a divergence signal) --
+        if let Some(l) = self.live.clone() {
+            let window = tnet_core::v03::vouch_window_at(tip_h);
+            if tip_h.saturating_sub(l.last_submit_tip) >= vouch_reassert_every(window)
+                && l.reasserts < VOUCH_MAX_REASSERTS
+            {
+                match submit(&l.face_hex) {
+                    VouchSubmitOutcome::Accepted => {
+                        if let Some(l) = &mut self.live {
+                            l.reasserts += 1;
+                            l.last_submit_tip = tip_h;
+                        }
+                        println!("M8NET vouch re-assert h={tip_h} accepted (buffered)");
+                    }
+                    VouchSubmitOutcome::Refused => {
+                        println!(
+                            "M8NET vouch re-assert h={tip_h} refused (typed) — poisoning the live claim"
+                        );
+                        self.live = None;
+                        self.journal();
+                    }
+                    VouchSubmitOutcome::Transport => {
+                        // the claim stays; the cadence retries next tick
+                    }
+                }
+            }
+        }
+        // -- advance 4: ground promotion (the live slot is empty — either it
+        // never was or advance 1-3 just freed it; the same tick promotes,
+        // S3 §5.3) --
+        if self.live.is_none() {
+            if let Some(g) = self.ground.clone() {
+                if !vouch_submit_in_guard(g.anchor_h, tip_h) {
+                    println!(
+                        "M8NET vouch ground claim aged out of the submission guard anchor_h={} — dropping",
+                        g.anchor_h
+                    );
+                    self.ground = None;
+                    self.journal();
+                } else {
+                    match submit(&g.face_hex) {
+                        VouchSubmitOutcome::Accepted => {
+                            println!(
+                                "M8NET vouch ground promoted to live anchor_h={} at tip_h={tip_h}",
+                                g.anchor_h
+                            );
+                            let g = self.ground.take().expect("ground held above");
+                            self.live = Some(VouchLiveClaim {
+                                face_hex: g.face_hex,
+                                anchor_hash: g.anchor_hash,
+                                anchor_h: g.anchor_h,
+                                last_submit_tip: tip_h,
+                                reasserts: 0,
+                            });
+                            self.journal();
+                        }
+                        VouchSubmitOutcome::Refused => {
+                            println!(
+                                "M8NET vouch ground promotion refused (typed) — dropping the claim"
+                            );
+                            self.ground = None;
+                            self.journal();
+                        }
+                        VouchSubmitOutcome::Transport => {
+                            // keep the signed face; the next tick retries
+                        }
+                    }
+                }
+            }
+        }
+        // -- advance 5: grind expiry (an attempt whose anchor aged past the
+        // guard can never submit its product — abort; the nonce stays
+        // consumed) --
+        if let Some(g) = &self.grinding {
+            if vouch_claim_expired_at(g.anchor_h, tip_h) {
+                println!(
+                    "M8NET vouch grind attempt window exhausted anchor_h={} — aborting",
+                    g.anchor_h
+                );
+                self.grinding = None;
+            }
+        }
+        // -- advance 6: live-death grind re-point (ruled seam #9, the S3
+        // blocker): an in-flight FOR{GROUND} grind re-points to FOR{LIVE}
+        // when no claim holds any slot — its product submits immediately
+        // instead of stalling in a slot that no longer exists --
+        if self.live.is_none() && self.ground.is_none() {
+            if let Some(g) = &mut self.grinding {
+                if g.purpose == VouchGrindFor::Ground {
+                    g.purpose = VouchGrindFor::Live;
+                    println!(
+                        "M8NET vouch grind re-pointed to FOR{{LIVE}} (live died mid-grind; the product submits immediately)"
+                    );
+                }
+            }
+        }
+        // -- slice / refill (S3 §2.2 step 4) --
+        let attempt = self.grinding.clone();
+        match attempt {
+            Some(g) => self.run_slice(
+                tip_h,
+                &g.anchor,
+                g.anchor_h,
+                g.purpose,
+                slice_forwards,
+                grind,
+                submit,
+                sign_encode,
+            ),
+            None => {
+                let purpose = if self.live.is_none() && self.ground.is_none() {
+                    Some(VouchGrindFor::Live)
+                } else if self.live.is_some() && self.ground.is_none() {
+                    Some(VouchGrindFor::Ground)
+                } else {
+                    None // live + ground already held: no grind this tick (save the card)
+                };
+                if let Some(purpose) = purpose {
+                    self.grinding = Some(VouchGrindAttempt {
+                        anchor: tip_hash,
+                        anchor_h: tip_h,
+                        purpose,
+                    });
+                    self.run_slice(
+                        tip_h,
+                        &tip_hash,
+                        tip_h,
+                        purpose,
+                        slice_forwards,
+                        grind,
+                        submit,
+                        sign_encode,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Run one grind slice against a fixed anchor and disposition the hit.
+    #[allow(clippy::too_many_arguments)]
+    fn run_slice<G, S, E>(
+        &mut self,
+        tip_h: u64,
+        anchor: &[u8; 32],
+        anchor_h: u64,
+        purpose: VouchGrindFor,
+        slice_forwards: u32,
+        mut grind: G,
+        mut submit: S,
+        mut sign_encode: E,
+    ) where
+        G: FnMut(&[u8; 32], u128, usize, u32) -> (Option<VouchClaim>, u128),
+        S: FnMut(&str) -> VouchSubmitOutcome,
+        E: FnMut(VouchClaim, [u8; 32]) -> Result<String, String>,
+    {
+        // the grind target comes from the single height-derived source
+        // (S3 §6): the claim's first carrying height is anchor+1
+        let bits = tnet_core::v03::vouch_target_bits_at(anchor_h.saturating_add(1));
+        let (claim, ret_nonce) = grind(anchor, self.next_nonce, bits, slice_forwards);
+        self.next_nonce = ret_nonce;
+        let Some((nonce_bytes, ldb)) = claim else {
+            return; // miss (or interrupted): the attempt continues next tick
+        };
+        // a hit consumes AND skips its own nonce (the legacy producer's
+        // post-claim advance, byte-identical)
+        self.next_nonce = ret_nonce + 1;
+        let face = sign_encode((nonce_bytes, ldb), *anchor);
+        let face_hex = match face {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("M8NET vouch build: {e}");
+                self.grinding = None;
+                return;
+            }
+        };
+        match purpose {
+            VouchGrindFor::Live => {
+                if self.live.is_some() {
+                    // a promotion raced in mid-grind: the product becomes the
+                    // next ground if the slot is free, else it is discarded
+                    // (the older ground is closer to its own promotion)
+                    if self.ground.is_some() {
+                        println!("M8NET vouch grind hit has no free slot — discarding the fresh face");
+                    } else {
+                        println!("M8NET vouch grind hit held as ground (a live claim exists)");
+                        self.ground = Some(VouchGroundClaim {
+                            face_hex,
+                            anchor_hash: *anchor,
+                            anchor_h,
+                        });
+                    }
+                } else if !vouch_submit_in_guard(anchor_h, tip_h) {
+                    println!("M8NET vouch grind hit aged out of the submission guard — dropping");
+                } else {
+                    match submit(&face_hex) {
+                        VouchSubmitOutcome::Accepted => {
+                            println!("M8NET vouch live anchor_h={anchor_h} submitted at tip_h={tip_h}");
+                            self.live = Some(VouchLiveClaim {
+                                face_hex,
+                                anchor_hash: *anchor,
+                                anchor_h,
+                                last_submit_tip: tip_h,
+                                reasserts: 0,
+                            });
+                        }
+                        // A3: only an ACCEPTED submit marks the claim live. A
+                        // typed refusal poisons this claim (deterministic
+                        // semantic failure); a transport failure holds the
+                        // signed face as ground so the work is not wasted.
+                        VouchSubmitOutcome::Refused => {
+                            println!("M8NET vouch submit refused (typed) — claim dropped, nothing marked live");
+                        }
+                        VouchSubmitOutcome::Transport => {
+                            if self.ground.is_none() {
+                                println!("M8NET vouch submit transport failure — face held as ground for the next tick");
+                                self.ground = Some(VouchGroundClaim {
+                                    face_hex,
+                                    anchor_hash: *anchor,
+                                    anchor_h,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            VouchGrindFor::Ground => {
+                if self.ground.is_some() {
+                    println!("M8NET vouch grind hit but the ground slot is occupied — discarding the fresh face");
+                } else {
+                    println!("M8NET vouch grind hit held as ground anchor_h={anchor_h}");
+                    self.ground = Some(VouchGroundClaim {
+                        face_hex,
+                        anchor_hash: *anchor,
+                        anchor_h,
+                    });
+                }
+            }
+        }
+        self.grinding = None;
+        self.journal();
+    }
+}
+
+/// Re-assert cadence cap per claim (S3 §2.2): a typed-refusal poison loop
+/// cannot re-buffer forever.
+const VOUCH_MAX_REASSERTS: u8 = 8;
 
 /// Payment serialization: at most one funding tx may be in flight. Until the
 /// predecessor confirms (the pool's fwd ack), a following round's payment
@@ -5408,13 +6703,16 @@ fn require_template_bits(tbits: u8) -> u8 {
 const NODE_ERR: &str = "node: ";
 
 // named aliases for the two wide protocol tuple types (clippy
-// type_complexity; layout and semantics unchanged).
+// type_complexity; layout and semantics unchanged). The in-flight hit
+// carries its face hex so a stale-class rejection can arm the M-b
+// ready-hit slot.
 type InFlightHit = (
     u64,
     String,
     u64,
     f64,
     Vec<i64>,
+    String,
     std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
 );
 type TemplateOffer = (
@@ -5425,7 +6723,10 @@ type TemplateOffer = (
     Vec<tnet_core::v03::TxV03>,
     Vec<tnet_core::v03::SealV03>,
     Vec<String>,
-    Vec<tnet_core::v03::VouchV03>,
+    // the DUAL-FORM echo entries (FULL claims and, at batch-active heights,
+    // 97-byte REF pointers the node assembled — the producer skips Refs for
+    // every decision and the body carries them face-for-face)
+    Vec<tnet_core::v03::VouchEntryV03>,
     Vec<String>,
     Option<u64>,
     Option<u64>,
@@ -6167,38 +7468,76 @@ fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// per the recorded vouches_echo spec decision: parse the template's vouch echo — wire hex faces to decoded
-/// vouches, paired with their hex (the miner asserts face-for-face on
-/// re-encode). DEFAULT EMPTY: a pre-vouch template carries no field and the
-/// miner mines an empty vouch body, byte-compatible with old nodes in both
-/// directions. Fail-closed: any malformed entry fails the whole round —
-/// never a silently half-populated body.
-fn vouches_of_template(
+/// per the recorded vouches_echo spec decision + the B5 batched-claim
+/// adjudication: parse the template's vouch echo into DUAL-FORM entries —
+/// each wire hex face decodes by the node's own per-entry dispatch
+/// ([`tnet_core::v03::decode_vouch_entry_face`]: 4756 → FULL claim, 97 →
+/// REF pointer to an already-tabled claim), paired with its hex (the miner
+/// asserts face-for-face on re-encode). DEFAULT EMPTY: a pre-vouch template
+/// carries no field and the miner mines an empty vouch body, byte-compatible
+/// with old nodes in both directions. Fail-closed: any malformed entry fails
+/// the whole round — never a silently half-populated body. A REF face is
+/// legal only at a batch-active height (the same gate the body encoder
+/// enforces): there it rides the body face-for-face and is SKIPPED for every
+/// producer decision — the node is telling the miner "this claim is already
+/// tabled", not "your claim was rejected"; the producer never builds or
+/// submits a REF itself (design seam #6). `batch_activation` is the
+/// injectable test seam (the `*_from` convention): the shipped wrapper reads
+/// the protocol constant.
+fn vouches_of_template_from(
     t: &serde_json::Value,
-) -> Result<(Vec<tnet_core::v03::VouchV03>, Vec<String>), String> {
-    let mut vouches = Vec::new();
+    height: u64,
+    batch_activation: Option<u64>,
+) -> Result<(Vec<tnet_core::v03::VouchEntryV03>, Vec<String>), String> {
+    let batch_active = tnet_core::v03::vouch_batch_active_from(batch_activation, height);
+    let mut entries = Vec::new();
     let mut hex = Vec::new();
     if let Some(arr) = t["vouches_echo"].as_array() {
+        if arr.len() > tnet_core::v03::MAX_VOUCHES {
+            return Err(format!(
+                "vouches count {} exceeds MAX_VOUCHES={}",
+                arr.len(),
+                tnet_core::v03::MAX_VOUCHES
+            ));
+        }
         for x in arr {
             let h = x
                 .as_str()
                 .ok_or("vouches_echo entry")?
                 .to_string();
             let b = tnet_core::tx::hex_to_bytes(&h).map_err(|e| format!("vouch hex: {e}"))?;
-            let dec = tnet_core::v03::decode_vouch_v03(&b)?;
+            let dec = tnet_core::v03::decode_vouch_entry_face(&b)?;
+            // a REF echo before the batch activation height is node confusion
+            // (the node's own codec refuses to write one there): typed round
+            // skip, not a body the assembler would refuse
+            if matches!(dec, tnet_core::v03::VouchEntryV03::Ref(_)) && !batch_active {
+                return Err(
+                    "ref-form vouch echo is fail-closed before the batch activation height".into(),
+                );
+            }
             // template-fidelity, typed: the echo must re-encode byte-for-byte
             // (encoder skew = a typed round skip, not a panic later at the
-            // assemble site)
-            let re = tnet_core::v03::encode_vouch_v03(&dec)
+            // assemble site) — both forms, FULL and REF alike
+            let re = tnet_core::v03::vouch_entry_face_bytes(&dec)
                 .map_err(|e| format!("vouch re-encode: {e}"))?;
             if hexs(&re) != h {
                 return Err("vouch echo does not re-encode byte-identically (encoder skew)".into());
             }
-            vouches.push(dec);
+            entries.push(dec);
             hex.push(h);
         }
     }
-    Ok((vouches, hex))
+    Ok((entries, hex))
+}
+
+/// Shipped-gate wrapper: the batch activation is the protocol constant
+/// (`None` today — every height refuses a REF echo, byte-path identical to
+/// the pre-batch miner; the flip is a release constant, not a code change).
+fn vouches_of_template(
+    t: &serde_json::Value,
+    height: u64,
+) -> Result<(Vec<tnet_core::v03::VouchEntryV03>, Vec<String>), String> {
+    vouches_of_template_from(t, height, tnet_core::v03::VOUCH_BATCH_ACTIVATION_HEIGHT)
 }
 
 /// Verify-connection cap bookkeeping: the count is incremented at accept and
@@ -6289,6 +7628,73 @@ fn hit_submit_once(
             continue;
         }
     }
+}
+
+/// N1 (verify_rpc yield): the hit face carries this miner's verify RPC as
+/// the L2 primary-delegation advertisement ONLY while the local verify
+/// queue is EMPTY. A busy queue means the ordering's recompute would land
+/// behind queued committee verdicts on the same GPU — advertising then
+/// would stall both the verdicts (N1's yield must never starve them) and
+/// the hit's own acceptance. Omitting the field is wire-compatible both
+/// ways (old orderings ignore it; a present-or-absent field is the same
+/// optional face) and the ordering falls back to its configured verifier.
+fn hit_req(face_hex: &str, advertise_verify_rpc: bool, listen: &str) -> serde_json::Value {
+    if advertise_verify_rpc {
+        serde_json::json!({"hit": {"face": face_hex, "verify_rpc": listen}})
+    } else {
+        serde_json::json!({"hit": {"face": face_hex}})
+    }
+}
+
+/// The capped same-face background submit (V2-1/V2-2): the ordering answers
+/// hitr only after its GPU recompute — which asks THIS loop to serve a
+/// verify job — so the blocking read rides a background thread and the main
+/// loop keeps draining; a quiet reply re-submits the SAME face (attempts
+/// capped by TN_HIT_SUBMIT_ATTEMPTS, backoff 2/4/8s). The answer is
+/// consumed at the loop top.
+fn spawn_hit_submit(
+    node_rpc: &str,
+    req: serde_json::Value,
+) -> std::sync::mpsc::Receiver<Result<serde_json::Value, String>> {
+    let (hit_tx, hit_rx) = std::sync::mpsc::channel::<Result<serde_json::Value, String>>();
+    {
+        let node_rpc = node_rpc.to_string();
+        std::thread::spawn(move || {
+            let answer = (|| -> Result<serde_json::Value, String> {
+                let attempts: u32 = std::env::var("TN_HIT_SUBMIT_ATTEMPTS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(3)
+                    .clamp(1, 5);
+                let quiet: u64 = std::env::var("TN_HIT_REPLY_QUIET_S")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    // 0 → set_read_timeout(ZERO) is Err(InvalidInput) in
+                    // std, which failed EVERY attempt before the request
+                    // was even written; huge values parked the hit (and
+                    // mining) for that long. Sane window: 1..=600s.
+                    .unwrap_or(12)
+                    .clamp(1, 600);
+                let mut last_err = String::new();
+                for attempt in 1..=attempts {
+                    if attempt > 1 {
+                        let backoff = 2u64.saturating_pow(attempt - 1).min(8);
+                        eprintln!(
+                            "M8NET hit: quiet reply — resubmit attempt {attempt}/{attempts} (same face, nonce unchanged) after {backoff}s"
+                        );
+                        std::thread::sleep(std::time::Duration::from_secs(backoff));
+                    }
+                    match hit_submit_once(&node_rpc, &req, quiet) {
+                        Ok(v) => return Ok(v),
+                        Err(e) => last_err = e,
+                    }
+                }
+                Err(last_err)
+            })();
+            let _ = hit_tx.send(answer);
+        });
+    }
+    hit_rx
 }
 
 /// True when the node's current tip hash equals `hash_hex` (V2-1 recovered-hit
@@ -6994,6 +8400,104 @@ fn hexb_v(s: &str) -> Result<Vec<u8>, String> {
     prev_hex_bytes(s)
 }
 
+/// True when the listen address part of "addr:port" is loopback-only.
+/// IPv6 bracket forms ("[::1]:9121") are handled; bare addresses pass
+/// through for callers that bind without a port.
+fn bind_is_loopback(listen: &str) -> bool {
+    let addr = match listen.rsplit_once(':') {
+        Some((a, p)) => {
+            if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() {
+                a
+            } else {
+                listen
+            }
+        }
+        None => listen,
+    };
+    let addr = addr.trim_start_matches('[').trim_end_matches(']');
+    addr == "localhost" || addr.starts_with("127.") || addr == "::1"
+}
+
+/// Constant-time byte equality: every byte of both inputs is consumed
+/// regardless of where they differ (a length mismatch returns early — the
+/// encoded token length is public on the wire anyway).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// Auth decision for one verify request: Ok(()) passes the gate; Err(text)
+/// is the typed wire refusal the connection handler answers fail-closed.
+/// `auth_field` is the request's top-level "auth" member (hex-encoded).
+fn verify_auth_check(want: Option<&[u8]>, auth_field: Option<&str>) -> Result<(), &'static str> {
+    let Some(want) = want else {
+        return Ok(()); // no token configured - the historical open face
+    };
+    let Some(s) = auth_field else {
+        return Err("verify auth: missing token");
+    };
+    match hexb_v(s) {
+        Ok(got) if ct_eq(&got, want) => Ok(()),
+        Ok(_) => Err("verify auth: token mismatch"),
+        Err(_) => Err("verify auth: bad token hex"),
+    }
+}
+
+#[cfg(test)]
+mod verify_auth_tests {
+    use super::*;
+
+    #[test]
+    fn ct_eq_matches_only_equal_length_and_content() {
+        assert!(ct_eq(b"abcd", b"abcd"));
+        assert!(!ct_eq(b"abcd", b"abce"));
+        assert!(!ct_eq(b"abcd", b"abc"));
+        assert!(!ct_eq(b"", b"a"));
+        assert!(ct_eq(b"", b""));
+    }
+
+    #[test]
+    fn bind_loopback_covers_the_safe_forms_only() {
+        assert!(bind_is_loopback("127.0.0.1:9121"));
+        assert!(bind_is_loopback("127.9.9.9:9121"));
+        assert!(bind_is_loopback("localhost:9121"));
+        assert!(bind_is_loopback("[::1]:9121"));
+        assert!(!bind_is_loopback("0.0.0.0:9121"));
+        assert!(!bind_is_loopback("192.168.1.40:9121"));
+        assert!(!bind_is_loopback("[fe80::1]:9121"));
+    }
+
+    #[test]
+    fn auth_gate_typing_is_fail_closed() {
+        let want = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let hex = hexs(&want);
+        // unconfigured face: everything passes, the historical behavior
+        assert!(verify_auth_check(None, None).is_ok());
+        assert!(verify_auth_check(None, Some("junk")).is_ok());
+        // configured face: exact match passes
+        assert!(verify_auth_check(Some(&want), Some(&hex)).is_ok());
+        // everything else answers its typed refusal
+        assert_eq!(
+            verify_auth_check(Some(&want), None).unwrap_err(),
+            "verify auth: missing token"
+        );
+        assert_eq!(
+            verify_auth_check(Some(&want), Some("zz")).unwrap_err(),
+            "verify auth: bad token hex"
+        );
+        assert_eq!(
+            verify_auth_check(Some(&want), Some(&hexs(&[9u8; 16]))).unwrap_err(),
+            "verify auth: token mismatch"
+        );
+    }
+}
+
 #[cfg(test)]
 mod seal_memory_tests {
     // Probe for the 2026-11-18 DoubleSeal self-slash fix: chain-known mined
@@ -7502,8 +9006,10 @@ mod mined_log_tests {
 mod vouch_echo_tests {
     use super::*;
 
-    /// the miner's vouches_echo parse — a real signed face round
-    /// trips (decode + hex passthrough), a MISSING field is an empty body
+    /// the miner's vouches_echo parse at the SHIPPED gate — a real signed
+    /// face round trips (decode + hex passthrough, exact FULL equality: the
+    /// byte-identity pin — the fixed-4756 decode path is judgment-for-
+    /// judgment the pre-batch miner's), a MISSING field is an empty body
     /// (byte-compatible with pre-vouch templates), and any malformed entry
     /// fails the round fail-closed.
     #[test]
@@ -7513,6 +9019,11 @@ mod vouch_echo_tests {
         let mut v = tnet_core::v03::VouchV03 {
             signer: tnet_core::v03::addr_bytes_of_pk(&pk),
             block_hash: [7; 32],
+            // the work claim rides the signature, so the round-trip face
+            // carries deterministic zero work fields (this fixture proves
+            // the echo parse, not the work gate)
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: vec![],
         };
         tnet_core::v03::sign_vouch(&sk, &pk, &mut v).expect("vouch sign");
@@ -7520,30 +9031,130 @@ mod vouch_echo_tests {
 
         // one valid entry: decodes, hex passthrough intact
         let t = serde_json::json!({"vouches_echo": [face_hex.as_str()]});
-        let (vouches, hex) = vouches_of_template(&t).expect("parse");
+        let (vouches, hex) = vouches_of_template(&t, 0).expect("parse");
         assert_eq!(vouches.len(), 1);
-        assert_eq!(vouches[0], v, "decoded vouch matches the signed original");
+        assert_eq!(
+            vouches[0],
+            tnet_core::v03::VouchEntryV03::Full(v),
+            "decoded entry matches the signed original, FULL form"
+        );
         assert_eq!(hex, vec![face_hex.clone()]);
 
         // missing field (pre-vouch template): empty, no error
-        let (vouches, hex) = vouches_of_template(&serde_json::json!({})).expect("parse");
+        let (vouches, hex) = vouches_of_template(&serde_json::json!({}), 0).expect("parse");
         assert!(vouches.is_empty() && hex.is_empty(), "missing field == empty body");
 
         // explicit empty array: same
         let (vouches, hex) =
-            vouches_of_template(&serde_json::json!({"vouches_echo": []})).expect("parse");
+            vouches_of_template(&serde_json::json!({"vouches_echo": []}), 0).expect("parse");
         assert!(vouches.is_empty() && hex.is_empty());
 
         // malformed entry (bad hex): fail-closed for the round
-        assert!(vouches_of_template(&serde_json::json!({"vouches_echo": ["zz"]})).is_err());
-        // right length, wrong shape (truncated face): fail-closed
+        assert!(vouches_of_template(&serde_json::json!({"vouches_echo": ["zz"]}), 0).is_err());
+        // right length +1, wrong shape (length outside {97, 4756}): fail-closed
         let short = &face_hex[..face_hex.len() - 2];
         assert!(
-            vouches_of_template(&serde_json::json!({"vouches_echo": [short]})).is_err(),
+            vouches_of_template(&serde_json::json!({"vouches_echo": [short]}), 0).is_err(),
             "a truncated face must fail the round"
         );
         // a non-string entry: fail-closed
-        assert!(vouches_of_template(&serde_json::json!({"vouches_echo": [1]})).is_err());
+        assert!(vouches_of_template(&serde_json::json!({"vouches_echo": [1]}), 0).is_err());
+        // an echo beyond the body's physical ceiling: fail-closed (typed —
+        // never the assembler's expect)
+        let many = serde_json::json!({
+            "vouches_echo": std::iter::repeat(face_hex.as_str())
+                .take(tnet_core::v03::MAX_VOUCHES + 1)
+                .collect::<Vec<_>>()
+        });
+        let err = vouches_of_template(&many, 0).unwrap_err();
+        assert!(
+            err.contains("exceeds MAX_VOUCHES"),
+            "echo ceiling refusal: {err}"
+        );
+    }
+
+    /// the DUAL-FORM echo (B5 FIX-B): at a batch-active height a template
+    /// carrying mixed FULL/REF entries parses both forms (exact fields), a
+    /// refs-only echo yields zero producer-visible FULL claims (the node is
+    /// saying "already tabled" — the producer learns that from its own
+    /// submit bookkeeping, never from the echo), and a REF at a batch-
+    /// inactive height is a typed round skip — the same judgment the body
+    /// encoder makes (so the shipped wrapper, gate None, refuses a REF at
+    /// every height: pinned dormant).
+    #[test]
+    fn vouches_of_template_dual_form_ref_echo() {
+        // a real signed FULL face + the 97B REF the node would echo for an
+        // already-tabled claim (signer(33) || anchor_hash(32) || digest(32))
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x5Bu8; 32]);
+        let mut v = tnet_core::v03::VouchV03 {
+            signer: tnet_core::v03::addr_bytes_of_pk(&pk),
+            block_hash: [9; 32],
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
+            sig: vec![],
+        };
+        tnet_core::v03::sign_vouch(&sk, &pk, &mut v).expect("vouch sign");
+        let full_hex = hexs(&tnet_core::v03::encode_vouch_v03(&v).expect("encode"));
+        let r = tnet_core::v03::VouchRefV03 {
+            signer: v.signer,
+            anchor_hash: v.block_hash,
+            claim_digest: tnet_core::v03::claim_digest_of_full(&v),
+        };
+        let ref_hex = hexs(&tnet_core::v03::vouch_ref_face_bytes(&r));
+        assert_eq!(ref_hex.len(), 97 * 2, "a REF echo face is exactly 97 bytes");
+
+        // mixed Full/Ref at a batch-active height (injected seam): both forms
+        let t = serde_json::json!({"vouches_echo": [full_hex.as_str(), ref_hex.as_str()]});
+        let (entries, hex) = vouches_of_template_from(&t, 2500, Some(2500)).expect("parse");
+        assert_eq!(
+            entries,
+            vec![
+                tnet_core::v03::VouchEntryV03::Full(v.clone()),
+                tnet_core::v03::VouchEntryV03::Ref(r.clone()),
+            ],
+            "mixed echo parses in body order, both forms exact"
+        );
+        assert_eq!(hex, vec![full_hex.clone(), ref_hex.clone()]);
+
+        // refs-only echo: zero producer-visible FULL claims
+        let t = serde_json::json!({"vouches_echo": [ref_hex.as_str()]});
+        let (entries, hex) = vouches_of_template_from(&t, 2500, Some(2500)).expect("parse");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(hex, vec![ref_hex.clone()]);
+        assert!(
+            entries
+                .iter()
+                .all(|e| matches!(e, tnet_core::v03::VouchEntryV03::Ref(_))),
+            "a refs-only echo yields zero producer-visible FULL claims"
+        );
+
+        // a REF echo below the batch activation height: typed round skip —
+        // the injected seam refuses at its own shut height, and the SHIPPED
+        // wrapper (fired at 300) refuses below 300
+        let t = serde_json::json!({"vouches_echo": [ref_hex.as_str()]});
+        let err = vouches_of_template_from(&t, 2499, Some(2500)).unwrap_err();
+        assert!(
+            err.contains("ref-form vouch echo is fail-closed"),
+            "inactive-height ref refusal: {err}"
+        );
+        for h in [0u64, 299] {
+            assert!(
+                vouches_of_template(&t, h).is_err(),
+                "below the fired gate a REF echo is refused at h={h}"
+            );
+        }
+        for h in [300u64, 2500, u64::MAX] {
+            let (entries, hex) =
+                vouches_of_template(&t, h).expect("the fired gate parses a REF echo");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(hex, vec![ref_hex.clone()]);
+        }
+        // a REF inside a MIXED echo fails the round at an inactive height too
+        let t = serde_json::json!({"vouches_echo": [full_hex.as_str(), ref_hex.as_str()]});
+        assert!(
+            vouches_of_template(&t, 0).is_err(),
+            "a mixed echo with a REF is fail-closed below the batch gate"
+        );
     }
 }
 
@@ -7854,5 +9465,654 @@ mod hitr_gate_tests {
     #[test]
     fn hashless_without_forwarded_is_an_unknown_face_fatal() {
         assert!(hitr_gate("", false, "abcd1234").is_err());
+    }
+}
+
+/// A3 liveness pins for the vouch producer and the vouch-bearing verdict
+/// job: the wedge watchdog is fed at every extra forward and at every
+/// grind forward, the STOP sentinel breaks a long grind with the drain
+/// loop's graceful-exit semantics (nothing submitted, tip unmarked), and
+/// only a node-accepted submit marks a tip vouched.
+#[cfg(test)]
+mod vouch_producer_liveness_tests {
+    use super::*;
+
+    /// A deterministic never-hitting forward output: the fixture is
+    /// verified at test time, so the pins cannot flake on a digest
+    /// accident.
+    fn miss_fixture() -> (Vec<i64>, String) {
+        let toks = vec![1i64];
+        let ld = "00".repeat(32);
+        assert!(!tnet_core::validate::check_target_v2(
+            &tnet_core::validate::pow_digest_of(&toks, &ld),
+            tnet_core::v03::VOUCH_TARGET_BITS,
+        ), "test fixture must be a miss");
+        (toks, ld)
+    }
+
+    // (a) the verdict answer path: one beat per extra forward, strictly
+    // after each forward completes, in request order.
+    #[test]
+    fn beat_fires_after_each_extra_forward_in_order() {
+        let events = std::cell::RefCell::new(Vec::<&'static str>::new());
+        let seeds: Vec<[u8; 32]> = vec![[1u8; 32], [2u8; 32], [3u8; 32]];
+        let out = extra_forward_answers_with_beats(
+            &seeds,
+            |s| {
+                events.borrow_mut().push("fwd");
+                *s
+            },
+            || events.borrow_mut().push("beat"),
+        );
+        assert_eq!(out, seeds, "answers come back per seed, in request order");
+        assert_eq!(
+            events.into_inner(),
+            vec!["fwd", "beat", "fwd", "beat", "fwd", "beat"],
+            "one beat per extra forward, strictly after each forward completes"
+        );
+    }
+
+    // (a) a legacy request (empty extra_seeds) runs no forward and stamps
+    // nothing — the pre-activation byte path stays silent.
+    #[test]
+    fn no_extra_seeds_runs_no_forward_and_no_beat() {
+        let events = std::cell::RefCell::new(Vec::<&'static str>::new());
+        let out = extra_forward_answers_with_beats(
+            &[],
+            |_s| {
+                events.borrow_mut().push("fwd");
+                [0u8; 32]
+            },
+            || events.borrow_mut().push("beat"),
+        );
+        assert!(out.is_empty());
+        assert!(
+            events.into_inner().is_empty(),
+            "a legacy request adds no forward and no stamp"
+        );
+    }
+
+    // (b) the STOP sentinel breaks the grind at an iteration boundary, far
+    // before the 4096 cap, with nothing to submit.
+    #[test]
+    fn stop_sentinel_breaks_the_grind_before_the_cap() {
+        let (miss_toks, miss_ld) = miss_fixture();
+        let forwards = std::cell::Cell::new(0u32);
+        let stop_calls = std::cell::Cell::new(0u32);
+        let (claim, next_nonce) = grind_vouch_work(
+            &[7u8; 32],
+            &[9u8; 33],
+            100,
+            b"",
+            || {
+                let c = stop_calls.get() + 1;
+                stop_calls.set(c);
+                c > 3 // the sentinel appears after three clean iterations
+            },
+            || false,
+            |_ps, _dr, _prompt| {
+                forwards.set(forwards.get() + 1);
+                Ok((miss_toks.clone(), miss_ld.clone()))
+            },
+            || {},
+        );
+        assert_eq!(
+            forwards.get(), 3,
+            "the grind stops at the STOP boundary, far before the 4096 cap"
+        );
+        assert_eq!(
+            stop_calls.get(), 4,
+            "the sentinel is probed at every iteration boundary"
+        );
+        assert!(claim.is_none(), "an interrupted tick claims nothing to submit");
+        assert_eq!(next_nonce, 103, "resume from the nonce after the completed misses");
+    }
+
+    // (b) every grind forward is followed by a wedge beat: a miss streak
+    // chaining 4096 forwards cannot run silent past the watchdog.
+    #[test]
+    fn grind_feeds_the_wedge_beat_after_each_forward() {
+        let (miss_toks, miss_ld) = miss_fixture();
+        let events = std::cell::RefCell::new(Vec::<&'static str>::new());
+        let (claim, next_nonce) = grind_vouch_work(
+            &[7u8; 32],
+            &[9u8; 33],
+            0,
+            b"",
+            || false,
+            || false,
+            |_ps, _dr, _prompt| {
+                events.borrow_mut().push("fwd");
+                Ok((miss_toks.clone(), miss_ld.clone()))
+            },
+            || events.borrow_mut().push("beat"),
+        );
+        let log = events.into_inner();
+        assert_eq!(log.len(), 8192, "one forward and one beat per iteration to the cap");
+        for (i, e) in log.iter().enumerate() {
+            let want = if i % 2 == 0 { "fwd" } else { "beat" };
+            assert_eq!(e, &want, "strict forward-then-beat alternation at {i}");
+        }
+        assert!(claim.is_none(), "a full miss sweep claims nothing");
+        assert_eq!(next_nonce, 4096, "every miss advances the monotonic nonce");
+    }
+
+    // the hit face (kept byte-identical): the claim carries the hit
+    // iteration's nonce and the forward's own logits digest, and the nonce
+    // advances past the hit.
+    #[test]
+    fn a_hit_claims_and_advances_past_its_nonce() {
+        let hit_ld = (0u64..1_000_000)
+            .map(|n| format!("{n:064x}"))
+            .find(|ld| tnet_core::validate::check_target_v2(
+                &tnet_core::validate::pow_digest_of(&[], ld),
+                tnet_core::v03::VOUCH_TARGET_BITS,
+            ))
+            .expect("a hitting fixture exists within the sweep");
+        let (claim, next_nonce) = grind_vouch_work(
+            &[7u8; 32],
+            &[9u8; 33],
+            5,
+            b"",
+            || false,
+            || false,
+            |_ps, _dr, _prompt| Ok((Vec::new(), hit_ld.clone())),
+            || {},
+        );
+        let (nonce_bytes, ldb) = claim.expect("a cleared target claims the unit");
+        assert_eq!(
+            &nonce_bytes[16..], &5u128.to_be_bytes(),
+            "the claim carries the hit iteration's nonce"
+        );
+        assert_eq!(next_nonce, 6, "the hit consumes its own nonce");
+        assert_eq!(
+            &ldb[..],
+            hexb_v(&hit_ld).unwrap().as_slice(),
+            "the claim's logits digest is the forward's own"
+        );
+    }
+
+    // the verdict-first face (kept byte-identical): a queued verdict job
+    // outranks the grind before any forward.
+    #[test]
+    fn the_committee_queue_outranks_the_grind() {
+        let (claim, next_nonce) = grind_vouch_work(
+            &[7u8; 32],
+            &[9u8; 33],
+            41,
+            b"",
+            || false,
+            || true, // a verdict job sits in the queue
+            |_ps, _dr, _prompt| panic!("the grind must not forward under a queued verdict"),
+            || {},
+        );
+        assert!(claim.is_none());
+        assert_eq!(next_nonce, 41, "the yield leaves the nonce untouched");
+    }
+
+    // (c) only the node's ok:true answer counts as a submitted vouch.
+    #[test]
+    fn only_an_ok_vouch_answer_counts_as_submitted() {
+        assert!(vouch_submit_accepted(r#"{"vouch":{"ok":true,"buffered":3}}"#));
+        // typed refusals from the node's vouch receive route
+        assert!(!vouch_submit_accepted(
+            r#"{"vouch":{"ok":false,"err":"vouches are not active at this height"}}"#
+        ));
+        assert!(!vouch_submit_accepted(
+            r#"{"vouch":{"ok":false,"err":"bad vouch face: bad hex: zz"}}"#
+        ));
+        // transport junk: empty body, undecodable body, wrong verb shape
+        assert!(!vouch_submit_accepted(""), "an empty body is not a submit");
+        assert!(!vouch_submit_accepted("not json"), "an undecodable body is not a submit");
+        assert!(!vouch_submit_accepted(r#"{"err":"unknown verb"}"#), "a missing vouch key is not a submit");
+    }
+}
+
+/// B5 producer state-machine pins (Phase 3b): the lane predicate, the
+/// anchor-relative window arithmetic, the transition table's poison and
+/// re-point rulings, the slice continuation, and the claim journal.
+#[cfg(test)]
+mod vouch_batch_producer_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn fresh_producer() -> VouchProducer {
+        VouchProducer {
+            journal_path: std::env::temp_dir().join(format!(
+                "m8net-vouch-machine-{}-{:?}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn ground(face: &str, anchor_hash: [u8; 32], anchor_h: u64) -> VouchGroundClaim {
+        VouchGroundClaim {
+            face_hex: face.to_string(),
+            anchor_hash,
+            anchor_h,
+        }
+    }
+
+    fn live(face: &str, anchor_hash: [u8; 32], anchor_h: u64) -> VouchLiveClaim {
+        VouchLiveClaim {
+            face_hex: face.to_string(),
+            anchor_hash,
+            anchor_h,
+            last_submit_tip: anchor_h,
+            reasserts: 0,
+        }
+    }
+
+    /// The tick's injected faces, behavior-configurable per test.
+    struct Io {
+        submit_outcome: VouchSubmitOutcome,
+        submits: RefCell<Vec<String>>,
+        alive_answer: Result<bool, ()>,
+        grinds: RefCell<Vec<(u128, usize, u32)>>,
+        /// the grind stub hits on this call index (0-based); misses otherwise
+        hit_on_call: Option<usize>,
+    }
+
+    impl Io {
+        fn inert() -> Self {
+            Io {
+                submit_outcome: VouchSubmitOutcome::Accepted,
+                submits: RefCell::new(Vec::new()),
+                alive_answer: Ok(true),
+                grinds: RefCell::new(Vec::new()),
+                hit_on_call: None,
+            }
+        }
+    }
+
+    fn tick(p: &mut VouchProducer, tip_h: u64, tip_hash: [u8; 32], io: &Io) {
+        let submit = |face: &str| -> VouchSubmitOutcome {
+            io.submits.borrow_mut().push(face.to_string());
+            io.submit_outcome
+        };
+        let alive = |_hash: &str| -> Result<bool, ()> { io.alive_answer };
+        let mut grind = |anchor: &[u8; 32],
+                     start_nonce: u128,
+                     bits: usize,
+                     max_forwards: u32|
+         -> (Option<VouchClaim>, u128) {
+            let call = io.grinds.borrow().len() as usize;
+            io.grinds
+                .borrow_mut()
+                .push((start_nonce, bits, max_forwards));
+            let _ = anchor;
+            if Some(call) == io.hit_on_call {
+                let mut nonce_bytes = [0u8; 32];
+                nonce_bytes[16..].copy_from_slice(&start_nonce.to_be_bytes());
+                (Some((nonce_bytes, [0x11u8; 32])), start_nonce + 1)
+            } else {
+                (None, start_nonce + u128::from(max_forwards))
+            }
+        };
+        let sign_encode = |claim: VouchClaim, anchor: [u8; 32]| -> Result<String, String> {
+            Ok(format!("face{}-{}", claim.0[16], hexs(&anchor[..4])))
+        };
+        p.tick(tip_h, tip_hash, 2, grind, submit, alive, sign_encode);
+    }
+
+    // the shipped gates fired at 300: below it every height is the Inert
+    // lane even with TN_VOUCH_DISABLE unset, from 300 the batch lane is
+    // live, and the batch lane outranks the legacy lane when both gates
+    // light.
+    #[test]
+    fn lane_pins_gates_shut_inert_and_batch_outranks_legacy() {
+        for h in [0u64, 1, 249, 250, 299] {
+            assert_eq!(
+                vouch_producer_lane(h),
+                VouchLane::Inert,
+                "below the fired gate the lane must be inert at h={h}"
+            );
+        }
+        for h in [300u64, 2500, u64::MAX - 1] {
+            assert_eq!(
+                vouch_producer_lane(h),
+                VouchLane::BatchPipeline,
+                "the fired batch lane must be live at h={h}"
+            );
+        }
+        // batch beats legacy at the same height (the fire-time flip lights
+        // both; a vouch-only window keeps the legacy per-tip face)
+        assert_eq!(
+            vouch_producer_lane_from(Some(2500), Some(2500), 2500),
+            VouchLane::BatchPipeline
+        );
+        assert_eq!(
+            vouch_producer_lane_from(Some(250), None, 300),
+            VouchLane::LegacyPerTip,
+            "vouch-gate-only heights keep the per-tip lane (the B5 deadlock-window shape)"
+        );
+        assert_eq!(
+            vouch_producer_lane_from(Some(2500), Some(2500), 2499),
+            VouchLane::Inert,
+            "both gates shut below the activation height"
+        );
+    }
+
+    // anchor-relative off-by-one (S3 §1.2/§1.3): carriers [anchor+1,
+    // anchor+K]; tip == anchor+K-1 still submits and still lives; tip ==
+    // anchor+K retires; the guard fails at K.
+    #[test]
+    fn window_off_by_one_pins() {
+        // shipped window (2) face
+        assert!(!vouch_claim_expired_at(10, 10));
+        assert!(!vouch_claim_expired_at(10, 11), "the last carrier is still live");
+        assert!(vouch_claim_expired_at(10, 12), "tip reaching anchor+K retires");
+        assert!(vouch_submit_in_guard(10, 11), "d=1 < K submits");
+        assert!(!vouch_submit_in_guard(10, 12), "d=K cannot cover the next body");
+        assert!(
+            !vouch_submit_in_guard(11, 10),
+            "tip behind the anchor is fail-closed, never submittable"
+        );
+        // batch window (K=8) face through the injectable seams
+        assert!(!vouch_claim_expired_from(100, 107, 8));
+        assert!(vouch_claim_expired_from(100, 108, 8));
+        assert!(vouch_submit_in_guard_from(100, 107, 8));
+        assert!(!vouch_submit_in_guard_from(100, 108, 8));
+    }
+
+    // A3 carried into the machine: a refused submit must NEVER mark the
+    // claim live; a transport failure never poisons the held face.
+    #[test]
+    fn refused_promotion_never_marks_live_and_transport_keeps_the_face() {
+        let mut p = fresh_producer();
+        p.ground = Some(ground("g1", [1u8; 32], 100));
+        let io = Io {
+            submit_outcome: VouchSubmitOutcome::Refused,
+            ..Io::inert()
+        };
+        tick(&mut p, 101, [9u8; 32], &io);
+        assert!(p.live.is_none(), "a refused promotion must not mark live");
+        assert!(p.ground.is_none(), "a typed refusal poisons the claim");
+        assert_eq!(*io.submits.borrow(), vec!["g1".to_string()]);
+
+        let mut p = fresh_producer();
+        p.ground = Some(ground("g2", [1u8; 32], 100));
+        let io = Io {
+            submit_outcome: VouchSubmitOutcome::Transport,
+            ..Io::inert()
+        };
+        tick(&mut p, 101, [9u8; 32], &io);
+        assert!(p.live.is_none(), "a transport failure never marks live");
+        assert!(
+            p.ground.is_some(),
+            "a transport failure keeps the signed face for the next tick"
+        );
+    }
+
+    // the same tick retires an expired live claim and promotes the ground
+    // claim through the guard (S3 §5.3: the promotion rides the death tick).
+    #[test]
+    fn expired_live_promotes_ground_on_the_same_tick() {
+        let mut p = fresh_producer();
+        p.live = Some(live("old", [1u8; 32], 100));
+        p.ground = Some(ground("new", [2u8; 32], 106));
+        let io = Io::inert();
+        // shipped window 2: live expired at tip 102; ground guard: 102-106
+        // is BEHIND its anchor — fail-closed, dropped without a submit
+        tick(&mut p, 102, [9u8; 32], &io);
+        assert!(p.live.is_none(), "the expired live retired");
+        assert!(
+            p.ground.is_none(),
+            "a ground anchored ahead of the tip is fail-closed (never submitted)"
+        );
+        assert_eq!(
+            *io.submits.borrow(),
+            Vec::<String>::new(),
+            "no submit may fire for a claim whose tip is behind its anchor"
+        );
+
+        // the healthy shape: ground anchored BEHIND the tip, inside the guard
+        let mut p = fresh_producer();
+        p.live = Some(live("old", [1u8; 32], 90));
+        p.ground = Some(ground("new", [2u8; 32], 101));
+        let io = Io::inert();
+        tick(&mut p, 102, [9u8; 32], &io);
+        let l = p.live.as_ref().expect("the ground promoted to live");
+        assert_eq!(l.face_hex, "new");
+        assert_eq!(l.last_submit_tip, 102, "the promotion records its submit tip");
+        assert!(p.ground.is_none());
+    }
+
+    // ruled seam #9 (the S3 blocker): a live death with a FOR{GROUND} grind
+    // in flight and no free slot re-points the grind — its product SUBMITS
+    // immediately instead of stalling.
+    #[test]
+    fn live_death_repoints_the_inflight_ground_grind() {
+        let mut p = fresh_producer();
+        p.live = Some(live("old", [1u8; 32], 90));
+        p.grinding = Some(VouchGrindAttempt {
+            anchor: [3u8; 32],
+            anchor_h: 101,
+            purpose: VouchGrindFor::Ground,
+        });
+        let io = Io {
+            hit_on_call: Some(0),
+            ..Io::inert()
+        };
+        // tip 102: the live claim expires (102-90 >= 2); no ground exists, so
+        // the in-flight grind re-points to FOR{LIVE}; the slice hits and the
+        // product submits straight to live
+        tick(&mut p, 102, [3u8; 32], &io);
+        assert!(p.live.is_some(), "the re-pointed grind's product went live");
+        assert_eq!(io.submits.borrow().len(), 1, "exactly one submit fired");
+        assert!(p.grinding.is_none(), "the attempt completed with its hit");
+        assert_eq!(
+            p.next_nonce,
+            2,
+            "the hit consumed its own nonce and the post-claim skip"
+        );
+    }
+
+    // re-assert cadence: due at ceil(K/2) heights past the last submit,
+    // capped at VOUCH_MAX_REASSERTS; a typed refusal poisons the live claim.
+    #[test]
+    fn reassert_fires_on_cadence_and_refusal_poisons() {
+        let mut p = fresh_producer();
+        p.live = Some(live("l1", [1u8; 32], 100));
+        let io = Io::inert();
+        // shipped window 2: reassert every = 1 — due immediately (submit tip
+        // 100, tip 101); the accepted answer advances the cadence marker
+        tick(&mut p, 101, [9u8; 32], &io);
+        assert_eq!(*io.submits.borrow(), vec!["l1".to_string()]);
+        assert_eq!(p.live.as_ref().expect("live held").reasserts, 1);
+
+        // typed refusal at re-assert = a deterministic semantic failure:
+        // the claim dies (poison), nothing stays marked live
+        let mut p = fresh_producer();
+        p.live = Some(live("l2", [1u8; 32], 100));
+        let io = Io {
+            submit_outcome: VouchSubmitOutcome::Refused,
+            ..Io::inert()
+        };
+        tick(&mut p, 101, [9u8; 32], &io);
+        assert!(p.live.is_none(), "a refused re-assert poisons the claim");
+
+        // transport at re-assert keeps the claim and does not poison
+        let mut p = fresh_producer();
+        p.live = Some(live("l3", [1u8; 32], 100));
+        let io = Io {
+            submit_outcome: VouchSubmitOutcome::Transport,
+            ..Io::inert()
+        };
+        tick(&mut p, 101, [9u8; 32], &io);
+        assert!(p.live.is_some(), "a transport failure never poisons");
+    }
+
+    // the reorg probe: a definitive "not held" drops the live claim; a
+    // failed probe (transport) keeps it (fail-safe).
+    #[test]
+    fn reorg_probe_faces() {
+        let mut p = fresh_producer();
+        p.live = Some(live("l1", [1u8; 32], 100));
+        let io = Io {
+            alive_answer: Ok(false),
+            ..Io::inert()
+        };
+        tick(&mut p, 101, [9u8; 32], &io);
+        assert!(p.live.is_none(), "an orphaned anchor drops the claim");
+
+        let mut p = fresh_producer();
+        p.live = Some(live("l2", [1u8; 32], 100));
+        let io = Io {
+            alive_answer: Err(()),
+            ..Io::inert()
+        };
+        tick(&mut p, 101, [9u8; 32], &io);
+        assert!(p.live.is_some(), "a failed probe never kills the claim");
+    }
+
+    // an in-flight grind whose anchor aged past the guard aborts without
+    // burning a slice on the DEAD anchor, and the same tick rebuilds the
+    // attempt re-anchored at the CURRENT tip (S3 §2.2 step 2: abort, then
+    // rebuild per purpose).
+    #[test]
+    fn grind_expiry_aborts_without_a_forward() {
+        let mut p = fresh_producer();
+        p.grinding = Some(VouchGrindAttempt {
+            anchor: [1u8; 32],
+            anchor_h: 100,
+            purpose: VouchGrindFor::Live,
+        });
+        let grinds = RefCell::new(Vec::<(u128, usize, u32)>::new());
+        let submit = |_f: &str| VouchSubmitOutcome::Accepted;
+        let alive = |_h: &str| Ok(true);
+        let grind = |anchor: &[u8; 32], start: u128, bits: usize, max: u32| {
+            grinds
+                .borrow_mut()
+                .push((start, bits, max));
+            let _ = anchor;
+            (None, start + u128::from(max))
+        };
+        let sign = |_c: VouchClaim, _a: [u8; 32]| Ok("face".to_string());
+        p.tick(102, [9u8; 32], 2, grind, submit, alive, sign); // 102-100 >= shipped window 2
+        let calls = grinds.borrow();
+        assert_eq!(calls.len(), 1, "one slice this tick: the REBUILT attempt's");
+        assert_eq!(
+            p.grinding.as_ref().map(|g| (g.anchor, g.anchor_h)),
+            Some(([9u8; 32], 102)),
+            "the fresh attempt re-anchored at the current tip"
+        );
+        assert_eq!(calls[0].0, p.next_nonce - 2, "the rebuilt slice resumed the monotonic nonce");
+    }
+
+    // slice continuation: a miss stores the attempt; the next tick resumes
+    // from the monotonic nonce with the SAME anchor (the anchor never
+    // re-takes the tip mid-attempt — re-anchoring changes the grind target
+    // and every forward already spent is wasted).
+    #[test]
+    fn slice_continuation_keeps_anchor_and_monotonic_nonce() {
+        let mut p = fresh_producer();
+        let anchor = [5u8; 32];
+        tick(&mut p, 200, anchor, &Io::inert()); // opens attempt, misses
+        assert_eq!(p.next_nonce, 2, "the miss slice advanced the monotonic nonce");
+        assert!(
+            p.grinding.is_some(),
+            "the attempt continues across ticks"
+        );
+        let g = p.grinding.clone().expect("attempt held");
+        assert_eq!(g.anchor, anchor, "the anchor never re-takes the tip mid-attempt");
+        assert_eq!(g.anchor_h, 200);
+    }
+
+    // the grind bits ride the single height-derived source at the claim's
+    // FIRST carrying height (anchor+1); the slice budget rides the tick.
+    #[test]
+    fn grind_slice_feeds_height_bits_and_slice_budget() {
+        let mut p = fresh_producer();
+        let grinds = RefCell::new(Vec::<(u128, usize, u32)>::new());
+        let submit = |_f: &str| VouchSubmitOutcome::Accepted;
+        let alive = |_h: &str| Ok(true);
+        let grind = |_a: &[u8; 32], start: u128, bits: usize, max: u32| {
+            grinds.borrow_mut().push((start, bits, max));
+            (None, start + u128::from(max))
+        };
+        let sign = |_c: VouchClaim, _a: [u8; 32]| Ok("face".to_string());
+        p.tick(300, [6u8; 32], 2, grind, submit, alive, sign);
+        let calls = grinds.borrow();
+        assert_eq!(calls.len(), 1, "one slice per tick");
+        assert_eq!(calls[0], (0, tnet_core::v03::vouch_target_bits_at(301), 2));
+    }
+
+    // journal round-trip: a live+ground state persists and restores with the
+    // anchor hashes re-derived from the faces; a foreign-signer line drops.
+    #[test]
+    fn journal_round_trip_restores_live_and_ground() {
+        let path = std::env::temp_dir().join(format!(
+            "m8net-vouch-journal-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        // build two real signed faces with a throwaway keypair
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x5Au8; 32]);
+        let signer = tnet_core::v03::addr_bytes_of_pk(&pk);
+        let mut face = |anchor: [u8; 32]| -> String {
+            let mut v = tnet_core::v03::VouchV03 {
+                signer,
+                block_hash: anchor,
+                work_nonce: [7u8; 32],
+                work_logits: [8u8; 32],
+                sig: Vec::new(),
+            };
+            tnet_core::v03::sign_vouch(&sk, &pk, &mut v).expect("sign");
+            hexs(&tnet_core::v03::encode_vouch_v03(&v).expect("encode"))
+        };
+        let lh = face([1u8; 32]);
+        let gh = face([2u8; 32]);
+        let mut p = VouchProducer {
+            journal_path: path.clone(),
+            ..Default::default()
+        };
+        p.live = Some(live(&lh, [1u8; 32], 400));
+        p.ground = Some(ground(&gh, [2u8; 32], 401));
+        p.journal();
+        // a second write with identical state must not rewrite (no-op gate)
+        let before = std::fs::read_to_string(&path).expect("journal exists");
+        p.journal();
+        let after = std::fs::read_to_string(&path).expect("journal exists");
+        assert_eq!(before, after, "an unchanged state rewrites nothing");
+
+        let r = VouchProducer::restore(path.clone(), &signer);
+        let l = r.live.as_ref().expect("live restored");
+        assert_eq!(l.face_hex, lh);
+        assert_eq!(l.anchor_hash, [1u8; 32], "the anchor hash rides the face");
+        assert_eq!(l.anchor_h, 400);
+        assert_eq!(l.reasserts, 0, "a restored claim starts its cadence fresh");
+        let g = r.ground.as_ref().expect("ground restored");
+        assert_eq!(g.face_hex, gh);
+        assert_eq!(g.anchor_h, 401);
+
+        // a foreign-signer journal restores nothing (fail-closed)
+        let (sk2, pk2) = tnet_core::keys::keypair_from_seed(&[0xA5u8; 32]);
+        let foreign = tnet_core::v03::addr_bytes_of_pk(&pk2);
+        let fh = {
+            let mut v = tnet_core::v03::VouchV03 {
+                signer: foreign,
+                block_hash: [3u8; 32],
+                work_nonce: [7u8; 32],
+                work_logits: [8u8; 32],
+                sig: Vec::new(),
+            };
+            tnet_core::v03::sign_vouch(&sk2, &pk2, &mut v).expect("sign");
+            hexs(&tnet_core::v03::encode_vouch_v03(&v).expect("encode"))
+        };
+        std::fs::write(&path, format!("L {fh} 500\n")).expect("write journal");
+        let r = VouchProducer::restore(path, &signer);
+        assert!(
+            r.live.is_none() && r.ground.is_none(),
+            "a foreign identity's claim must not resurrect"
+        );
     }
 }

@@ -249,10 +249,14 @@ M8NET backend=Cuda
   tensor. Keep it on an SSD; later runs benefit from the page cache.
 - Between hits the miner answers the node's verify RPC
   (`TN_MINER_RPC`, default `127.0.0.1:9121`) with signed recompute verdicts,
-  so one GPU context serves both mining and verification. Keep the listener
-  on loopback: the verify face authenticates nothing — anyone who can reach
-  it can queue recompute jobs and obtain signed verdicts — never point
-  `TN_MINER_RPC` at a public interface.
+  so one GPU context serves both mining and verification. The face
+  authenticates callers with a shared token (`TN_VERIFY_TOKEN`, hex, at
+  least 32 hex chars): a configured face refuses every request that does
+  not carry the matching top-level `auth` field. The binary refuses to
+  start when `TN_MINER_RPC` binds a non-loopback address without a token —
+  an unauthenticated exposed listener lets anyone queue recompute jobs and
+  obtain signed verdicts. Set the same `TN_VERIFY_TOKEN` on the ordering
+  node that consults this face; keep the value out of command lines.
 - `M8NET alive tip=<h> hits=<n>` prints every `M8NET_ALIVE_SECS` (default
   300) at the loop top and inside verification drains, so log mtime can be
   trusted as liveness.
