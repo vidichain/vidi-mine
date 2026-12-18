@@ -1,6 +1,5 @@
 # vidi-mine — the GPU miner for VIDI
 
-
 Mine VIDI on consumer GPUs: the mining work is a real int8 Transformer
 forward pass on the GPU, and every block is verified by peers recomputing it
 bit-exactly. This is the miner application of the VIDI fair-launch project;
