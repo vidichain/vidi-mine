@@ -1,6 +1,5 @@
 # vidi-mine — the GPU miner for VIDI
 
-**English** · [العربية](README.ar.md) · [Bahasa Indonesia](README.id.md) · [Deutsch](README.de.md) · [Ελληνικά](README.el.md) · [Español](README.es.md) · [简体中文](README.zh.md) · [Hrvatski](README.hr.md) · [עברית](README.he.md) · [Français](README.fr.md) · [Italiano](README.it.md) · [日本語](README.ja.md) · [Nederlands](README.nl.md) · [한국어](README.ko.md) · [Polski](README.pl.md) · [Português](README.pt.md) · [Русский](README.ru.md) · [Română](README.ro.md) · [Türkçe](README.tr.md) · [Slovenčina](README.sk.md) · [Svenska](README.sv.md)
 
 Mine VIDI on consumer GPUs: the mining work is a real int8 Transformer
 forward pass on the GPU, and every block is verified by peers recomputing it
@@ -347,7 +346,3 @@ distributed code. You may not use the VIDI name or logo as if your product
 were official.
 
 ---
-
-> Translation note: each [`README.<lang>.md`](README.md) in this directory is
-> synced to this English text (dated 2026-12-13). The English text is
-> canonical; translations follow it.
