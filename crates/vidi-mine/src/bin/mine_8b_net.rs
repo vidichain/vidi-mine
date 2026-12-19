@@ -1255,7 +1255,7 @@ fn sqrt_chain_host() -> Vec<i64> {
 struct Gpu<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
-    pipelines: HashMap<&'static str, wgpu::ComputePipeline>,
+    pipelines: &'a HashMap<&'static str, wgpu::ComputePipeline>,
 }
 
 fn u32p(vals: &[u32]) -> Vec<u8> {
@@ -1416,6 +1416,22 @@ fn order_desc_tie(v: &[i64]) -> Vec<usize> {
     idx
 }
 
+/// Top-`k` indices in exact `order_desc_tie` order (descending by value,
+/// ascending by index on ties) in O(V + k log k) instead of O(V log V).
+/// Because `cmp` is a strict total order on distinct indices `0..v.len()`,
+/// partitioning at `k` isolates the exact top-`k` elements and sorting them
+/// yields a vector bit-for-bit identical to `&order_desc_tie(v)[..k]`.
+fn top_k_desc_tie(v: &[i64], k: usize) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..v.len()).collect();
+    let cmp = |&a: &usize, &b: &usize| v[b].cmp(&v[a]).then(a.cmp(&b));
+    if k < idx.len() {
+        idx.select_nth_unstable_by(k, cmp);
+        idx.truncate(k);
+    }
+    idx.sort_by(cmp);
+    idx
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sampler(logits: &[i64], draw: u64, mul: Option<i64>, shift: Option<i32>,
            top_k: Option<usize>, top_p_q: Option<i64>, q: i32,
@@ -1427,15 +1443,13 @@ fn sampler(logits: &[i64], draw: u64, mul: Option<i64>, shift: Option<i32>,
     }
     let (mu, sh) = (mul.unwrap(), shift.unwrap());
     let mut v: Vec<i64> = logits.iter().map(|&x| smp1_rne_shift(x * mu, sh)).collect();
-    let mut idx: Vec<usize> = (0..v.len()).collect();
-    if let Some(k) = top_k {
-        if 0 < k && k < v.len() {
-            let order = order_desc_tie(&v);
-            let keep = &order[..k];
-            v = keep.iter().map(|&i| v[i]).collect();
-            idx = keep.to_vec();
-        }
-    }
+    let idx: Vec<usize> = if let Some(k) = top_k.filter(|&k| 0 < k && k < v.len()) {
+        let keep = top_k_desc_tie(&v, k);
+        v = keep.iter().map(|&i| v[i]).collect();
+        keep
+    } else {
+        (0..v.len()).collect()
+    };
     let p = softmax_fx(&v, q, big_q, log2e, chain);
     if let Some(tp) = top_p_q {
         let order = order_desc_tie(&p);
@@ -1562,17 +1576,10 @@ fn main() {
     let qdim = nh * hd;
     let kvdim = kvh * hd;
 
-    // ---- side-load: all expected-pack tensors + gains + ids
+    // ---- weight index (actual WGSL host/VRAM loads are deferred until
+    // backend selection so `--backend cuda` never reads or retains 593.5 MiB
+    // embed weights nor uploads ~9 GiB of throwaway WGSL buffers)
     let index = man["weights"]["index"].as_object().unwrap_or_else(|| { eprintln!("mine_8b: json: index: missing or wrong type"); std::process::exit(1); });
-    let mut gains_host: HashMap<String, Vec<u8>> = HashMap::new();
-    for (name, ent) in index {
-        if ent["shape"].as_array().unwrap_or_else(|| { eprintln!("mine_8b: json: shape: missing or wrong type"); std::process::exit(1); }).len() == 1 {
-            let sani = name.replace('/', "__");
-            gains_host.insert(name.clone(), read(&dir.join(format!("expected/gains/{sani}.bin"))));
-        }
-    }
-    let w8_i8 = read(&dir.join("expected/pack/model.embed_tokens.weight.w8.bin"));
-    let s_bytes = read(&dir.join("expected/pack/model.embed_tokens.weight.s.bin"));
     // ---- U4 mining fixtures (pre-registered readout thresholds §1)
     let u4dir = PathBuf::from(std::env::var("TN_U4DIR")
         .unwrap_or_else(|_| format!("{}/../../../vidi-kernels/vectors/u4-mining", env!("CARGO_MANIFEST_DIR"))));
@@ -1653,537 +1660,10 @@ fn main() {
     }
     println!("M8-G1 constants ACT_Q={act_q} Q={big_q} LOG2E={log2e_v} sqrt_chain==official: true");
 
-    // ---- device
-    // (wgpu 30): headless InstanceDescriptor (Default removed at v28)
-    // and the DX12 shader compiler pinned to Fxc - same shader codegen as
-    // the 0.20 era; Auto would introduce a DXC/FXC fallback face (dispatch
-    // ruling 2026-12-03: bit-exactness variable held fixed).
-    let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    instance_desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
-    let instance = wgpu::Instance::new(instance_desc); // wgpu 30 takes InstanceDescriptor by value
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        apply_limit_buckets: false, // real adapter limits (0.20 behavior), no bucketing
-    }))
-    .unwrap_or_else(|e| {
-            eprintln!("mine_8b: no adapter: {e}"); std::process::exit(1);
-        });
-    let feats = adapter.features();
-    assert!(
-        feats.contains(wgpu::Features::SHADER_F64 | wgpu::Features::SHADER_INT64),
-        "fail-closed: missing SHADER_F64/SHADER_INT64"
-    );
-    let al = adapter.limits();
-    let limits = wgpu::Limits {
-        max_buffer_size: al.max_buffer_size,
-        max_storage_buffer_binding_size: al.max_storage_buffer_binding_size,
-        max_storage_buffers_per_shader_stage: al.max_storage_buffers_per_shader_stage,
-        ..Default::default()
-    };
-    let profiling_env = std::env::var("P1_PROFILE").is_ok();
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("p1"),
-            required_features: wgpu::Features::SHADER_F64
-                | wgpu::Features::SHADER_INT64
-                | if profiling_env { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
-            required_limits: limits,
-        
-            ..Default::default() // experimental_features/memory_hints/trace at wgpu 30 defaults
-        }
-    ))
-    .unwrap_or_else(|e| {
-            eprintln!("mine_8b: request_device: {e}"); std::process::exit(1);
-        });
-
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("p1"),
-        source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Owned(format!("{COMMON}{SHADERS}"))),
-    });
-    let mk_pipe = |device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &'static str| {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(entry),
-            layout: None,
-            module,
-            entry_point: Some(entry), // Option<&str> at wgpu 23+
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None, // wgpu 22+ pipeline cache field
-        })
-    };
-    let mut pipelines = HashMap::new();
-    // KR-14-6: "embed" is registered but undispatched on this path (host-side embed_x0); kept for parity with the golden face, not a live path.
-    for e in ["norm", "norm2", "q16amax", "q16amax2", "q16quant", "gemm", "gemm2", "gemm2i", "rope", "scores", "scores2", "softmax", "softmax2", "wsum", "wsum2", "silumul", "embed", "addres"] {
-        pipelines.insert(e, mk_pipe(&device, &module, e));
-    }
-    // P1_PROFILE splits gemm2/gemm2i profiling names by mode (multiple keys registered per entry; profiling-only, zero semantic change)
-    for m in 0..4u32 {
-        let key: &'static str = Box::leak(format!("gemm2_m{m}").into_boxed_str());
-        pipelines.insert(key, mk_pipe(&device, &module, "gemm2"));
-        let key2: &'static str = Box::leak(format!("gemm2i_m{m}").into_boxed_str());
-        pipelines.insert(key2, mk_pipe(&device, &module, "gemm2i"));
-    }
-    // m0 deep-dive forensic keys: registered by site shape (q=nh·hd / k·v=kvh·hd / gate·up=inter)
-    for r in [nh * hd, kvh * hd, inter] {
-        let key: &'static str = Box::leak(format!("gemm2_m0_r{r}").into_boxed_str());
-        pipelines.insert(key, mk_pipe(&device, &module, "gemm2"));
-    }
-    let gpu = Gpu { device: &device, queue: &queue, pipelines };
-
-    // buffer helpers
-    // [no-ReBAR compatibility rewrite v5 (net clone only)] write_buffer's internal staging
-    // lands in BAR1 by gpu-alloc preference (256MB total / ~29MB free; under dwm churn even 4MB
-    // can be momentarily short -> unrecoverable hard panic). Switch to explicit MAP staging: a
-    // 4MB MAP_WRITE buffer with map_async + memcpy + unmap + copy_buffer_to_buffer + a Wait
-    // submit; map failure is recoverable inside the callback (5 retries). The bytes entering
-    // VRAM stay bit-identical; forward semantics unchanged.
-    let bar1_write = |device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::Buffer, offset: u64, chunk: &[u8]| {
-        // this staging path requires 4-byte alignment (wgpu
-        // COPY_BUFFER_ALIGNMENT) — a precondition the mapped_at_creation
-        // path it replaced did not have. All current call sites pass
-        // to_le_bytes-shaped buffers (8/4-byte elements), so the assert
-        // documents the invariant instead of discovering it as a runtime
-        // validation error on a future unaligned tensor.
-        assert!(
-            chunk.len() % 4 == 0 && offset % 4 == 0,
-            "BAR1 staging requires 4-byte alignment (COPY_BUFFER_ALIGNMENT)"
-        );
-        let st = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: chunk.len() as u64,
-            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let mut mapped = false;
-        for _ in 0..5 {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let s = st.slice(..chunk.len() as u64);
-            s.map_async(wgpu::MapMode::Write, move |r| {
-                tx.send(r).unwrap();
-            });
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            if rx.recv().unwrap().is_ok() {
-                s.get_mapped_range_mut().expect("buffer map").copy_from_slice(chunk); // view covers exactly the mapped sub-range
-                drop(s.get_mapped_range_mut().expect("buffer map"));
-                st.unmap();
-                mapped = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-        assert!(mapped, "BAR1 map retries exhausted");
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        enc.copy_buffer_to_buffer(&st, 0, target, offset, chunk.len() as u64);
-        queue.submit(Some(enc.finish()));
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        drop(st);
-    };
-    let storage_buf = |device: &wgpu::Device, bytes: &[u8], extra: wgpu::BufferUsages| -> wgpu::Buffer {
-        let b = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (bytes.len() as u64).max(4),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
-            mapped_at_creation: false,
-        });
-        const CHUNK: usize = 4 * 1024 * 1024;
-        for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
-            bar1_write(device, &queue, &b, (i * CHUNK) as u64, chunk);
-        }
-        b
-    };
-    fn empty_buf(device: &wgpu::Device, size: u64, _extra: wgpu::BufferUsages) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        })
-    }
-    let dev = &device;
-    // [no-ReBAR compatibility rewrite v7 (net clone only)] adaptive chunked readback:
-    // starts at 32MB (fewer chunks, lower overhead on fast machines); on MAP rejection (BAR1
-    // constrained) drop cand and rebuild halved (no map state carried across attempts), floor
-    // 4MB. One Wait per round (map request -> copy -> submit -> poll complete in a single pass).
-    // Bytes bit-identical.
-    fn readback_at(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, src: u64, size: u64) -> Vec<u8> {
-        let mut chunk_size: u64 = 32 * 1024 * 1024;
-        let mut out = Vec::with_capacity(size as usize);
-        let mut off: u64 = 0;
-        while off < size {
-            let mut len = chunk_size.min(size - off);
-            let rb;
-            loop {
-                let cand = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: None,
-                    size: chunk_size,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-                enc.copy_buffer_to_buffer(b, src + off, &cand, 0, len);
-                queue.submit(Some(enc.finish()));
-                let s = cand.slice(..len);
-                let (t, r) = std::sync::mpsc::channel();
-                s.map_async(wgpu::MapMode::Read, move |res| {
-                    t.send(res).unwrap();
-                });
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
-                if r.recv().unwrap().is_ok() {
-                    rb = cand;
-                    break;
-                }
-                // MAP rejected (BAR1 headroom insufficient) -> cand dropped whole with its stale map state, rebuilt halved
-                drop(cand);
-                if chunk_size > 4 * 1024 * 1024 {
-                    chunk_size /= 2;
-                    len = chunk_size.min(size - off);
-                    continue;
-                }
-                panic!("BAR1 read map retries exhausted");
-            }
-            let s = rb.slice(..len);
-            out.extend_from_slice(&s.get_mapped_range().expect("buffer map")[..len as usize]);
-            drop(s.get_mapped_range().expect("buffer map"));
-            rb.unmap();
-            drop(rb);
-            off += len;
-        }
-        out
-    }
-    fn readback(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, size: u64) -> Vec<u8> {
-        readback_at(device, queue, b, 0, size)
-    }
-
-    // [no-ReBAR compatibility rewrite (net clone only)] fixed-offset readback = alias of readback_at
-    fn readback_range(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, offset: u64, size: u64) -> Vec<u8> {
-        readback_at(device, queue, b, offset, size)
-    }
-    let _ = &dev;
-
-    // ---- P1_PROFILE: per-dispatch device-clock timing (compute-pass-level timestamps; each dispatch = one pass).
-    // Only relative shares are consumed (optimization priority); absolute values depend on clock state — same convention as the CUDA-side P3_PROFILE.
-    struct Prof {
-        qs: wgpu::QuerySet,
-        counter: std::cell::Cell<u32>,
-        names: std::cell::RefCell<Vec<&'static str>>,
-    }
-    const PROF_SLOTS: u32 = 2048; // 1024 pairs; a single pass has 513 dispatches (512 slots would silently swallow the final lm gemm2_m3)
-    let profiling = profiling_env;
-    // The QuerySet needs the TIMESTAMP_QUERY feature (requested only when profiling) — None when not profiling,
-    // guaranteeing the non-profiling path stays byte-identical to historical behavior
-    let prof = if profiling_env {
-        Some(Prof {
-            qs: gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("p1-prof"),
-                ty: wgpu::QueryType::Timestamp,
-                count: PROF_SLOTS,
-            }),
-            counter: std::cell::Cell::new(0),
-            names: std::cell::RefCell::new(Vec::new()),
-        })
-    } else {
-        None
-    };
-
-    let dispatch = |gpu: &Gpu,
-        entry: &'static str,
-        bufids: &[&wgpu::Buffer],
-        threads: usize,
-        wg: usize,
-        group: u32| {
-        let pipeline = gpu.pipelines.get(entry).unwrap();
-        let layout = pipeline.get_bind_group_layout(group);
-        let entries: Vec<wgpu::BindGroupEntry> = bufids
-            .iter()
-            .enumerate()
-            .map(|(i, b)| wgpu::BindGroupEntry {
-                binding: i as u32,
-                resource: b.as_entire_binding(),
-            })
-            .collect();
-        let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(entry),
-            layout: &layout,
-            entries: &entries,
-        });
-        let tw = if let Some(p) = &prof {
-            if p.counter.get() + 2 <= PROF_SLOTS {
-                let i = p.counter.get();
-                p.counter.set(i + 2);
-                p.names.borrow_mut().push(entry);
-                Some(wgpu::ComputePassTimestampWrites {
-                    query_set: &p.qs,
-                    beginning_of_pass_write_index: Some(i),
-                    end_of_pass_write_index: Some(i + 1),
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let mut enc = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: None,
-                timestamp_writes: tw,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(group, &bg, &[]);
-            pass.dispatch_workgroups((threads as u32).div_ceil(wg as u32), 1, 1);
-        }
-        gpu.queue.submit(Some(enc.finish()));
-    };
-
-    let dispatch2 = |gpu: &Gpu,
-        entry: &'static str,
-        groups: &[(u32, Vec<(u32, &wgpu::Buffer)>)],
-        threads: usize,
-        wg: usize| {
-        let pipeline = gpu.pipelines.get(entry).unwrap();
-        let mut bgs = Vec::new();
-        for (gi, bufs) in groups {
-            let layout = pipeline.get_bind_group_layout(*gi);
-            let entries: Vec<wgpu::BindGroupEntry> = bufs
-                .iter()
-                .map(|(bi, b)| wgpu::BindGroupEntry {
-                    binding: *bi,
-                    resource: b.as_entire_binding(),
-                })
-                .collect();
-            bgs.push((
-                *gi,
-                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(entry),
-                    layout: &layout,
-                    entries: &entries,
-                }),
-            ));
-        }
-        let tw = if let Some(p) = &prof {
-            if p.counter.get() + 2 <= PROF_SLOTS {
-                let i = p.counter.get();
-                p.counter.set(i + 2);
-                p.names.borrow_mut().push(entry);
-                Some(wgpu::ComputePassTimestampWrites {
-                    query_set: &p.qs,
-                    beginning_of_pass_write_index: Some(i),
-                    end_of_pass_write_index: Some(i + 1),
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let mut enc = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: None,
-                timestamp_writes: tw,
-            });
-            pass.set_pipeline(pipeline);
-            for (gi, bg) in &bgs {
-                pass.set_bind_group(*gi, bg, &[]);
-            }
-            pass.dispatch_workgroups((threads as u32).div_ceil(wg as u32), 1, 1);
-        }
-        gpu.queue.submit(Some(enc.finish()));
-    };
-
-    let trace = std::env::var("P1_TRACE").is_ok();
-    let dbg_layer_now: std::cell::Cell<u32> = std::cell::Cell::new(u32::MAX);
-
-    // ---- upload constants and packs
-    let freqs_b = storage_buf(&device, &freqs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
-    let chain_b = storage_buf(&device, &chain.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
-    let atan_b = storage_buf(&device, &atan.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
-    let pos_b = storage_buf(&device, &(0..max_n as i64).collect::<Vec<_>>().iter().map(|v| *v as i32).collect::<Vec<_>>().iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
-    let _emb_sb = storage_buf(&device, &s_bytes, wgpu::BufferUsages::empty());
-    // KR-14-6: registered-but-undispatched surface — kept for parity with the golden face; not a live path
-    let idsb = storage_buf(&device, &vec![0u8; max_n * 4], wgpu::BufferUsages::empty());
-
-    // per-layer tensor buffers (w8 i32 widening + s f64 + gains i64)
-    // fastgemm: rebuilt as the k-major 4x i8 packed transposed layout (used by gemm2; bytes = 1/4 of the i32 widening);
-    // the two layouts upload exclusively; v1/v2 kernels each can run (P1_GEMM2=0 falls back to the v1 baseline)
-    let fastgemm = std::env::var("P1_GEMM2").map(|v| v != "0").unwrap_or(true);
-    // m0 4-t batching switch (default OFF — measured ~1.4x slower than v0: 16 acc registers squeeze occupancy,
-    // weight LSU amortization does not pay; code kept as a mined-out record, P1_M0T4=1 to retest)
-    let m0t4 = std::env::var("P1_M0T4").map(|v| v != "0").unwrap_or(false);
-    let mut tb_w8: HashMap<String, wgpu::Buffer> = HashMap::new();
-    let mut tb_wt: HashMap<String, wgpu::Buffer> = HashMap::new();
-    let mut tb_s: HashMap<String, wgpu::Buffer> = HashMap::new();
-    let mut tcount = 0;
-    for name in index.keys() {
-        let sani = name.replace('/', "__");
-        if name.ends_with("q_norm.weight") || name.ends_with("k_norm.weight")
-            || name.ends_with("input_layernorm.weight") || name.ends_with("post_attention_layernorm.weight")
-            || name == "model.norm.weight"
-        {
-            continue; // gains
-        }
-        let wb = read(&dir.join(format!("expected/pack/{sani}.w8.bin")));
-        let sb = read(&dir.join(format!("expected/pack/{sani}.s.bin")));
-        if fastgemm {
-            // k-major packing: word[k*ROWSP4 + (r>>2)], byte j = the int8 of row 4q+j (LE)
-            let shp = index.get(name).unwrap()["shape"].as_array().unwrap_or_else(|| { eprintln!("mine_8b: json: shape: missing or wrong type"); std::process::exit(1); }).clone();
-            let rows = shp[0].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: shape: missing or wrong type"); std::process::exit(1); }) as usize;
-            let kk = shp[1].as_u64().unwrap_or_else(|| { eprintln!("mine_8b: json: shape: missing or wrong type"); std::process::exit(1); }) as usize;
-            assert_eq!(wb.len(), rows * kk, "pack w8 size does not match manifest shape: {name}");
-            let r4 = rows.div_ceil(4);
-            let mut wt = vec![0u32; kk * r4];
-            for ki in 0..kk {
-                for q in 0..r4 {
-                    let mut w = 0u32;
-                    for j in 0..4 {
-                        let rr = q * 4 + j;
-                        if rr < rows {
-                            w |= (wb[rr * kk + ki] as u32) << (8 * j);
-                        }
-                    }
-                    wt[ki * r4 + q] = w;
-                }
-            }
-            let bytes: Vec<u8> = wt.iter().flat_map(|v| v.to_le_bytes()).collect();
-            tb_wt.insert(name.clone(), storage_buf(&device, &bytes, wgpu::BufferUsages::empty()));
-        } else {
-            let mut w32 = Vec::with_capacity(wb.len() * 4);
-            for &b in &wb {
-                w32.extend_from_slice(&(b as i8 as i32).to_le_bytes());
-            }
-            tb_w8.insert(name.clone(), storage_buf(&device, &w32, wgpu::BufferUsages::empty()));
-        }
-        tb_s.insert(name.clone(), storage_buf(&device, &sb, wgpu::BufferUsages::empty()));
-        tcount += 1;
-    }
-    let mut gain_bufs: HashMap<String, wgpu::Buffer> = HashMap::new();
-    for (name, bytes) in &gains_host {
-        gain_bufs.insert(name.clone(), storage_buf(&device, bytes, wgpu::BufferUsages::empty()));
-    }
-    println!("tensors uploaded: {tcount}");
-
-    // workspace buffers (all readback-able) — U4: sized by max_n=seq+n_new, used per forward with n_run
-    // x0 replicates the embed kernel bit-exactly on host (8B embed i32 widening 2.49GB > 2GB binding limit →
-    // host computes: x = rne(f64(w8[i8]) * s[row]) * gain, multiply order matches the kernel; rne=half-to-even)
-    let w8_i8: Vec<i8> = w8_i8.iter().map(|&b| b as i8).collect();
-    let s_emb: Vec<f64> = s_bytes.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)).collect();
-    let gain_emb = 4096.0f64;
-    let mut x0_bytes: Vec<u8> = Vec::with_capacity(max_n * h_dim * 8);
-    let embed_x0 = |seq_ids: &[i64], out: &mut Vec<u8>| {
-        out.clear();
-        // p0-8b embed = per-tensor quantization: s.bin is a single scalar; 0.6B per-row would be a per-row table
-        for &sid in seq_ids.iter() {
-            if sid < 0 || (sid as usize) >= w8_i8.len() / h_dim {
-                eprintln!("mine_8b: token id {sid} out of embed range (rows {})", w8_i8.len() / h_dim);
-                std::process::exit(1);
-            }
-            let row = sid as usize;
-            let s_row = if s_emb.len() == 1 { s_emb[0] } else { s_emb[row] };
-            for j in 0..h_dim {
-                let v = (w8_i8[row * h_dim + j] as f64 * s_row) * gain_emb;
-                let f = v.floor();
-                let diff = v - f;
-                let r: i64 = if diff > 0.5 { f as i64 + 1 }
-                    else if diff < 0.5 || (f as i64) % 2 == 0 { f as i64 } else { f as i64 + 1 };
-                out.extend_from_slice(&r.to_le_bytes());
-            }
-        }
-    };
-    let mut x_b = empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
-    let mut x2_b = empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
-    let h_b = empty_buf(&device, (max_n * h_dim * 4) as u64, wgpu::BufferUsages::empty());
-    let a_b = empty_buf(&device, (max_n * h_dim * 4) as u64, wgpu::BufferUsages::empty());
-    let step_b = empty_buf(&device, 8, wgpu::BufferUsages::empty());      // q16 output step scalar
-    let amax_b = empty_buf(&device, 4, wgpu::BufferUsages::empty());      // atomicMax workspace
-    let q_raw_b = empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
-    let k_raw_b = empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
-    let v_b = empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
-    let qn_b = empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
-    let kn_b = empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
-    let q_fx_b = empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
-    let k_fx_b = empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
-    let qa_b = empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
-    let ka_b = empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
-    let qs_b = empty_buf(&device, 8, wgpu::BufferUsages::empty());
-    let ks_b = empty_buf(&device, 8, wgpu::BufferUsages::empty());
-    let va_b = empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
-    let vs_b = empty_buf(&device, 8, wgpu::BufferUsages::empty());
-    let sc_b = empty_buf(&device, (max_n * nh * max_n * 4) as u64, wgpu::BufferUsages::empty());
-    let probs_b = empty_buf(&device, (max_n * nh * max_n * 8) as u64, wgpu::BufferUsages::empty());
-    let attn_b = empty_buf(&device, (max_n * qdim * 8) as u64, wgpu::BufferUsages::empty());
-    let o_out_b = empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
-    let act_b = empty_buf(&device, (max_n * inter * 8) as u64, wgpu::BufferUsages::empty());
-    let g_rawb = empty_buf(&device, (max_n * inter * 4) as u64, wgpu::BufferUsages::empty());
-    let u_rawb = empty_buf(&device, (max_n * inter * 4) as u64, wgpu::BufferUsages::empty());
-    let d_outb = empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
-    let err_b = empty_buf(&device, 4, wgpu::BufferUsages::empty());
-    queue.write_buffer(&err_b, 0, &[0u8; 4]); // KR-1: explicit zero
-    let dummy_b = empty_buf(&device, 8, wgpu::BufferUsages::empty());
-    let gdbg_b = empty_buf(&device, 64, wgpu::BufferUsages::empty());
-    let qdbg_b = empty_buf(&device, 16, wgpu::BufferUsages::empty());
-    let logits_b = empty_buf(&device, (max_n * vocab * 8) as u64, wgpu::BufferUsages::empty());
-
-    // (decode_14b's L0 x_in readback and embed dead-code block removed here — U4 embeds/uploads the current sequence per forward)
-
-    // ---- per-layer stage wrappers
-    let q16 = |input: &wgpu::Buffer, nelem: usize, trows: usize, k: usize, out: &wgpu::Buffer, step: &wgpu::Buffer| {
-        let p1 = storage_buf(&device, &u32p(&[trows as u32, k as u32]), wgpu::BufferUsages::empty());
-        queue.write_buffer(&amax_b, 0, &0u32.to_le_bytes());
-        if fastgemm { dispatch(&gpu, "q16amax2", &[input, &amax_b, &p1], trows * 256, 256, 0); } else { dispatch(&gpu, "q16amax", &[input, &amax_b, &p1], trows, 64, 0); }
-        let p2 = storage_buf(&device, &u32p(&[nelem as u32]), wgpu::BufferUsages::empty());
-        dispatch(&gpu, "q16quant", &[input, &amax_b, out, step, &p2, &qdbg_b], nelem, 256, 0);
-    };
-    let gemm = |in32: &wgpu::Buffer, in64: &wgpu::Buffer, trows: usize, k: usize, rows: usize, mode: u32,
-                in_i64: u32, wname: &str, out32: &wgpu::Buffer, out64: &wgpu::Buffer,
-                gsc0: &wgpu::Buffer, gsc1: &wgpu::Buffer, gsc2: &wgpu::Buffer| {
-        let sb = tb_s.get(wname).unwrap();
-        if fastgemm {
-            // gemm2 v3: tile=rb*T+t (rb-major/t-minor), RB=ceil(ROWS/1024) (4 outputs/lane),
-            // grid-stride capped at 65535 workgroups
-            let rb = rows.div_ceil(1024);
-            let d = ((trows * rb) as u32).min(65535);
-            let rowsp4 = rows.div_ceil(4) as u32;
-            let win: u32 = if mode == 0 { 512 } else { 8 };
-            let gate: u32 = 2113664; // floor(2^31/(8*127)): mode 3 amax gate bound (in-domain window / out-of-domain i64, union = full domain)
-            let f4t: u32 = if mode == 0 && m0t4 { 1 } else { 0 }; // m0 4-t batching flag (P1_M0T4=0 falls back to the old path)
-            let wt = tb_wt.get(wname).unwrap();
-            let prm = storage_buf(&device, &u32p(&[trows as u32, k as u32, rows as u32, mode, in_i64, d, rb as u32, rowsp4, win, gate, f4t]), wgpu::BufferUsages::empty());
-            // profiling name split by mode; IN_I64=1 (modes 1/2) uses the gemm2i entry (register allocation isolation)
-            let ename: &'static str = if in_i64 == 1 {
-                if profiling { Box::leak(format!("gemm2i_m{mode}").into_boxed_str()) } else { "gemm2i" }
-            } else if profiling {
-                // mode 0 splits profiling keys by site shape (rows 2048=q / 1024=k·v·gate·up — m0 deep-dive forensics:
-                // the time distribution across same-mode different-rows/calls decides the staging design target; profiling-only, zero semantic change)
-                if mode == 0 {
-                    Box::leak(format!("gemm2_m0_r{rows}").into_boxed_str())
-                } else {
-                    Box::leak(format!("gemm2_m{mode}").into_boxed_str())
-                }
-            } else { "gemm2" };
-            // gemm2i's dead bindings are pruned by naga → referenced binding indices={1,2,4,6,8,9,10}; map them explicitly with dispatch2
-            if in_i64 == 1 {
-                dispatch2(&gpu, ename, &[(0, vec![(1u32, in64), (2u32, wt), (4u32, sb), (6u32, out64), (8u32, &prm), (9u32, gsc0), (10u32, gsc1)])], d as usize * 256, 256);
-            } else {
-                dispatch(&gpu, ename, &[in32, in64, wt, &amax_b, sb, out32, out64, &err_b, &prm, gsc0, gsc1, gsc2], d as usize * 256, 256, 0);
-            }
-        } else {
-            let wg = ((trows * rows) as u32).div_ceil(256).min(65535);
-            let stride = wg * 256u32;
-            let dbg_layer: u32 = dbg_layer_now.get();
-            let prm = storage_buf(&device, &u32p(&[trows as u32, k as u32, rows as u32, mode, in_i64, stride, dbg_layer, 0]), wgpu::BufferUsages::empty());
-            let wb = tb_w8.get(wname).unwrap();
-            dispatch(&gpu, "gemm", &[in32, in64, wb, sb, out32, out64, &err_b, &prm, gsc0, gsc1, gsc2, &gdbg_b], (wg * 256) as usize, 256, 0);
-        }
-    };
-    let gain_f_b = storage_buf(&device, &4096f64.to_le_bytes(), wgpu::BufferUsages::empty());
-    let zero_f_b = storage_buf(&device, &0f64.to_le_bytes(), wgpu::BufferUsages::empty());
-    let _sqrt_hd_b = storage_buf(&device, &sqrt_hd.to_le_bytes(), wgpu::BufferUsages::empty());
-    let log2e_b = storage_buf(&device, &log2e.to_le_bytes(), wgpu::BufferUsages::empty());
+    // WGSL device/pipeline/buffer initialization is deferred until after
+    // pack.wq verification and backend selection (`build_wgsl_forward`),
+    // so `--backend cuda` skips Vulkan/wgpu init, 7.63 GiB weight upload,
+    // and the 593.5 MiB `w8_i8` host-RAM allocation entirely.
 
     // =========================================================================
     // ===== Network loop (mine_8b_net new segment; clone discipline: see gen_mine_8b_net.py in the same tools/ directory) =====
@@ -2202,7 +1682,7 @@ fn main() {
     // expected-value checks the network loop replaces). One suppression line
     // reads them so the frozen clone text stays verbatim (rustc
     // unused_variables on net-only faces).
-    let _ = (&n_man, &target_bits, &height_v, &miner_b, &tx_root_b, &trace);
+    let _ = (&n_man, &target_bits, &height_v, &miner_b, &tx_root_b);
 
     /// [Domain-string substitution note] mine_8b.rs:1230 `pow_seed` wrapped in its testnet form:
     /// domain string b"norma/pow/seed/v1" -> b"vidi/mainnet/v0/pow/seed/v1", everything else verbatim.
@@ -2460,16 +1940,7 @@ fn main() {
     // job, ~70s), so an unbounded queue let a flood keep the drain non-empty
     // indefinitely — mining starved and the liveness face went silent. 16
     // pending jobs is generous; beyond it the request is refused busy.
-    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(
-        [u8; 32],
-        u64,
-        u64,
-        [u8; 33],
-        // activation-gated vouch-work seeds (one per body vouch, hex32 in the
-        // request's "extra_seeds"); empty = legacy request, no extra forwards
-        Vec<[u8; 32]>,
-        std::sync::mpsc::Sender<String>,
-    )>(16);
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<VerifyJob>(16);
     // live verify-connection cap: thread-per-connection with no bound let a
     // connection flood accumulate threads and fds
     let verify_conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2698,26 +2169,42 @@ fn main() {
                         Ok(v) => !(v == "0" || v.eq_ignore_ascii_case("false")),
                         Err(_) => true,
                     };
+                    // Dynamic verify job timeout: scale with total forward
+                    // units (1 block + extra_seeds.len() full vouches), capped
+                    // safely and overridable via TN_VERIFY_JOB_TIMEOUT_SECS so
+                    // multi-vouch blocks do not time out mid-flight and stack
+                    // duplicate retries.
+                    let job_timeout_secs = verify_job_timeout_secs(
+                        extra_seeds.len(),
+                        std::env::var("TN_VERIFY_JOB_TIMEOUT_SECS").ok().as_deref(),
+                    );
+                    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     // Increment BEFORE the enqueue: the drain's decrement is
                     // then always preceded by this add (send happens-before
                     // recv), so the counter can never strand above zero and
                     // starve the yields gate. A failed send decrements its
                     // own add back.
                     pending_verify_jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if let Err(_full) = job_tx.try_send((
-                        seed_a,
-                        vnonce,
-                        vheight,
-                        miner_a,
+                    if let Err(_full) = job_tx.try_send(VerifyJob {
+                        seed: seed_a,
+                        nonce: vnonce,
+                        height: vheight,
+                        miner: miner_a,
                         extra_seeds,
+                        cancelled: std::sync::Arc::clone(&cancelled),
                         back,
-                    )) {
+                    }) {
                         pending_verify_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         // queue full: answer busy (the node retries later)
                         // instead of parking an unbounded pending set
                         fail(&mut w, "verify queue full (busy)");
                         return;
                     }
+                    // RAII cancellation guard: any exit from this handler
+                    // thread (caller disconnect, timeout, channel close, or
+                    // panic) flips `cancelled` so the GPU worker aborts the
+                    // orphaned verify job at the next step/seed boundary.
+                    let _cancel_guard = CancelGuard(cancelled);
                     // accepted frame the moment the job is enqueued: the
                     // silent gap between "request delivered" and "recompute
                     // actually started" (pack I/O, jobs ahead in the queue)
@@ -2730,7 +2217,12 @@ fn main() {
                     // one-line face for a pre-line-loop ordering that
                     // cannot skip progress lines at all.
                     if hb {
-                        let _ = w.write_all(b"{\"vrb\":{\"phase\":\"accepted\"}}\n");
+                        if let Err(e) = w.write_all(b"{\"vrb\":{\"phase\":\"accepted\"}}\n") {
+                            eprintln!(
+                                "M8NET verify: caller disconnected before accepted frame ({e}); cancelling job"
+                            );
+                            return;
+                        }
                     }
                     // V2-2: stream {"vrb":...} progress lines while the job
                     // runs. ON by default at release: the ordering's line loop
@@ -2743,19 +2235,28 @@ fn main() {
                     let answer = if hb {
                         let mut waited: u64 = 0;
                         loop {
-                            match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                            let step_secs = job_timeout_secs.saturating_sub(waited).min(5);
+                            if step_secs == 0 {
+                                break Err("verify job timed out".to_string());
+                            }
+                            match rx.recv_timeout(std::time::Duration::from_secs(step_secs)) {
                                 Ok(resp) => break Ok(resp),
                                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                    waited += 5;
-                                    if waited >= 590 {
+                                    waited += step_secs;
+                                    if waited >= job_timeout_secs {
                                         break Err("verify job timed out".to_string());
                                     }
-                                    let _ = w.write_all(
+                                    if let Err(e) = w.write_all(
                                         format!(
                                             "{{\"vrb\":{{\"phase\":\"recompute\",\"waited\":{waited}}}}}\n"
                                         )
                                         .as_bytes(),
-                                    );
+                                    ) {
+                                        eprintln!(
+                                            "M8NET verify: caller disconnected while waiting ({e}); cancelling job"
+                                        );
+                                        return;
+                                    }
                                 }
                                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                                     break Err("verify job channel closed".to_string());
@@ -2763,7 +2264,7 @@ fn main() {
                             }
                         }
                     } else {
-                        match rx.recv_timeout(std::time::Duration::from_secs(590)) {
+                        match rx.recv_timeout(std::time::Duration::from_secs(job_timeout_secs)) {
                             Ok(resp) => Ok(resp),
                             Err(_) => Err("verify job timed out".to_string()),
                         }
@@ -2965,83 +2466,6 @@ fn main() {
     // the whole stack has been brought up. Same faces, same exit code (2);
     // `flag_backend` is computed there and consumed below.
     #[cfg(feature = "cuda")]
-    {
-        // G19 Phase 1 right-sizing (measurement-driven, 2026-11-30): the WGSL
-        // stack in the cloned main() opening is loaded unconditionally, but
-        // the cuda mining path never touches it — its weight maps + workspace
-        // buffers stay resident alongside the CUDA Forward (~9GB of dead
-        // weight; the two-stack total is what the "17.5GB miner" profile
-        // measured, and it OOMs a 12G card at the second weight load).
-        // Destroy the whole WGSL face when the backend is cuda:
-        // wgpu::Buffer::destroy frees the device memory, clearing the holder
-        // maps drops the handles. The WGSL backend keeps its stack untouched.
-        // The gate tests the FLAG, deliberately: `auto` keeps the WGSL stack
-        // alive as its FALLBACK (auto = try cuda, fall back to wgsl on a
-        // loud WARN — a destroyed stack could not fall back), so on a 12G
-        // card auto runs both stacks and the OOM (if any) surfaces at the
-        // Forward::load probe where the typed fallback still rescues it.
-        // Residual window (documented): an OOM that first surfaces at a
-        // runtime forward has no fallback — the loop retries loudly; run
-        // `--backend cuda` explicitly when VRAM is known to fit.
-        if matches!(flag_backend, Some(Backend::Cuda)) {
-            for b in tb_w8.values() {
-                b.destroy();
-            }
-            for b in tb_wt.values() {
-                b.destroy();
-            }
-            for b in tb_s.values() {
-                b.destroy();
-            }
-            for b in gain_bufs.values() {
-                b.destroy();
-            }
-            x_b.destroy();
-            x2_b.destroy();
-            h_b.destroy();
-            a_b.destroy();
-            step_b.destroy();
-            amax_b.destroy();
-            q_raw_b.destroy();
-            k_raw_b.destroy();
-            v_b.destroy();
-            qn_b.destroy();
-            kn_b.destroy();
-            q_fx_b.destroy();
-            k_fx_b.destroy();
-            qa_b.destroy();
-            ka_b.destroy();
-            qs_b.destroy();
-            ks_b.destroy();
-            va_b.destroy();
-            vs_b.destroy();
-            sc_b.destroy();
-            probs_b.destroy();
-            attn_b.destroy();
-            o_out_b.destroy();
-            act_b.destroy();
-            g_rawb.destroy();
-            u_rawb.destroy();
-            d_outb.destroy();
-            err_b.destroy();
-            dummy_b.destroy();
-            gdbg_b.destroy();
-            qdbg_b.destroy();
-            logits_b.destroy();
-            // wgpu 0.20 defers resource deletion on some backends (Dx12/WDDM):
-            // drive the queue WHILE THE DEVICE IS STILL ALIVE so the pending
-            // buffer frees actually complete before the CUDA side allocates
-            // (otherwise cuMemAlloc still sees them). Do NOT device.destroy()
-            // here — a destroyed device never fires completion callbacks, so
-            // the poll below would park this thread forever (measured 4.7h
-            // hang, polltest 075738, 2026-11-30). The device handle stays
-            // alive but idle (~0 memory) through the cuda path.
-            queue.submit([]);
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            println!("M8NET wgsl stack released (12G single-context discipline)");
-        }
-    }
-    #[cfg(feature = "cuda")]
     let (backend, mut cuda_fwd): (Backend, Option<kernels_cuda::Forward>) = match flag_backend {
         None | Some(Backend::Wgsl) => (Backend::Wgsl, None),
         Some(want) => match kernels_cuda::kat_gemm() {
@@ -3101,9 +2525,58 @@ fn main() {
     // P2-era tape via logits_with_tape). Default off: no digests, no extra
     // readbacks, byte path untouched.
     let b2c_trace = std::env::var("TN_B2C_TRACE").is_ok();
-    let mut forward_unit = |_seed: &[u8; 32],
+    // Initialize the WGSL/Vulkan stack ONLY when the WGSL backend is active
+    // (default / `--backend wgsl` / `--backend auto` fallback). Under
+    // `--backend cuda`, this skips wgpu/Vulkan init, the 7.63 GiB throwaway
+    // weight upload, and the 593.5 MiB `w8_i8` host-RAM allocation completely.
+    let mut wgsl_fwd: Option<WgslForwardFn> = if backend == Backend::Wgsl {
+        Some(build_wgsl_forward(&WgslConfig {
+            dir: &dir,
+            index,
+            lm_wname,
+            h_dim,
+            layers,
+            nh,
+            kvh,
+            hd,
+            rep,
+            vocab,
+            inter,
+            qdim,
+            kvdim,
+            max_n,
+            top_k,
+            t_mul,
+            t_shift,
+            act_q,
+            big_q,
+            log2e_v,
+            freqs: &freqs,
+            chain: &chain,
+            atan,
+            pi,
+            two_pi,
+            cgain,
+            log2e,
+            sqrt_hd,
+            b2c_trace,
+        }))
+    } else {
+        #[cfg(feature = "cuda")]
+        println!("M8NET wgsl stack skipped (CUDA active; 12G single-context discipline)");
+        None
+    };
+    wedge_beat();
+
+    // Bounded 256-entry LRU cache mapping 32-byte work seeds to
+    // `(toks, logits_digest, pow_digest)` under the immutable startup-verified
+    // `pack.wq` (~30 KiB total). Shared across verify `extra_seeds`, verify
+    // block `vseed`, vouch grinding, pool spotchecks, and mining attempts.
+    let mut seed_cache = SeedLruCache::new(SEED_CACHE_CAP);
+    let mut forward_unit_raw = |_seed: &[u8; 32],
          dr: &[u8],
-         prompt: Vec<i64>|
+         prompt: Vec<i64>,
+         cancelled: Option<&std::sync::atomic::AtomicBool>|
          -> Result<(Vec<i64>, String), String> {
         // the in-flight seat the wedge watchdog's derived budget reads: taken
         // here — the ONE shared forward path — so mining, verdict, seal and
@@ -3112,11 +2585,10 @@ fn main() {
         let _forward_in_flight = ForwardInFlightGuard::take();
         // CUDA arm (B1b-2): the same judge-loop semantics through the
         // kernels-cuda Forward (int8-resident tensor-core path, bit-exact vs
-        // the pack oracle). Digest computation and sampling stay on the
-        // shared CPU code (SMP1/DRAW1/DIG1 — one source for both backends).
-        // NOTE (B1b-2a): logits() downloads the full n x vocab rows every
-        // step; correctness first, the last-row-only fast path lands with the
-        // B1b-2b optimization pass.
+        // the pack oracle). Steps 0..3 fetch only the last logits row (1.21 MB
+        // via `logits_last_row`) and step 4 hashes logits directly on pinned
+        // host staging via `logits_digest_and_last_row` (zero triple-471 MB
+        // copies).
         #[cfg(feature = "cuda")]
         {
             if let Some(f) = cuda_fwd.as_mut() {
@@ -3124,208 +2596,67 @@ fn main() {
                 let mut toks: Vec<i64> = Vec::new();
                 let mut logits_digest = String::new();
                 for step in 0..(4 + 1) {
-                    let n = seq.len();
+                    if cancelled
+                        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        return Err(VERIFY_CANCELLED_ERR.to_string());
+                    }
                     f.set_ids(&seq).map_err(|e| format!("cuda set_ids: {e}"))?;
-                    let lg_all: Vec<i64> = if step == 0 && b2c_trace {
+                    if step == 0 && b2c_trace {
                         // one taped forward = same compute + per-layer x hashes
-                        let (lg, tp) = f
+                        let n = seq.len();
+                        let (lg_all, tp) = f
                             .logits_with_tape()
                             .map_err(|e| format!("cuda logits_with_tape: {e}"))?;
                         for (li, h) in tp.iter().enumerate() {
                             println!("B2C C L{} x_mlp {h}", li + 1);
                         }
-                        lg
-                    } else {
-                        f.logits().map_err(|e| format!("cuda logits: {e}"))?
-                    };
-                    let row_off: usize = (n - 1) * vocab;
-                    let last_row: Vec<i64> = lg_all[row_off..row_off + vocab].to_vec();
-                    if step == 4 {
-                        // (Q1b): ONE logits-digest implementation lives in
-                        // kernels-ref (FX domain frozen); no inline derivation here.
-                        logits_digest =
-                            vidi_kernels_ref::digest::logits_digest(&lg_all, n, vocab);
-                    }
-                    if step < 4 {
+                        let row_off: usize = (n - 1) * vocab;
+                        let last_row = &lg_all[row_off..row_off + vocab];
+                        let draw_u = u64::from_le_bytes(dr[step * 8..step * 8 + 8].try_into().unwrap());
+                        let tok = sampler(last_row, draw_u, Some(t_mul), Some(t_shift), Some(top_k), None,
+                                          act_q, big_q, log2e_v, &chain);
+                        toks.push(tok as i64);
+                        seq.push(tok as i64);
+                    } else if step < 4 {
+                        let last_row = f
+                            .logits_last_row()
+                            .map_err(|e| format!("cuda logits_last_row: {e}"))?;
                         let draw_u = u64::from_le_bytes(dr[step * 8..step * 8 + 8].try_into().unwrap());
                         let tok = sampler(&last_row, draw_u, Some(t_mul), Some(t_shift), Some(top_k), None,
                                           act_q, big_q, log2e_v, &chain);
                         toks.push(tok as i64);
                         seq.push(tok as i64);
+                    } else {
+                        let (dg, _last_row) = f
+                            .logits_digest_and_last_row()
+                            .map_err(|e| format!("cuda logits_digest_and_last_row: {e}"))?;
+                        logits_digest = dg;
                     }
                 }
                 return Ok((toks, logits_digest));
             }
         }
-        let mut seq: Vec<i64> = prompt;
-        let mut toks: Vec<i64> = Vec::new();
-        let mut logits_digest = String::new();
-        for step in 0..(4 + 1) {
-            let n = seq.len(); // shadows n_run (384..388); applies to the cloned-segment layer loop
-            queue.write_buffer(&err_b, 0, &[0u8; 4]); // KR-1: clear the C5 overflow flag before this forward
-            embed_x0(&seq, &mut x0_bytes);
-            if step == 0 && b2c_trace {
-                let mut hh = Sha256::new();
-                hh.update(&x0_bytes);
-                let d = hh.finalize();
-                println!(
-                    "B2C W L0 x_in {}",
-                    d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
-                );
-            }
-            // [no-ReBAR compatibility v5] x0 (12.7MB) goes through bar1_write (MAP staging + retries)
-            const EMB_CHUNK: usize = 4 * 1024 * 1024;
-            for (i, chunk) in x0_bytes.chunks(EMB_CHUNK).enumerate() {
-                bar1_write(&device, &queue, &x_b, (i * EMB_CHUNK) as u64, chunk);
-            }
-            let idb: Vec<u8> = seq.iter().flat_map(|v| (*v as i32).to_le_bytes()).collect();
-            queue.write_buffer(&idsb, 0, &idb);
-            for li in 0..layers {
-                let pfx = format!("model.layers.{li}.");
-                {
-                    let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
-                    let gb = gain_bufs.get(&(pfx.clone() + "input_layernorm.weight")).unwrap();
-                    if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
-                }
-                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b);
-                for (wname, outb, rows) in [
-                    (pfx.clone() + "self_attn.q_proj.weight", &q_raw_b, qdim),
-                    (pfx.clone() + "self_attn.k_proj.weight", &k_raw_b, kvdim),
-                    (pfx.clone() + "self_attn.v_proj.weight", &v_b, kvdim),
-                ] {
-                    gemm(&a_b, &a_b, n, h_dim, rows, 0, 0, &wname, outb, &dummy_b, &zero_f_b, &zero_f_b, &step_b);
-                }
-                for (wname, inb, rows, outb) in [
-                    (pfx.clone() + "self_attn.q_norm.weight", &q_raw_b, n * nh, &qn_b),
-                    (pfx.clone() + "self_attn.k_norm.weight", &k_raw_b, n * kvh, &kn_b),
-                ] {
-                    let prm = storage_buf(&device, &u32p(&[rows as u32, hd as u32, 0, 1]), wgpu::BufferUsages::empty());
-                    let gb = gain_bufs.get(&wname).unwrap();
-                    if fastgemm { dispatch(&gpu, "norm2", &[inb, inb, gb, outb, &prm], rows * 256, 256, 0); } else { dispatch(&gpu, "norm", &[inb, inb, gb, outb, &prm], rows, 64, 0); }
-                }
-                {
-                    let cst = storage_buf(&device, &[pi, two_pi, cgain].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
-                    let prmq = storage_buf(&device, &u32p(&[n as u32, nh as u32, hd as u32, 1]), wgpu::BufferUsages::empty());
-                    dispatch2(&gpu, "rope", &[(0, vec![(0u32, &qn_b), (1u32, &q_fx_b), (2u32, &freqs_b), (3u32, &pos_b), (4u32, &prmq), (5u32, &cst)]), (1, vec![(1u32, &atan_b)])], n * nh * (hd / 2), 256);
-                    let prmk = storage_buf(&device, &u32p(&[n as u32, kvh as u32, hd as u32, rep as u32]), wgpu::BufferUsages::empty());
-                    dispatch2(&gpu, "rope", &[(0, vec![(0u32, &kn_b), (1u32, &k_fx_b), (2u32, &freqs_b), (3u32, &pos_b), (4u32, &prmk), (5u32, &cst)]), (1, vec![(1u32, &atan_b)])], n * nh * (hd / 2), 256);
-                }
-                q16(&q_fx_b, n * qdim, n, qdim, &qa_b, &qs_b);
-                q16(&k_fx_b, n * qdim, n, qdim, &ka_b, &ks_b);
-                q16(&v_b, n * kvdim, n, kvdim, &va_b, &vs_b);
-                {
-                    let scst = storage_buf(&device, &[sqrt_hd, 4096.0f64].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
-                    if fastgemm && hd == 128 {
-                        let qb = n.div_ceil(16);
-                        let ntile = nh * qb * qb;
-                        let d = (ntile as u32).min(65535);
-                        let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32, hd as u32, d, qb as u32]), wgpu::BufferUsages::empty());
-                        dispatch(&gpu, "scores2", &[&qa_b, &ka_b, &qs_b, &ks_b, &sc_b, &prm, &scst], d as usize * 256, 256, 0);
-                    } else {
-                        let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32, hd as u32, kvh as u32]), wgpu::BufferUsages::empty());
-                        dispatch(&gpu, "scores", &[&qa_b, &ka_b, &qs_b, &ks_b, &sc_b, &prm, &scst], n * nh * n, 256, 0);
-                    }
-                }
-                {
-                    let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32]), wgpu::BufferUsages::empty());
-                    if fastgemm { dispatch2(&gpu, "softmax2", &[(0, vec![(0u32, &sc_b), (1u32, &probs_b), (2u32, &prm), (3u32, &log2e_b)]), (1, vec![(0u32, &chain_b)])], n * nh * 256, 256); } else { dispatch2(&gpu, "softmax", &[(0, vec![(0u32, &sc_b), (1u32, &probs_b), (2u32, &prm), (3u32, &log2e_b)]), (1, vec![(0u32, &chain_b)])], n * nh, 64); }
-                }
-                {
-                    let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32, kvh as u32, hd as u32]), wgpu::BufferUsages::empty());
-                    dispatch(&gpu, "wsum2", &[&probs_b, &va_b, &attn_b, &prm], n * qdim, 256, 0);
-                }
-                gemm(&v_b, &attn_b, n, qdim, h_dim, 1, 1, &(pfx.clone() + "self_attn.o_proj.weight"), &dummy_b, &o_out_b, &vs_b, &gain_f_b, &zero_f_b);
-                {
-                    let prm = storage_buf(&device, &u32p(&[(n * h_dim) as u32]), wgpu::BufferUsages::empty());
-                    dispatch(&gpu, "addres", &[&x_b, &o_out_b, &x2_b, &prm], n * h_dim, 256, 0);
-                }
-                std::mem::swap(&mut x_b, &mut x2_b);
-                {
-                    let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
-                    let gb = gain_bufs.get(&(pfx.clone() + "post_attention_layernorm.weight")).unwrap();
-                    if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
-                }
-                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b);
-                gemm(&a_b, &a_b, n, h_dim, inter, 0, 0, &(pfx.clone() + "mlp.gate_proj.weight"), &g_rawb, &dummy_b, &zero_f_b, &zero_f_b, &step_b);
-                gemm(&a_b, &a_b, n, h_dim, inter, 0, 0, &(pfx.clone() + "mlp.up_proj.weight"), &u_rawb, &dummy_b, &zero_f_b, &zero_f_b, &step_b);
-                {
-                    let prm = storage_buf(&device, &u32p(&[(n * inter) as u32]), wgpu::BufferUsages::empty());
-                    dispatch2(&gpu, "silumul", &[(0, vec![(0u32, &g_rawb), (1u32, &u_rawb), (2u32, &act_b), (3u32, &prm), (4u32, &log2e_b)]), (1, vec![(0u32, &chain_b)])], n * inter, 256);
-                }
-                gemm(&act_b, &act_b, n, inter, h_dim, 2, 1, &(pfx.clone() + "mlp.down_proj.weight"), &dummy_b, &d_outb, &zero_f_b, &gain_f_b, &zero_f_b);
-                {
-                    let prm = storage_buf(&device, &u32p(&[(n * h_dim) as u32]), wgpu::BufferUsages::empty());
-                    dispatch(&gpu, "addres", &[&x_b, &d_outb, &x2_b, &prm], n * h_dim, 256, 0);
-                }
-                std::mem::swap(&mut x_b, &mut x2_b);
-                if step == 0 && b2c_trace {
-                    let xb = readback(&device, &queue, &x_b, (n * h_dim * 8) as u64);
-                    let mut hh = Sha256::new();
-                    hh.update(&xb);
-                    let d = hh.finalize();
-                    println!(
-                        "B2C W L{} x_mlp {}",
-                        li + 1,
-                        d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
-                    );
-                    // B1b-2c: full post-L0 bytes for the wgsl↔cuda element diff
-                    if li == 0 {
-                        if let Ok(p) = std::env::var("TN_B2C_DUMP_L1") {
-                            std::fs::write(&p, &xb).expect("write wgsl L1 dump");
-                            println!("B2C W L1 dump: {} bytes -> {p}", xb.len());
-                        }
-                    }
-                }
-            }
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            {
-                let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
-                let gb = gain_bufs.get("model.norm.weight").unwrap();
-                if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
-                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b); // non-load-bearing here: the mode-3 lm gemm reads h_b (i32) directly; this q16 mirrors the reference stage order and its outputs a_b/step_b are not read on this path
-                gemm(&h_b, &h_b, n, h_dim, vocab, 3, 0, lm_wname, &dummy_b, &logits_b, &zero_f_b, &gain_f_b, &zero_f_b);
-                {
-                    let eb = readback(&device, &queue, &err_b, 4);
-                    if eb.iter().any(|&x| x != 0) {
-                        eprintln!("mine_8b_net: C5 overflow flag set by a WGSL kernel — reject (fail-closed)");
-                        std::process::exit(1);
-                    }
-                }
-            }
-            let need_full = step == 4;
-            let row_off = ((n - 1) * vocab * 8) as u64;
-            let last_row: Vec<u8> = if need_full {
-                // B1b-2b② measurement: split the step-4 cost into PCIe readback
-                // vs CPU digest (the digest hashes ALL n x vocab rows — protocol
-                // face; if it dominates, the cost is CPU hashing, not GPU work).
-                let t_rb = std::time::Instant::now();
-                let fb = readback(&device, &queue, &logits_b, (n * vocab * 8) as u64);
-                let rb_ms = t_rb.elapsed().as_secs_f64() * 1e3;
-                let t_dg = std::time::Instant::now();
-                // (Q1b): ONE logits-digest; hash the raw readback bytes
-                // verbatim (byte-identical to the i64 wrapper, one formula).
-                logits_digest =
-                    vidi_kernels_ref::digest::logits_digest_from_bytes(&fb, n, vocab);
-                let dg_ms = t_dg.elapsed().as_secs_f64() * 1e3;
-                eprintln!(
-                    "M8NET step4 readback={rb_ms:.0}ms digest={dg_ms:.0}ms bytes={}",
-                    fb.len()
-                );
-                fb[row_off as usize..row_off as usize + vocab * 8].to_vec()
-            } else {
-                readback_range(&device, &queue, &logits_b, row_off, (vocab * 8) as u64)
-            };
-            if step < 4 {
-                let lg_row: Vec<i64> = last_row.as_chunks::<8>().0.iter()
-                    .map(|c| i64::from_le_bytes(*c)).collect();
-                let draw_u = u64::from_le_bytes(dr[step * 8..step * 8 + 8].try_into().unwrap());
-                let tok = sampler(&lg_row, draw_u, Some(t_mul), Some(t_shift), Some(top_k), None,
-                                  act_q, big_q, log2e_v, &chain);
-                toks.push(tok as i64);
-                seq.push(tok as i64);
-            }
+        let wgsl = wgsl_fwd
+            .as_mut()
+            .ok_or_else(|| "WGSL backend not initialized".to_string())?;
+        wgsl(dr, prompt, cancelled)
+    };
+    let mut forward_unit_cached = |seed: &[u8; 32],
+         dr: &[u8],
+         prompt: Vec<i64>,
+         cancelled: Option<&std::sync::atomic::AtomicBool>|
+         -> Result<(Vec<i64>, String, String, bool), String> {
+        if let Some(hit) = seed_cache.get(seed) {
+            let toks: Vec<i64> = hit.toks.iter().map(|&t| t as i64).collect();
+            return Ok((toks, hexs(&hit.logits_digest), hexs(&hit.pow_digest), true));
         }
-        Ok((toks, logits_digest))
+        let (toks, ld) = forward_unit_raw(seed, dr, prompt, cancelled)?;
+        let pd = compute_pow_digest_hex(&toks, &ld);
+        if let Some(entry) = make_seed_cache_entry(&toks, &ld, &pd) {
+            seed_cache.insert(*seed, entry);
+        }
+        Ok((toks, ld, pd, false))
     };
 
     // ---- mining main loop
@@ -3497,6 +2828,7 @@ fn main() {
             "M8NET verify-only mode: mining rounds disabled; committee face serving on {miner_rpc_listen}"
         );
     }
+    let mut prefetched_verify_job: Option<VerifyJob> = None;
 
     loop {
         // Persist forwarder state at the loop top (batched: rewrite only when
@@ -3697,7 +3029,16 @@ fn main() {
         // (tnet_core::keys::vr_sig_* — the ONE implementation, same builder the
         // ordering verifies through). ok=false rejections sign through the
         // zeroed-slot branch: a lying rejection is attributable to this key.
-        while let Ok((vseed, vnonce, vheight, vminer, extra_seeds, back)) = job_rx.try_recv() {
+        while let Some(VerifyJob {
+            seed: vseed,
+            nonce: vnonce,
+            height: vheight,
+            miner: vminer,
+            extra_seeds,
+            cancelled,
+            back,
+        }) = prefetched_verify_job.take().or_else(|| job_rx.try_recv().ok())
+        {
             pending_verify_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             // re-probe the stop file at EVERY job boundary — the queue
             // drains serially (one full forward per job) and the loop-bottom
@@ -3710,6 +3051,14 @@ fn main() {
                 println!("M8NET stop-file detected in verify queue, exiting gracefully");
                 break;
             }
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                println!(
+                    "M8NET verify seed={}.. h={vheight} -> CANCELLED before start (caller gone)",
+                    &hexs(&vseed)[..16]
+                );
+                wedge_beat();
+                continue;
+            }
             let t0v = std::time::Instant::now();
             // The verdict version is decided ONCE per job, by the REQUEST
             // height the ordering carried (v2 at/after the verify-committee
@@ -3718,37 +3067,29 @@ fn main() {
                 tnet_core::v03::VERIFY_COMMITTEE_ACTIVATION_HEIGHT,
                 Some(a) if vheight >= a
             );
+            let mut cache_hits: usize = 0;
             // Activation-gated vouch-work answers: ONE forward per requested
-            // extra seed, the exact same shape as the block unit
-            // (prompt_from_seed(151936, 384) + draws + digest chain — the
-            // node derived these seeds as
+            // extra seed (or 0 ms LRU cache hit), the exact same shape as the
+            // block unit (prompt_from_seed(151936, 384) + draws + digest chain
+            // — the node derived these seeds as
             // sha256(DOMAIN_VOUCH_WORK || block_hash || signer || nonce)).
             // A failed forward answers ok=false with zeroed digests — the
             // entry is never omitted (the signed preimage carries one
             // (seed, logits) pair per requested seed) and the node's
             // semantic layer rejects on ok=false. An empty list (legacy
             // request) runs no extra forwards and adds no key to the answer.
+            // If the caller disconnects mid-job, abort immediately without
+            // running the remaining seeds.
             let zero32 = "00".repeat(32);
-            let extra_answers: Vec<([u8; 32], String, String, bool)> =
-                extra_forward_answers_with_beats(
+            let Some(extra_answers) = extra_forward_answers_cancellable(
                     &extra_seeds,
+                    &cancelled,
                     |es| {
-                        let unit = (|| -> Result<(String, String, bool), String> {
+                        let unit = (|| -> Result<(String, String, bool, bool), String> {
                             let prompt = pow2_pcg64::prompt_from_seed(es, 151936, 384);
                             let dr = draws_bytes(es, 4, dom_draws);
-                            let (toks, ld) = forward_unit(es, &dr, prompt)?;
-                            let tag = format!("vidi/mainnet/v0/pow/v1|{ld}"); // [domain-string substitution note]
-                            let pd = {
-                                let mut hh = Sha256::new();
-                                hh.update(b"vidi/mainnet/v0/fx/v1|"); // [domain-string substitution note]
-                                hh.update(tag.as_bytes());
-                                hh.update(b"|int64|(4,)|");
-                                for t in &toks {
-                                    hh.update(t.to_le_bytes());
-                                }
-                                hh.update(b";");
-                                hexs(&hh.finalize())
-                            };
+                            let (_toks, ld, pd, hit) =
+                                forward_unit_cached(es, &dr, prompt, Some(&cancelled))?;
                             // the ok verdict reads the single height-derived
                             // source (S3 §6): vheight is the carrying block
                             // height the job tuple carries, so a batch-active
@@ -3760,15 +3101,39 @@ fn main() {
                                 &pd,
                                 tnet_core::v03::vouch_target_bits_at(vheight),
                             );
-                            Ok((ld, pd, ok))
+                            Ok((ld, pd, ok, hit))
                         })();
                         match unit {
-                            Ok((ld, pd, ok)) => (*es, ld, pd, ok),
-                            Err(_) => (*es, zero32.clone(), zero32.clone(), false),
+                            Ok((ld, pd, ok, hit)) => {
+                                if hit {
+                                    cache_hits += 1;
+                                }
+                                Some((*es, ld, pd, ok))
+                            }
+                            Err(_) if cancelled.load(std::sync::atomic::Ordering::Acquire) => None,
+                            Err(_) => Some((*es, zero32.clone(), zero32.clone(), false)),
                         }
                     },
                     wedge_beat,
+                )
+            else {
+                println!(
+                    "M8NET verify seed={}.. h={vheight} -> CANCELLED during extra_seeds ({:.1}s)",
+                    &hexs(&vseed)[..16],
+                    t0v.elapsed().as_secs_f64()
                 );
+                wedge_beat();
+                continue;
+            };
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                println!(
+                    "M8NET verify seed={}.. h={vheight} -> CANCELLED before block unit ({:.1}s)",
+                    &hexs(&vseed)[..16],
+                    t0v.elapsed().as_secs_f64()
+                );
+                wedge_beat();
+                continue;
+            }
             // (seed, logits) pairs for the verdict preimage's extra section:
             // decoded from the answers above (a zeroed-digest failure entry
             // still binds — the node decodes the same hex it checks).
@@ -3799,7 +3164,7 @@ fn main() {
                     })
                 })
                 .collect();
-            let resp = match (|| -> Result<(Vec<i64>, String, String, String), String> {
+            let block_fwd = (|| -> Result<(Vec<i64>, String, String, String, bool), String> {
                 let prompt = pow2_pcg64::prompt_from_seed(&vseed, 151936, 384);
                 let ps = {
                     let mut hh = Sha256::new();
@@ -3809,21 +3174,25 @@ fn main() {
                     hexs(&hh.finalize())
                 };
                 let dr = draws_bytes(&vseed, 4, dom_draws);
-                let (toks, ld) = forward_unit(&vseed, &dr, prompt)?;
-                let tag = format!("vidi/mainnet/v0/pow/v1|{ld}"); // [domain-string substitution note]
-                let pd = {
-                    let mut hh = Sha256::new();
-                    hh.update(b"vidi/mainnet/v0/fx/v1|"); // [domain-string substitution note]
-                    hh.update(tag.as_bytes());
-                    hh.update(b"|int64|(4,)|");
-                    for t in &toks {
-                        hh.update(t.to_le_bytes());
-                    }
-                    hh.update(b";");
-                    hexs(&hh.finalize())
-                };
-                Ok((toks, ld, pd, ps))
-            })() {
+                let (toks, ld, pd, hit) =
+                    forward_unit_cached(&vseed, &dr, prompt, Some(&cancelled))?;
+                Ok((toks, ld, pd, ps, hit))
+            })();
+            if block_fwd.is_err() && cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                println!(
+                    "M8NET verify seed={}.. h={vheight} -> CANCELLED during block unit ({:.1}s)",
+                    &hexs(&vseed)[..16],
+                    t0v.elapsed().as_secs_f64()
+                );
+                wedge_beat();
+                continue;
+            }
+            let resp = match block_fwd.map(|(toks, ld, pd, ps, hit)| {
+                if hit {
+                    cache_hits += 1;
+                }
+                (toks, ld, pd, ps)
+            }) {
                 Ok((toks, ld, pd, ps)) => {
                     let mut r = serde_json::json!({"vr": {"ok": true, "err": null,
                         "toks": toks, "logits_digest": ld, "pow_digest": pd, "prompt_sha": ps}});
@@ -3941,10 +3310,11 @@ fn main() {
                 }
             };
             println!(
-                "M8NET verify seed={}.. h={vheight} → {} ({:.1}s)",
+                "M8NET verify seed={}.. h={vheight} → {} ({:.1}s, cache_hits={cache_hits}/{})",
                 &hexs(&vseed)[..16],
                 if resp["vr"]["ok"].as_bool().unwrap() { "PASS" } else { "FAIL" },
-                t0v.elapsed().as_secs_f64()
+                t0v.elapsed().as_secs_f64(),
+                1 + extra_seeds.len(),
             );
             let _ = back.send(serde_json::to_string(&resp).unwrap() + "\n");
             // liveness inside the drain: a deep verify queue used to hold the
@@ -4368,19 +3738,8 @@ fn main() {
             let answer = (|| -> Result<String, String> {
                 let prompt = pow2_pcg64::prompt_from_seed(&seed_a, 151936, 384);
                 let dr = draws_bytes(&seed_a, 4, dom_draws);
-                let (toks, ld) = forward_unit(&seed_a, &dr, prompt)?;
-                let tag = format!("vidi/mainnet/v0/pow/v1|{ld}"); // [domain-string substitution note]
-                let pd = {
-                    let mut hh = Sha256::new();
-                    hh.update(b"vidi/mainnet/v0/fx/v1|"); // [domain-string substitution note]
-                    hh.update(tag.as_bytes());
-                    hh.update(b"|int64|(4,)|");
-                    for t in &toks {
-                        hh.update(t.to_le_bytes());
-                    }
-                    hh.update(b";");
-                    hexs(&hh.finalize())
-                };
+                let (toks, ld, pd, _cached) =
+                    forward_unit_cached(&seed_a, &dr, prompt, None)?;
                 let toks_json = serde_json::to_string(&toks).unwrap_or_else(|_| "[]".into());
                 let pre = spotcheck_preimage(&sc_id, &seed_hex, sc_nonce, sc_height, &toks_json, &ld);
                 let sig = tnet_core::keys::sign(&miner_sk, &pre).map_err(|e| format!("sig: {e}"))?;
@@ -5066,7 +4425,10 @@ fn main() {
                                 dom_draws,
                                 stop_file_set,
                                 || pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) > 0,
-                                &mut forward_unit,
+                                |s, dr, p| {
+                                    forward_unit_cached(s, dr, p, None)
+                                        .map(|(toks, ld, _, _)| (toks, ld))
+                                },
                                 wedge_beat,
                             );
                             vouch_grind_nonce = next_nonce;
@@ -5200,7 +4562,10 @@ fn main() {
                                         .load(std::sync::atomic::Ordering::Relaxed)
                                         > 0
                                 },
-                                &mut forward_unit,
+                                |s, dr, p| {
+                                    forward_unit_cached(s, dr, p, None)
+                                        .map(|(toks, ld, _, _)| (toks, ld))
+                                },
                                 wedge_beat,
                                 max_forwards,
                                 bits,
@@ -5239,12 +4604,25 @@ fn main() {
         // heartbeat and honoring STOP; only the block-lottery round below is
         // skipped. Gating before the drain was the 2026-12-18 freeze.
         if verify_only {
-            wedge_beat();
-            if stop_file_set() {
-                eprintln!("M8NET STOP sentinel seen (verify-only); exiting");
-                std::process::exit(0);
+            // Wake immediately when a verify job arrives instead of sleeping
+            // blindly for 15s (saving 0-15s, avg 7.5s per block verification),
+            // while still stamping wedge_beat(), polling STOP every 500ms, and
+            // letting the outer loop tick VouchProducer at its normal 3s cadence.
+            let wait_started = std::time::Instant::now();
+            while wait_started.elapsed() < VERIFY_ONLY_IDLE_CYCLE {
+                wedge_beat();
+                if stop_file_set() {
+                    eprintln!("M8NET STOP sentinel seen (verify-only); exiting");
+                    std::process::exit(0);
+                }
+                if prefetched_verify_job.is_some() {
+                    break;
+                }
+                if let Some(job) = verify_only_wait_job(&job_rx, VERIFY_ONLY_POLL_INTERVAL) {
+                    prefetched_verify_job = Some(job);
+                    break;
+                }
             }
-            std::thread::sleep(std::time::Duration::from_secs(15));
             continue;
         }
         if pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) > 0 {
@@ -5687,11 +5065,11 @@ fn main() {
         // the busy flag tells the pool reader to answer spotchecks inline
         // (busy — counted, never punished) while this unit owns the GPU
         gpu_busy.store(true, std::sync::atomic::Ordering::Relaxed);
-        let fwd = forward_unit(&seed, &dr, prompt);
+        let fwd = forward_unit_cached(&seed, &dr, prompt, None);
         gpu_busy.store(false, std::sync::atomic::Ordering::Relaxed);
         let unit_ms = u_t0.elapsed().as_secs_f64() * 1e3;
         n_win += 1;
-        let (toks, logits_digest) = match fwd {
+        let (toks, logits_digest, pd_hex, _cached) = match fwd {
             Ok(v) => v,
             Err(e) => {
                 println!("M8NET forward failed: {e}");
@@ -5706,22 +5084,6 @@ fn main() {
                     .expect("logits_digest carries 64 hex chars");
             }
             a
-        };
-        // pow_digest (fx face; the same domains the node's cheap layer recomputes)
-        let pd_hex: String = {
-            let mut hh = Sha256::new();
-            hh.update(b"vidi/mainnet/v0/fx/v1|"); // [domain-string substitution note] same fx face as forward_unit
-            hh.update(format!("vidi/mainnet/v0/pow/v1|{logits_digest}").as_bytes());
-            hh.update(b"|");
-            hh.update(b"int64");
-            hh.update(b"|");
-            hh.update(b"(4,)");
-            hh.update(b"|");
-            for t in &toks {
-                hh.update(t.to_le_bytes());
-            }
-            hh.update(b";");
-            hh.finalize().iter().map(|b| format!("{b:02x}")).collect()
         };
         let pd_bytes: [u8; 32] = {
             let mut a = [0u8; 32];
@@ -6043,22 +5405,1535 @@ type VouchClaim = ([u8; 32], [u8; 32]);
 /// is the same stamp the drain boundary uses: a deterministic stamp
 /// per completed forward, no latency guesses. An empty seed list (a
 /// legacy request) runs no forward and stamps nothing.
+/// Cancellable variant of [`extra_forward_answers_with_beats`]: checks
+/// `cancelled` before starting each extra seed (and after each forward).
+/// Returns `None` as soon as cancellation is observed so an orphaned verify
+/// job aborts immediately without running the remaining seeds.
+fn extra_forward_answers_cancellable<T>(
+    seeds: &[[u8; 32]],
+    cancelled: &std::sync::atomic::AtomicBool,
+    mut forward: impl FnMut(&[u8; 32]) -> Option<T>,
+    mut beat: impl FnMut(),
+) -> Option<Vec<T>> {
+    let mut out = Vec::with_capacity(seeds.len());
+    for s in seeds {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let r = forward(s)?;
+        // the forward may hold this job for another full-forward
+        // wall clock: stamp the heartbeat at each completion so a
+        // (1+N)-forward job cannot go silent past the watchdog
+        beat();
+        out.push(r);
+    }
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
 fn extra_forward_answers_with_beats<T>(
     seeds: &[[u8; 32]],
     mut forward: impl FnMut(&[u8; 32]) -> T,
-    mut beat: impl FnMut(),
+    beat: impl FnMut(),
 ) -> Vec<T> {
-    seeds
+    let never = std::sync::atomic::AtomicBool::new(false);
+    extra_forward_answers_cancellable(seeds, &never, |s| Some(forward(s)), beat)
+        .expect("uncancellable extra_forward_answers_with_beats never cancels")
+}
+
+const VERIFY_CANCELLED_ERR: &str = "verify job cancelled (caller disconnected)";
+const SEED_CACHE_CAP: usize = 256;
+const DEFAULT_VERIFY_JOB_TIMEOUT_SECS: u64 = 590;
+const MIN_VERIFY_JOB_TIMEOUT_SECS: u64 = 10;
+const MAX_VERIFY_JOB_TIMEOUT_SECS: u64 = 10_800;
+const VERIFY_ONLY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+const VERIFY_ONLY_IDLE_CYCLE: std::time::Duration = std::time::Duration::from_secs(3);
+
+struct VerifyJob {
+    seed: [u8; 32],
+    nonce: u64,
+    height: u64,
+    miner: [u8; 33],
+    // activation-gated vouch-work seeds (one per body vouch, hex32 in the
+    // request's "extra_seeds"); empty = legacy request, no extra forwards
+    extra_seeds: Vec<[u8; 32]>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    back: std::sync::mpsc::Sender<String>,
+}
+
+/// RAII guard that marks a verify job cancelled when the TCP handler thread
+/// exits (caller disconnect, timeout, channel close, or panic).
+struct CancelGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Scale the verify-RPC handler timeout by total forward units
+/// (`1 + extra_seed_count`), capped safely and overridable via
+/// `TN_VERIFY_JOB_TIMEOUT_SECS`.
+fn verify_job_timeout_secs(extra_seed_count: usize, env_override: Option<&str>) -> u64 {
+    let base = env_override
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v >= MIN_VERIFY_JOB_TIMEOUT_SECS)
+        .unwrap_or(DEFAULT_VERIFY_JOB_TIMEOUT_SECS);
+    let units = (extra_seed_count as u64).saturating_add(1);
+    base.saturating_mul(units)
+        .min(MAX_VERIFY_JOB_TIMEOUT_SECS.max(base))
+}
+
+/// Wait up to `timeout` for a queued verify job in `TN_VERIFY_ONLY=1` mode.
+/// Wakes immediately when a job arrives instead of sleeping blindly, while
+/// still returning `None` at `timeout` so the main loop stamps `wedge_beat()`,
+/// checks `stop_file_set()`, and ticks `VouchProducer`.
+fn verify_only_wait_job<T>(
+    job_rx: &std::sync::mpsc::Receiver<T>,
+    timeout: std::time::Duration,
+) -> Option<T> {
+    match job_rx.recv_timeout(timeout) {
+        Ok(job) => Some(job),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+    }
+}
+
+/// Compact cached forward result for a 32-byte work seed under the immutable
+/// startup-verified `pack.wq` (~96 B per entry; ~30 KiB total at cap 256).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SeedCacheEntry {
+    toks: Vec<u32>,
+    logits_digest: [u8; 32],
+    pow_digest: [u8; 32],
+}
+
+/// Bounded deterministic LRU cache keyed by 32-byte work seed (ordered LRU at
+/// front, MRU at back).
+struct SeedLruCache {
+    cap: usize,
+    entries: std::collections::VecDeque<([u8; 32], SeedCacheEntry)>,
+}
+
+impl SeedLruCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            entries: std::collections::VecDeque::with_capacity(cap),
+        }
+    }
+
+    fn get(&mut self, seed: &[u8; 32]) -> Option<SeedCacheEntry> {
+        let pos = self.entries.iter().position(|(k, _)| k == seed)?;
+        let item = self.entries.remove(pos)?;
+        let val = item.1.clone();
+        self.entries.push_back(item);
+        Some(val)
+    }
+
+    fn insert(&mut self, seed: [u8; 32], entry: SeedCacheEntry) {
+        if self.cap == 0 {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == seed) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.cap {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((seed, entry));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, seed: &[u8; 32]) -> bool {
+        self.entries.iter().any(|(k, _)| k == seed)
+    }
+}
+
+fn compute_pow_digest_hex(toks: &[i64], logits_digest_hex: &str) -> String {
+    let tag = format!("vidi/mainnet/v0/pow/v1|{logits_digest_hex}"); // [domain-string substitution note]
+    let mut hh = Sha256::new();
+    hh.update(b"vidi/mainnet/v0/fx/v1|"); // [domain-string substitution note]
+    hh.update(tag.as_bytes());
+    hh.update(b"|int64|(4,)|");
+    for t in toks {
+        hh.update(t.to_le_bytes());
+    }
+    hh.update(b";");
+    hexs(&hh.finalize())
+}
+
+fn parse_hex32(hex: &str) -> Option<[u8; 32]> {
+    let b = hexb_v(hex).ok()?;
+    if b.len() != 32 {
+        return None;
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&b);
+    Some(arr)
+}
+
+fn make_seed_cache_entry(
+    toks: &[i64],
+    logits_digest_hex: &str,
+    pow_digest_hex: &str,
+) -> Option<SeedCacheEntry> {
+    let toks_u32: Option<Vec<u32>> = toks.iter().map(|&t| u32::try_from(t).ok()).collect();
+    Some(SeedCacheEntry {
+        toks: toks_u32?,
+        logits_digest: parse_hex32(logits_digest_hex)?,
+        pow_digest: parse_hex32(pow_digest_hex)?,
+    })
+}
+
+type WgslForwardFn = Box<
+    dyn FnMut(
+        &[u8],
+        Vec<i64>,
+        Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(Vec<i64>, String), String>,
+>;
+
+struct WgslConfig<'a> {
+    dir: &'a std::path::Path,
+    index: &'a serde_json::Map<String, serde_json::Value>,
+    lm_wname: &'static str,
+    h_dim: usize,
+    layers: usize,
+    nh: usize,
+    kvh: usize,
+    hd: usize,
+    rep: usize,
+    vocab: usize,
+    inter: usize,
+    qdim: usize,
+    kvdim: usize,
+    max_n: usize,
+    top_k: usize,
+    t_mul: i64,
+    t_shift: i32,
+    act_q: i32,
+    big_q: i32,
+    log2e_v: i64,
+    freqs: &'a [i64],
+    chain: &'a [i64],
+    atan: [i32; 32],
+    pi: i64,
+    two_pi: i64,
+    cgain: i64,
+    log2e: i64,
+    sqrt_hd: f64,
+    b2c_trace: bool,
+}
+
+fn wgsl_bar1_write(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &wgpu::Buffer,
+    offset: u64,
+    chunk: &[u8],
+) {
+    assert!(
+        chunk.len() % 4 == 0 && offset % 4 == 0,
+        "BAR1 staging requires 4-byte alignment (COPY_BUFFER_ALIGNMENT)"
+    );
+    let st = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: chunk.len() as u64,
+        usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let mut mapped = false;
+    for _ in 0..5 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = st.slice(..chunk.len() as u64);
+        s.map_async(wgpu::MapMode::Write, move |r| {
+            tx.send(r).unwrap();
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        if rx.recv().unwrap().is_ok() {
+            s.get_mapped_range_mut()
+                .expect("buffer map")
+                .copy_from_slice(chunk);
+            drop(s.get_mapped_range_mut().expect("buffer map"));
+            st.unmap();
+            mapped = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(mapped, "BAR1 map retries exhausted");
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    enc.copy_buffer_to_buffer(&st, 0, target, offset, chunk.len() as u64);
+    queue.submit(Some(enc.finish()));
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    drop(st);
+}
+
+fn wgsl_storage_buf(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bytes: &[u8],
+    extra: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    let b = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (bytes.len() as u64).max(4),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
+        mapped_at_creation: false,
+    });
+    const CHUNK: usize = 4 * 1024 * 1024;
+    for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
+        wgsl_bar1_write(device, queue, &b, (i * CHUNK) as u64, chunk);
+    }
+    b
+}
+
+fn wgsl_empty_buf(device: &wgpu::Device, size: u64, _extra: wgpu::BufferUsages) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })
+}
+
+fn wgsl_readback_at(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    b: &wgpu::Buffer,
+    src: u64,
+    size: u64,
+) -> Vec<u8> {
+    let mut chunk_size: u64 = 32 * 1024 * 1024;
+    let mut out = Vec::with_capacity(size as usize);
+    let mut off: u64 = 0;
+    while off < size {
+        let mut len = chunk_size.min(size - off);
+        let rb;
+        loop {
+            let cand = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: chunk_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            enc.copy_buffer_to_buffer(b, src + off, &cand, 0, len);
+            queue.submit(Some(enc.finish()));
+            let s = cand.slice(..len);
+            let (t, r) = std::sync::mpsc::channel();
+            s.map_async(wgpu::MapMode::Read, move |res| {
+                t.send(res).unwrap();
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            if r.recv().unwrap().is_ok() {
+                rb = cand;
+                break;
+            }
+            drop(cand);
+            if chunk_size > 4 * 1024 * 1024 {
+                chunk_size /= 2;
+                len = chunk_size.min(size - off);
+                continue;
+            }
+            panic!("BAR1 read map retries exhausted");
+        }
+        let s = rb.slice(..len);
+        out.extend_from_slice(&s.get_mapped_range().expect("buffer map")[..len as usize]);
+        drop(s.get_mapped_range().expect("buffer map"));
+        rb.unmap();
+        drop(rb);
+        off += len;
+    }
+    out
+}
+
+fn wgsl_readback(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, size: u64) -> Vec<u8> {
+    wgsl_readback_at(device, queue, b, 0, size)
+}
+
+fn wgsl_readback_range(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    b: &wgpu::Buffer,
+    offset: u64,
+    size: u64,
+) -> Vec<u8> {
+    wgsl_readback_at(device, queue, b, offset, size)
+}
+
+struct WgslProf {
+    qs: wgpu::QuerySet,
+    counter: std::cell::Cell<u32>,
+    names: std::cell::RefCell<Vec<&'static str>>,
+}
+
+const WGSL_PROF_SLOTS: u32 = 2048;
+
+fn wgsl_dispatch(
+    gpu: &Gpu,
+    prof: &Option<WgslProf>,
+    entry: &'static str,
+    bufids: &[&wgpu::Buffer],
+    threads: usize,
+    wg: usize,
+    group: u32,
+) {
+    let pipeline = gpu.pipelines.get(entry).unwrap();
+    let layout = pipeline.get_bind_group_layout(group);
+    let entries: Vec<wgpu::BindGroupEntry> = bufids
         .iter()
-        .map(|s| {
-            let r = forward(s);
-            // the forward may hold this job for another full-forward
-            // wall clock: stamp the heartbeat at each completion so a
-            // (1+N)-forward job cannot go silent past the watchdog
-            beat();
-            r
+        .enumerate()
+        .map(|(i, b)| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: b.as_entire_binding(),
         })
-        .collect()
+        .collect();
+    let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(entry),
+        layout: &layout,
+        entries: &entries,
+    });
+    let tw = if let Some(p) = prof {
+        if p.counter.get() + 2 <= WGSL_PROF_SLOTS {
+            let i = p.counter.get();
+            p.counter.set(i + 2);
+            p.names.borrow_mut().push(entry);
+            Some(wgpu::ComputePassTimestampWrites {
+                query_set: &p.qs,
+                beginning_of_pass_write_index: Some(i),
+                end_of_pass_write_index: Some(i + 1),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut enc = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: tw,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(group, &bg, &[]);
+        pass.dispatch_workgroups((threads as u32).div_ceil(wg as u32), 1, 1);
+    }
+    gpu.queue.submit(Some(enc.finish()));
+}
+
+fn wgsl_dispatch2(
+    gpu: &Gpu,
+    prof: &Option<WgslProf>,
+    entry: &'static str,
+    groups: &[(u32, Vec<(u32, &wgpu::Buffer)>)],
+    threads: usize,
+    wg: usize,
+) {
+    let pipeline = gpu.pipelines.get(entry).unwrap();
+    let mut bgs = Vec::new();
+    for (gi, bufs) in groups {
+        let layout = pipeline.get_bind_group_layout(*gi);
+        let entries: Vec<wgpu::BindGroupEntry> = bufs
+            .iter()
+            .map(|(bi, b)| wgpu::BindGroupEntry {
+                binding: *bi,
+                resource: b.as_entire_binding(),
+            })
+            .collect();
+        bgs.push((
+            *gi,
+            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(entry),
+                layout: &layout,
+                entries: &entries,
+            }),
+        ));
+    }
+    let tw = if let Some(p) = prof {
+        if p.counter.get() + 2 <= WGSL_PROF_SLOTS {
+            let i = p.counter.get();
+            p.counter.set(i + 2);
+            p.names.borrow_mut().push(entry);
+            Some(wgpu::ComputePassTimestampWrites {
+                query_set: &p.qs,
+                beginning_of_pass_write_index: Some(i),
+                end_of_pass_write_index: Some(i + 1),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut enc = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: tw,
+        });
+        pass.set_pipeline(pipeline);
+        for (gi, bg) in &bgs {
+            pass.set_bind_group(*gi, bg, &[]);
+        }
+        pass.dispatch_workgroups((threads as u32).div_ceil(wg as u32), 1, 1);
+    }
+    gpu.queue.submit(Some(enc.finish()));
+}
+
+/// Build the WGSL/wgpu forward runtime lazily (called ONLY when `Backend::Wgsl`
+/// is selected). Preserves the exact bit-identical WGSL pipelines, BAR1
+/// staging, host `embed_x0`, and layer loop while avoiding all Vulkan/wgpu
+/// init, 7.63 GiB tensor upload, and 593.5 MiB `w8_i8` host-RAM allocation
+/// when `--backend cuda` is active.
+fn build_wgsl_forward(cfg: &WgslConfig<'_>) -> WgslForwardFn {
+    let dir = cfg.dir;
+    let index = cfg.index;
+    let lm_wname = cfg.lm_wname;
+    let h_dim = cfg.h_dim;
+    let layers = cfg.layers;
+    let nh = cfg.nh;
+    let kvh = cfg.kvh;
+    let hd = cfg.hd;
+    let rep = cfg.rep;
+    let vocab = cfg.vocab;
+    let inter = cfg.inter;
+    let qdim = cfg.qdim;
+    let kvdim = cfg.kvdim;
+    let max_n = cfg.max_n;
+    let top_k = cfg.top_k;
+    let t_mul = cfg.t_mul;
+    let t_shift = cfg.t_shift;
+    let act_q = cfg.act_q;
+    let big_q = cfg.big_q;
+    let log2e_v = cfg.log2e_v;
+    let chain = cfg.chain.to_vec();
+    let pi = cfg.pi;
+    let two_pi = cfg.two_pi;
+    let cgain = cfg.cgain;
+    let sqrt_hd = cfg.sqrt_hd;
+    let b2c_trace = cfg.b2c_trace;
+
+    let mut gains_host: HashMap<String, Vec<u8>> = HashMap::new();
+    for (name, ent) in index {
+        if ent["shape"]
+            .as_array()
+            .unwrap_or_else(|| {
+                eprintln!("mine_8b: json: shape: missing or wrong type");
+                std::process::exit(1);
+            })
+            .len()
+            == 1
+        {
+            let sani = name.replace('/', "__");
+            gains_host.insert(
+                name.clone(),
+                read(&dir.join(format!("expected/gains/{sani}.bin"))),
+            );
+        }
+    }
+    let w8_raw = read(&dir.join("expected/pack/model.embed_tokens.weight.w8.bin"));
+    let s_bytes = read(&dir.join("expected/pack/model.embed_tokens.weight.s.bin"));
+
+    let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    instance_desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+    let instance = wgpu::Instance::new(instance_desc);
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .unwrap_or_else(|e| {
+        eprintln!("mine_8b: no adapter: {e}");
+        std::process::exit(1);
+    });
+    let feats = adapter.features();
+    assert!(
+        feats.contains(wgpu::Features::SHADER_F64 | wgpu::Features::SHADER_INT64),
+        "fail-closed: missing SHADER_F64/SHADER_INT64"
+    );
+    let al = adapter.limits();
+    let limits = wgpu::Limits {
+        max_buffer_size: al.max_buffer_size,
+        max_storage_buffer_binding_size: al.max_storage_buffer_binding_size,
+        max_storage_buffers_per_shader_stage: al.max_storage_buffers_per_shader_stage,
+        ..Default::default()
+    };
+    let profiling_env = std::env::var("P1_PROFILE").is_ok();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("p1"),
+        required_features: wgpu::Features::SHADER_F64
+            | wgpu::Features::SHADER_INT64
+            | if profiling_env {
+                wgpu::Features::TIMESTAMP_QUERY
+            } else {
+                wgpu::Features::empty()
+            },
+        required_limits: limits,
+        ..Default::default()
+    }))
+    .unwrap_or_else(|e| {
+        eprintln!("mine_8b: request_device: {e}");
+        std::process::exit(1);
+    });
+
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("p1"),
+        source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Owned(format!("{COMMON}{SHADERS}"))),
+    });
+    let mk_pipe = |device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &'static str| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: None,
+            module,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        })
+    };
+    let mut pipelines = HashMap::new();
+    for e in [
+        "norm", "norm2", "q16amax", "q16amax2", "q16quant", "gemm", "gemm2", "gemm2i", "rope",
+        "scores", "scores2", "softmax", "softmax2", "wsum", "wsum2", "silumul", "embed", "addres",
+    ] {
+        pipelines.insert(e, mk_pipe(&device, &module, e));
+    }
+    for m in 0..4u32 {
+        let key: &'static str = Box::leak(format!("gemm2_m{m}").into_boxed_str());
+        pipelines.insert(key, mk_pipe(&device, &module, "gemm2"));
+        let key2: &'static str = Box::leak(format!("gemm2i_m{m}").into_boxed_str());
+        pipelines.insert(key2, mk_pipe(&device, &module, "gemm2i"));
+    }
+    for r in [nh * hd, kvh * hd, inter] {
+        let key: &'static str = Box::leak(format!("gemm2_m0_r{r}").into_boxed_str());
+        pipelines.insert(key, mk_pipe(&device, &module, "gemm2"));
+    }
+
+    let profiling = profiling_env;
+    let prof = if profiling_env {
+        Some(WgslProf {
+            qs: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("p1-prof"),
+                ty: wgpu::QueryType::Timestamp,
+                count: WGSL_PROF_SLOTS,
+            }),
+            counter: std::cell::Cell::new(0),
+            names: std::cell::RefCell::new(Vec::new()),
+        })
+    } else {
+        None
+    };
+
+    let _trace = std::env::var("P1_TRACE").is_ok();
+    let dbg_layer_now: std::cell::Cell<u32> = std::cell::Cell::new(u32::MAX);
+
+    let freqs_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &cfg.freqs
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+        wgpu::BufferUsages::empty(),
+    );
+    let chain_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &chain
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+        wgpu::BufferUsages::empty(),
+    );
+    let atan_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &cfg.atan
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+        wgpu::BufferUsages::empty(),
+    );
+    let pos_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &(0..max_n as i64)
+            .map(|v| v as i32)
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+        wgpu::BufferUsages::empty(),
+    );
+    let _emb_sb = wgsl_storage_buf(&device, &queue, &s_bytes, wgpu::BufferUsages::empty());
+    let idsb = wgsl_storage_buf(
+        &device,
+        &queue,
+        &vec![0u8; max_n * 4],
+        wgpu::BufferUsages::empty(),
+    );
+
+    let fastgemm = std::env::var("P1_GEMM2").map(|v| v != "0").unwrap_or(true);
+    let m0t4 = std::env::var("P1_M0T4").map(|v| v != "0").unwrap_or(false);
+    let mut tb_w8: HashMap<String, wgpu::Buffer> = HashMap::new();
+    let mut tb_wt: HashMap<String, wgpu::Buffer> = HashMap::new();
+    let mut tb_s: HashMap<String, wgpu::Buffer> = HashMap::new();
+    let mut tcount = 0;
+    for name in index.keys() {
+        let sani = name.replace('/', "__");
+        if name.ends_with("q_norm.weight")
+            || name.ends_with("k_norm.weight")
+            || name.ends_with("input_layernorm.weight")
+            || name.ends_with("post_attention_layernorm.weight")
+            || name == "model.norm.weight"
+        {
+            continue;
+        }
+        let wb = read(&dir.join(format!("expected/pack/{sani}.w8.bin")));
+        let sb = read(&dir.join(format!("expected/pack/{sani}.s.bin")));
+        if fastgemm {
+            let shp = index.get(name).unwrap()["shape"]
+                .as_array()
+                .unwrap_or_else(|| {
+                    eprintln!("mine_8b: json: shape: missing or wrong type");
+                    std::process::exit(1);
+                })
+                .clone();
+            let rows = shp[0].as_u64().unwrap_or_else(|| {
+                eprintln!("mine_8b: json: shape: missing or wrong type");
+                std::process::exit(1);
+            }) as usize;
+            let kk = shp[1].as_u64().unwrap_or_else(|| {
+                eprintln!("mine_8b: json: shape: missing or wrong type");
+                std::process::exit(1);
+            }) as usize;
+            assert_eq!(
+                wb.len(),
+                rows * kk,
+                "pack w8 size does not match manifest shape: {name}"
+            );
+            let r4 = rows.div_ceil(4);
+            let mut wt = vec![0u32; kk * r4];
+            for ki in 0..kk {
+                for q in 0..r4 {
+                    let mut w = 0u32;
+                    for j in 0..4 {
+                        let rr = q * 4 + j;
+                        if rr < rows {
+                            w |= (wb[rr * kk + ki] as u32) << (8 * j);
+                        }
+                    }
+                    wt[ki * r4 + q] = w;
+                }
+            }
+            let bytes: Vec<u8> = wt.iter().flat_map(|v| v.to_le_bytes()).collect();
+            tb_wt.insert(
+                name.clone(),
+                wgsl_storage_buf(&device, &queue, &bytes, wgpu::BufferUsages::empty()),
+            );
+        } else {
+            let mut w32 = Vec::with_capacity(wb.len() * 4);
+            for &b in &wb {
+                w32.extend_from_slice(&(b as i8 as i32).to_le_bytes());
+            }
+            tb_w8.insert(
+                name.clone(),
+                wgsl_storage_buf(&device, &queue, &w32, wgpu::BufferUsages::empty()),
+            );
+        }
+        tb_s.insert(
+            name.clone(),
+            wgsl_storage_buf(&device, &queue, &sb, wgpu::BufferUsages::empty()),
+        );
+        tcount += 1;
+    }
+    let mut gain_bufs: HashMap<String, wgpu::Buffer> = HashMap::new();
+    for (name, bytes) in &gains_host {
+        gain_bufs.insert(
+            name.clone(),
+            wgsl_storage_buf(&device, &queue, bytes, wgpu::BufferUsages::empty()),
+        );
+    }
+    println!("tensors uploaded: {tcount}");
+
+    let w8_i8: Vec<i8> = w8_raw.into_iter().map(|b| b as i8).collect();
+    let s_emb: Vec<f64> = s_bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_le_bytes(*c))
+        .collect();
+    let gain_emb = 4096.0f64;
+    let mut x0_bytes: Vec<u8> = Vec::with_capacity(max_n * h_dim * 8);
+
+    let mut x_b = wgsl_empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
+    let mut x2_b = wgsl_empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
+    let h_b = wgsl_empty_buf(&device, (max_n * h_dim * 4) as u64, wgpu::BufferUsages::empty());
+    let a_b = wgsl_empty_buf(&device, (max_n * h_dim * 4) as u64, wgpu::BufferUsages::empty());
+    let step_b = wgsl_empty_buf(&device, 8, wgpu::BufferUsages::empty());
+    let amax_b = wgsl_empty_buf(&device, 4, wgpu::BufferUsages::empty());
+    let q_raw_b = wgsl_empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let k_raw_b = wgsl_empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
+    let v_b = wgsl_empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
+    let qn_b = wgsl_empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let kn_b = wgsl_empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
+    let q_fx_b = wgsl_empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let k_fx_b = wgsl_empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let qa_b = wgsl_empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let ka_b = wgsl_empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let qs_b = wgsl_empty_buf(&device, 8, wgpu::BufferUsages::empty());
+    let ks_b = wgsl_empty_buf(&device, 8, wgpu::BufferUsages::empty());
+    let va_b = wgsl_empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
+    let vs_b = wgsl_empty_buf(&device, 8, wgpu::BufferUsages::empty());
+    let sc_b = wgsl_empty_buf(
+        &device,
+        (max_n * nh * max_n * 4) as u64,
+        wgpu::BufferUsages::empty(),
+    );
+    let probs_b = wgsl_empty_buf(
+        &device,
+        (max_n * nh * max_n * 8) as u64,
+        wgpu::BufferUsages::empty(),
+    );
+    let attn_b = wgsl_empty_buf(&device, (max_n * qdim * 8) as u64, wgpu::BufferUsages::empty());
+    let o_out_b = wgsl_empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
+    let act_b = wgsl_empty_buf(&device, (max_n * inter * 8) as u64, wgpu::BufferUsages::empty());
+    let g_rawb = wgsl_empty_buf(&device, (max_n * inter * 4) as u64, wgpu::BufferUsages::empty());
+    let u_rawb = wgsl_empty_buf(&device, (max_n * inter * 4) as u64, wgpu::BufferUsages::empty());
+    let d_outb = wgsl_empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
+    let err_b = wgsl_empty_buf(&device, 4, wgpu::BufferUsages::empty());
+    queue.write_buffer(&err_b, 0, &[0u8; 4]);
+    let dummy_b = wgsl_empty_buf(&device, 8, wgpu::BufferUsages::empty());
+    let gdbg_b = wgsl_empty_buf(&device, 64, wgpu::BufferUsages::empty());
+    let qdbg_b = wgsl_empty_buf(&device, 16, wgpu::BufferUsages::empty());
+    let logits_b = wgsl_empty_buf(&device, (max_n * vocab * 8) as u64, wgpu::BufferUsages::empty());
+
+    let gain_f_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &4096f64.to_le_bytes(),
+        wgpu::BufferUsages::empty(),
+    );
+    let zero_f_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &0f64.to_le_bytes(),
+        wgpu::BufferUsages::empty(),
+    );
+    let _sqrt_hd_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &sqrt_hd.to_le_bytes(),
+        wgpu::BufferUsages::empty(),
+    );
+    let log2e_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &cfg.log2e.to_le_bytes(),
+        wgpu::BufferUsages::empty(),
+    );
+
+    Box::new(
+        move |dr: &[u8],
+              prompt: Vec<i64>,
+              cancelled: Option<&std::sync::atomic::AtomicBool>|
+              -> Result<(Vec<i64>, String), String> {
+            let gpu = Gpu {
+                device: &device,
+                queue: &queue,
+                pipelines: &pipelines,
+            };
+            let embed_x0 = |seq_ids: &[i64], out: &mut Vec<u8>| {
+                out.clear();
+                for &sid in seq_ids.iter() {
+                    if sid < 0 || (sid as usize) >= w8_i8.len() / h_dim {
+                        eprintln!(
+                            "mine_8b: token id {sid} out of embed range (rows {})",
+                            w8_i8.len() / h_dim
+                        );
+                        std::process::exit(1);
+                    }
+                    let row = sid as usize;
+                    let s_row = if s_emb.len() == 1 {
+                        s_emb[0]
+                    } else {
+                        s_emb[row]
+                    };
+                    for j in 0..h_dim {
+                        let v = (w8_i8[row * h_dim + j] as f64 * s_row) * gain_emb;
+                        let f = v.floor();
+                        let diff = v - f;
+                        let r: i64 = if diff > 0.5 {
+                            f as i64 + 1
+                        } else if diff < 0.5 || (f as i64) % 2 == 0 {
+                            f as i64
+                        } else {
+                            f as i64 + 1
+                        };
+                        out.extend_from_slice(&r.to_le_bytes());
+                    }
+                }
+            };
+            let q16 = |input: &wgpu::Buffer,
+                       nelem: usize,
+                       trows: usize,
+                       k: usize,
+                       out: &wgpu::Buffer,
+                       step: &wgpu::Buffer| {
+                let p1 = wgsl_storage_buf(
+                    &device,
+                    &queue,
+                    &u32p(&[trows as u32, k as u32]),
+                    wgpu::BufferUsages::empty(),
+                );
+                queue.write_buffer(&amax_b, 0, &0u32.to_le_bytes());
+                if fastgemm {
+                    wgsl_dispatch(&gpu, &prof, "q16amax2", &[input, &amax_b, &p1], trows * 256, 256, 0);
+                } else {
+                    wgsl_dispatch(&gpu, &prof, "q16amax", &[input, &amax_b, &p1], trows, 64, 0);
+                }
+                let p2 = wgsl_storage_buf(
+                    &device,
+                    &queue,
+                    &u32p(&[nelem as u32]),
+                    wgpu::BufferUsages::empty(),
+                );
+                wgsl_dispatch(
+                    &gpu,
+                    &prof,
+                    "q16quant",
+                    &[input, &amax_b, out, step, &p2, &qdbg_b],
+                    nelem,
+                    256,
+                    0,
+                );
+            };
+            #[allow(clippy::too_many_arguments)]
+            let gemm = |in32: &wgpu::Buffer,
+                        in64: &wgpu::Buffer,
+                        trows: usize,
+                        k: usize,
+                        rows: usize,
+                        mode: u32,
+                        in_i64: u32,
+                        wname: &str,
+                        out32: &wgpu::Buffer,
+                        out64: &wgpu::Buffer,
+                        gsc0: &wgpu::Buffer,
+                        gsc1: &wgpu::Buffer,
+                        gsc2: &wgpu::Buffer| {
+                let sb = tb_s.get(wname).unwrap();
+                if fastgemm {
+                    let rb = rows.div_ceil(1024);
+                    let d = ((trows * rb) as u32).min(65535);
+                    let rowsp4 = rows.div_ceil(4) as u32;
+                    let win: u32 = if mode == 0 { 512 } else { 8 };
+                    let gate: u32 = 2113664;
+                    let f4t: u32 = if mode == 0 && m0t4 { 1 } else { 0 };
+                    let wt = tb_wt.get(wname).unwrap();
+                    let prm = wgsl_storage_buf(
+                        &device,
+                        &queue,
+                        &u32p(&[
+                            trows as u32,
+                            k as u32,
+                            rows as u32,
+                            mode,
+                            in_i64,
+                            d,
+                            rb as u32,
+                            rowsp4,
+                            win,
+                            gate,
+                            f4t,
+                        ]),
+                        wgpu::BufferUsages::empty(),
+                    );
+                    let ename: &'static str = if in_i64 == 1 {
+                        if profiling {
+                            Box::leak(format!("gemm2i_m{mode}").into_boxed_str())
+                        } else {
+                            "gemm2i"
+                        }
+                    } else if profiling {
+                        if mode == 0 {
+                            Box::leak(format!("gemm2_m0_r{rows}").into_boxed_str())
+                        } else {
+                            Box::leak(format!("gemm2_m{mode}").into_boxed_str())
+                        }
+                    } else {
+                        "gemm2"
+                    };
+                    if in_i64 == 1 {
+                        wgsl_dispatch2(
+                            &gpu,
+                            &prof,
+                            ename,
+                            &[(
+                                0,
+                                vec![
+                                    (1u32, in64),
+                                    (2u32, wt),
+                                    (4u32, sb),
+                                    (6u32, out64),
+                                    (8u32, &prm),
+                                    (9u32, gsc0),
+                                    (10u32, gsc1),
+                                ],
+                            )],
+                            d as usize * 256,
+                            256,
+                        );
+                    } else {
+                        wgsl_dispatch(
+                            &gpu,
+                            &prof,
+                            ename,
+                            &[
+                                in32, in64, wt, &amax_b, sb, out32, out64, &err_b, &prm, gsc0,
+                                gsc1, gsc2,
+                            ],
+                            d as usize * 256,
+                            256,
+                            0,
+                        );
+                    }
+                } else {
+                    let wg = ((trows * rows) as u32).div_ceil(256).min(65535);
+                    let stride = wg * 256u32;
+                    let dbg_layer: u32 = dbg_layer_now.get();
+                    let prm = wgsl_storage_buf(
+                        &device,
+                        &queue,
+                        &u32p(&[
+                            trows as u32,
+                            k as u32,
+                            rows as u32,
+                            mode,
+                            in_i64,
+                            stride,
+                            dbg_layer,
+                            0,
+                        ]),
+                        wgpu::BufferUsages::empty(),
+                    );
+                    let wb = tb_w8.get(wname).unwrap();
+                    wgsl_dispatch(
+                        &gpu,
+                        &prof,
+                        "gemm",
+                        &[
+                            in32, in64, wb, sb, out32, out64, &err_b, &prm, gsc0, gsc1, gsc2,
+                            &gdbg_b,
+                        ],
+                        (wg * 256) as usize,
+                        256,
+                        0,
+                    );
+                }
+            };
+
+            let mut seq: Vec<i64> = prompt;
+            let mut toks: Vec<i64> = Vec::new();
+            let mut logits_digest = String::new();
+            for step in 0..(4 + 1) {
+                if cancelled
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    return Err(VERIFY_CANCELLED_ERR.to_string());
+                }
+                let n = seq.len();
+                queue.write_buffer(&err_b, 0, &[0u8; 4]);
+                embed_x0(&seq, &mut x0_bytes);
+                if step == 0 && b2c_trace {
+                    let mut hh = Sha256::new();
+                    hh.update(&x0_bytes);
+                    let d = hh.finalize();
+                    println!(
+                        "B2C W L0 x_in {}",
+                        d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
+                    );
+                }
+                const EMB_CHUNK: usize = 4 * 1024 * 1024;
+                for (i, chunk) in x0_bytes.chunks(EMB_CHUNK).enumerate() {
+                    wgsl_bar1_write(&device, &queue, &x_b, (i * EMB_CHUNK) as u64, chunk);
+                }
+                let idb: Vec<u8> = seq.iter().flat_map(|v| (*v as i32).to_le_bytes()).collect();
+                queue.write_buffer(&idsb, 0, &idb);
+                for li in 0..layers {
+                    let pfx = format!("model.layers.{li}.");
+                    {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[n as u32, h_dim as u32, 1, 1]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        let gb = gain_bufs
+                            .get(&(pfx.clone() + "input_layernorm.weight"))
+                            .unwrap();
+                        if fastgemm {
+                            wgsl_dispatch(&gpu, &prof, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0);
+                        } else {
+                            wgsl_dispatch(&gpu, &prof, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0);
+                        }
+                    }
+                    q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b);
+                    for (wname, outb, rows) in [
+                        (pfx.clone() + "self_attn.q_proj.weight", &q_raw_b, qdim),
+                        (pfx.clone() + "self_attn.k_proj.weight", &k_raw_b, kvdim),
+                        (pfx.clone() + "self_attn.v_proj.weight", &v_b, kvdim),
+                    ] {
+                        gemm(
+                            &a_b, &a_b, n, h_dim, rows, 0, 0, &wname, outb, &dummy_b, &zero_f_b,
+                            &zero_f_b, &step_b,
+                        );
+                    }
+                    for (wname, inb, rows, outb) in [
+                        (pfx.clone() + "self_attn.q_norm.weight", &q_raw_b, n * nh, &qn_b),
+                        (pfx.clone() + "self_attn.k_norm.weight", &k_raw_b, n * kvh, &kn_b),
+                    ] {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[rows as u32, hd as u32, 0, 1]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        let gb = gain_bufs.get(&wname).unwrap();
+                        if fastgemm {
+                            wgsl_dispatch(&gpu, &prof, "norm2", &[inb, inb, gb, outb, &prm], rows * 256, 256, 0);
+                        } else {
+                            wgsl_dispatch(&gpu, &prof, "norm", &[inb, inb, gb, outb, &prm], rows, 64, 0);
+                        }
+                    }
+                    {
+                        let cst = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &[pi, two_pi, cgain]
+                                .iter()
+                                .flat_map(|v| v.to_le_bytes())
+                                .collect::<Vec<u8>>(),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        let prmq = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[n as u32, nh as u32, hd as u32, 1]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        wgsl_dispatch2(
+                            &gpu,
+                            &prof,
+                            "rope",
+                            &[
+                                (
+                                    0,
+                                    vec![
+                                        (0u32, &qn_b),
+                                        (1u32, &q_fx_b),
+                                        (2u32, &freqs_b),
+                                        (3u32, &pos_b),
+                                        (4u32, &prmq),
+                                        (5u32, &cst),
+                                    ],
+                                ),
+                                (1, vec![(1u32, &atan_b)]),
+                            ],
+                            n * nh * (hd / 2),
+                            256,
+                        );
+                        let prmk = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[n as u32, kvh as u32, hd as u32, rep as u32]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        wgsl_dispatch2(
+                            &gpu,
+                            &prof,
+                            "rope",
+                            &[
+                                (
+                                    0,
+                                    vec![
+                                        (0u32, &kn_b),
+                                        (1u32, &k_fx_b),
+                                        (2u32, &freqs_b),
+                                        (3u32, &pos_b),
+                                        (4u32, &prmk),
+                                        (5u32, &cst),
+                                    ],
+                                ),
+                                (1, vec![(1u32, &atan_b)]),
+                            ],
+                            n * nh * (hd / 2),
+                            256,
+                        );
+                    }
+                    q16(&q_fx_b, n * qdim, n, qdim, &qa_b, &qs_b);
+                    q16(&k_fx_b, n * qdim, n, qdim, &ka_b, &ks_b);
+                    q16(&v_b, n * kvdim, n, kvdim, &va_b, &vs_b);
+                    {
+                        let scst = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &[sqrt_hd, 4096.0f64]
+                                .iter()
+                                .flat_map(|v| v.to_le_bytes())
+                                .collect::<Vec<u8>>(),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        if fastgemm && hd == 128 {
+                            let qb = n.div_ceil(16);
+                            let ntile = nh * qb * qb;
+                            let d = (ntile as u32).min(65535);
+                            let prm = wgsl_storage_buf(
+                                &device,
+                                &queue,
+                                &u32p(&[n as u32, nh as u32, hd as u32, d, qb as u32]),
+                                wgpu::BufferUsages::empty(),
+                            );
+                            wgsl_dispatch(
+                                &gpu,
+                                &prof,
+                                "scores2",
+                                &[&qa_b, &ka_b, &qs_b, &ks_b, &sc_b, &prm, &scst],
+                                d as usize * 256,
+                                256,
+                                0,
+                            );
+                        } else {
+                            let prm = wgsl_storage_buf(
+                                &device,
+                                &queue,
+                                &u32p(&[n as u32, nh as u32, hd as u32, kvh as u32]),
+                                wgpu::BufferUsages::empty(),
+                            );
+                            wgsl_dispatch(
+                                &gpu,
+                                &prof,
+                                "scores",
+                                &[&qa_b, &ka_b, &qs_b, &ks_b, &sc_b, &prm, &scst],
+                                n * nh * n,
+                                256,
+                                0,
+                            );
+                        }
+                    }
+                    {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[n as u32, nh as u32]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        if fastgemm {
+                            wgsl_dispatch2(
+                                &gpu,
+                                &prof,
+                                "softmax2",
+                                &[
+                                    (
+                                        0,
+                                        vec![
+                                            (0u32, &sc_b),
+                                            (1u32, &probs_b),
+                                            (2u32, &prm),
+                                            (3u32, &log2e_b),
+                                        ],
+                                    ),
+                                    (1, vec![(0u32, &chain_b)]),
+                                ],
+                                n * nh * 256,
+                                256,
+                            );
+                        } else {
+                            wgsl_dispatch2(
+                                &gpu,
+                                &prof,
+                                "softmax",
+                                &[
+                                    (
+                                        0,
+                                        vec![
+                                            (0u32, &sc_b),
+                                            (1u32, &probs_b),
+                                            (2u32, &prm),
+                                            (3u32, &log2e_b),
+                                        ],
+                                    ),
+                                    (1, vec![(0u32, &chain_b)]),
+                                ],
+                                n * nh,
+                                64,
+                            );
+                        }
+                    }
+                    {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[n as u32, nh as u32, kvh as u32, hd as u32]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        wgsl_dispatch(
+                            &gpu,
+                            &prof,
+                            "wsum2",
+                            &[&probs_b, &va_b, &attn_b, &prm],
+                            n * qdim,
+                            256,
+                            0,
+                        );
+                    }
+                    gemm(
+                        &v_b,
+                        &attn_b,
+                        n,
+                        qdim,
+                        h_dim,
+                        1,
+                        1,
+                        &(pfx.clone() + "self_attn.o_proj.weight"),
+                        &dummy_b,
+                        &o_out_b,
+                        &vs_b,
+                        &gain_f_b,
+                        &zero_f_b,
+                    );
+                    {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[(n * h_dim) as u32]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        wgsl_dispatch(
+                            &gpu,
+                            &prof,
+                            "addres",
+                            &[&x_b, &o_out_b, &x2_b, &prm],
+                            n * h_dim,
+                            256,
+                            0,
+                        );
+                    }
+                    std::mem::swap(&mut x_b, &mut x2_b);
+                    {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[n as u32, h_dim as u32, 1, 1]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        let gb = gain_bufs
+                            .get(&(pfx.clone() + "post_attention_layernorm.weight"))
+                            .unwrap();
+                        if fastgemm {
+                            wgsl_dispatch(&gpu, &prof, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0);
+                        } else {
+                            wgsl_dispatch(&gpu, &prof, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0);
+                        }
+                    }
+                    q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b);
+                    gemm(
+                        &a_b,
+                        &a_b,
+                        n,
+                        h_dim,
+                        inter,
+                        0,
+                        0,
+                        &(pfx.clone() + "mlp.gate_proj.weight"),
+                        &g_rawb,
+                        &dummy_b,
+                        &zero_f_b,
+                        &zero_f_b,
+                        &step_b,
+                    );
+                    gemm(
+                        &a_b,
+                        &a_b,
+                        n,
+                        h_dim,
+                        inter,
+                        0,
+                        0,
+                        &(pfx.clone() + "mlp.up_proj.weight"),
+                        &u_rawb,
+                        &dummy_b,
+                        &zero_f_b,
+                        &zero_f_b,
+                        &step_b,
+                    );
+                    {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[(n * inter) as u32]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        wgsl_dispatch2(
+                            &gpu,
+                            &prof,
+                            "silumul",
+                            &[
+                                (
+                                    0,
+                                    vec![
+                                        (0u32, &g_rawb),
+                                        (1u32, &u_rawb),
+                                        (2u32, &act_b),
+                                        (3u32, &prm),
+                                        (4u32, &log2e_b),
+                                    ],
+                                ),
+                                (1, vec![(0u32, &chain_b)]),
+                            ],
+                            n * inter,
+                            256,
+                        );
+                    }
+                    gemm(
+                        &act_b,
+                        &act_b,
+                        n,
+                        inter,
+                        h_dim,
+                        2,
+                        1,
+                        &(pfx.clone() + "mlp.down_proj.weight"),
+                        &dummy_b,
+                        &d_outb,
+                        &zero_f_b,
+                        &gain_f_b,
+                        &zero_f_b,
+                    );
+                    {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[(n * h_dim) as u32]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        wgsl_dispatch(
+                            &gpu,
+                            &prof,
+                            "addres",
+                            &[&x_b, &d_outb, &x2_b, &prm],
+                            n * h_dim,
+                            256,
+                            0,
+                        );
+                    }
+                    std::mem::swap(&mut x_b, &mut x2_b);
+                    if step == 0 && b2c_trace {
+                        let xb = wgsl_readback(&device, &queue, &x_b, (n * h_dim * 8) as u64);
+                        let mut hh = Sha256::new();
+                        hh.update(&xb);
+                        let d = hh.finalize();
+                        println!(
+                            "B2C W L{} x_mlp {}",
+                            li + 1,
+                            d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
+                        );
+                        if li == 0 {
+                            if let Ok(p) = std::env::var("TN_B2C_DUMP_L1") {
+                                std::fs::write(&p, &xb).expect("write wgsl L1 dump");
+                                println!("B2C W L1 dump: {} bytes -> {p}", xb.len());
+                            }
+                        }
+                    }
+                }
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                {
+                    let prm = wgsl_storage_buf(
+                        &device,
+                        &queue,
+                        &u32p(&[n as u32, h_dim as u32, 1, 1]),
+                        wgpu::BufferUsages::empty(),
+                    );
+                    let gb = gain_bufs.get("model.norm.weight").unwrap();
+                    if fastgemm {
+                        wgsl_dispatch(&gpu, &prof, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0);
+                    } else {
+                        wgsl_dispatch(&gpu, &prof, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0);
+                    }
+                    q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b);
+                    gemm(
+                        &h_b, &h_b, n, h_dim, vocab, 3, 0, lm_wname, &dummy_b, &logits_b,
+                        &zero_f_b, &gain_f_b, &zero_f_b,
+                    );
+                    {
+                        let eb = wgsl_readback(&device, &queue, &err_b, 4);
+                        if eb.iter().any(|&x| x != 0) {
+                            eprintln!("mine_8b_net: C5 overflow flag set by a WGSL kernel — reject (fail-closed)");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                let need_full = step == 4;
+                let row_off = ((n - 1) * vocab * 8) as u64;
+                let last_row: Vec<u8> = if need_full {
+                    let t_rb = std::time::Instant::now();
+                    let fb = wgsl_readback(&device, &queue, &logits_b, (n * vocab * 8) as u64);
+                    let rb_ms = t_rb.elapsed().as_secs_f64() * 1e3;
+                    let t_dg = std::time::Instant::now();
+                    logits_digest =
+                        vidi_kernels_ref::digest::logits_digest_from_bytes(&fb, n, vocab);
+                    let dg_ms = t_dg.elapsed().as_secs_f64() * 1e3;
+                    eprintln!(
+                        "M8NET step4 readback={rb_ms:.0}ms digest={dg_ms:.0}ms bytes={}",
+                        fb.len()
+                    );
+                    fb[row_off as usize..row_off as usize + vocab * 8].to_vec()
+                } else {
+                    wgsl_readback_range(&device, &queue, &logits_b, row_off, (vocab * 8) as u64)
+                };
+                if step < 4 {
+                    let lg_row: Vec<i64> = last_row
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|c| i64::from_le_bytes(*c))
+                        .collect();
+                    let draw_u =
+                        u64::from_le_bytes(dr[step * 8..step * 8 + 8].try_into().unwrap());
+                    let tok = sampler(
+                        &lg_row,
+                        draw_u,
+                        Some(t_mul),
+                        Some(t_shift),
+                        Some(top_k),
+                        None,
+                        act_q,
+                        big_q,
+                        log2e_v,
+                        &chain,
+                    );
+                    toks.push(tok as i64);
+                    seq.push(tok as i64);
+                }
+            }
+            Ok((toks, logits_digest))
+        },
+    )
 }
 
 /// One vouch-producer grind tick: derive the work unit from
@@ -10374,5 +11249,295 @@ mod vouch_batch_producer_tests {
             r.live.is_none() && r.ground.is_none(),
             "a foreign identity's claim must not resurrect"
         );
+    }
+}
+
+#[cfg(test)]
+mod verify_rpc_cache_cancel_fastpath_tests {
+    use super::*;
+
+    fn mk_seed(n: u32) -> [u8; 32] {
+        let mut s = [0u8; 32];
+        s[..4].copy_from_slice(&n.to_le_bytes());
+        s
+    }
+
+    fn mk_entry(n: u32) -> SeedCacheEntry {
+        SeedCacheEntry {
+            toks: vec![n, n + 1, n + 2, n + 3],
+            logits_digest: mk_seed(n.wrapping_mul(17).wrapping_add(1)),
+            pow_digest: mk_seed(n.wrapping_mul(31).wrapping_add(2)),
+        }
+    }
+
+    #[test]
+    fn seed_lru_cache_hits_evicts_lru_and_enforces_256_cap() {
+        let mut cache = SeedLruCache::new(SEED_CACHE_CAP);
+        assert_eq!(SEED_CACHE_CAP, 256);
+
+        // Fill to exact capacity 256.
+        for i in 0..256u32 {
+            cache.insert(mk_seed(i), mk_entry(i));
+        }
+        assert_eq!(cache.len(), 256);
+
+        // Touch seed 0 so it becomes MRU (seed 1 is now the LRU entry).
+        assert_eq!(cache.get(&mk_seed(0)), Some(mk_entry(0)));
+
+        // Insert 256 -> must evict seed 1 (LRU), keeping seed 0 (promoted MRU).
+        cache.insert(mk_seed(256), mk_entry(256));
+        assert_eq!(cache.len(), 256);
+        assert!(cache.contains_key(&mk_seed(0)), "MRU-promoted seed 0 must survive");
+        assert!(!cache.contains_key(&mk_seed(1)), "LRU seed 1 must be evicted");
+        assert!(cache.contains_key(&mk_seed(256)));
+
+        // Overwriting an existing key updates its value and promotes it without
+        // growing past capacity.
+        let updated = mk_entry(9999);
+        cache.insert(mk_seed(2), updated.clone());
+        assert_eq!(cache.len(), 256);
+        assert_eq!(cache.get(&mk_seed(2)), Some(updated));
+
+        // Flood 44 more unique seeds (total 300 inserted); cap stays 256.
+        for i in 257..301u32 {
+            cache.insert(mk_seed(i), mk_entry(i));
+        }
+        assert_eq!(cache.len(), 256);
+        assert!(cache.contains_key(&mk_seed(0)), "seed 0 still within 256 MRU window");
+        assert!(cache.contains_key(&mk_seed(2)), "seed 2 still within 256 MRU window");
+        assert!(!cache.contains_key(&mk_seed(3)), "untouched early seed 3 evicted");
+        assert!(cache.contains_key(&mk_seed(300)));
+
+        // Round-trip make_seed_cache_entry matches compute_pow_digest_hex.
+        let toks = vec![42i64, 151_935, 0, 777];
+        let ld = "ab".repeat(32);
+        let pd = compute_pow_digest_hex(&toks, &ld);
+        assert_eq!(pd, tnet_core::validate::pow_digest_of(&toks, &ld));
+        let entry = make_seed_cache_entry(&toks, &ld, &pd).expect("valid cache entry");
+        assert_eq!(
+            entry.toks.iter().map(|&t| t as i64).collect::<Vec<i64>>(),
+            toks
+        );
+        assert_eq!(hexs(&entry.logits_digest), ld);
+        assert_eq!(hexs(&entry.pow_digest), pd);
+    }
+
+    #[test]
+    fn cancel_guard_and_extra_forward_answers_abort_immediately_on_disconnect() {
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let _guard = CancelGuard(std::sync::Arc::clone(&cancelled));
+            assert!(!cancelled.load(std::sync::atomic::Ordering::Acquire));
+        }
+        assert!(
+            cancelled.load(std::sync::atomic::Ordering::Acquire),
+            "RAII CancelGuard must mark cancelled on drop"
+        );
+
+        // Pre-cancelled job runs zero extra forwards and zero beats.
+        let seeds: Vec<[u8; 32]> = (0..5u32).map(mk_seed).collect();
+        let mut ran = 0usize;
+        let mut beats = 0usize;
+        let out = extra_forward_answers_cancellable(
+            &seeds,
+            &cancelled,
+            |_| {
+                ran += 1;
+                Some(1u8)
+            },
+            || beats += 1,
+        );
+        assert!(out.is_none());
+        assert_eq!(ran, 0);
+        assert_eq!(beats, 0);
+
+        // Mid-flight cancellation after seed #1 aborts before seeds #2..#4 run.
+        let live_cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut visited: Vec<[u8; 32]> = Vec::new();
+        let mut live_beats = 0usize;
+        let aborted = extra_forward_answers_cancellable(
+            &seeds,
+            &live_cancel,
+            |s| {
+                visited.push(*s);
+                if visited.len() == 2 {
+                    live_cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Some(*s)
+            },
+            || live_beats += 1,
+        );
+        assert!(aborted.is_none(), "aborted job must return None");
+        assert_eq!(
+            visited,
+            vec![seeds[0], seeds[1]],
+            "remaining seeds #2..#4 must never execute after disconnect"
+        );
+        assert_eq!(live_beats, 2);
+
+        // Uncancelled path runs all seeds in exact order with one beat each.
+        let ok_cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut ok_beats = 0usize;
+        let ok_out = extra_forward_answers_cancellable(
+            &seeds,
+            &ok_cancel,
+            |s| Some(*s),
+            || ok_beats += 1,
+        );
+        assert_eq!(ok_out, Some(seeds));
+        assert_eq!(ok_beats, 5);
+    }
+
+    #[test]
+    fn verify_job_timeout_scales_with_extra_seeds_and_caps_safely() {
+        assert_eq!(verify_job_timeout_secs(0, None), 590);
+        assert_eq!(verify_job_timeout_secs(1, None), 1180);
+        assert_eq!(verify_job_timeout_secs(8, None), 5310);
+        assert_eq!(verify_job_timeout_secs(16, None), 10_030);
+        assert_eq!(
+            verify_job_timeout_secs(100, None),
+            MAX_VERIFY_JOB_TIMEOUT_SECS,
+            "large extra_seeds count must be capped safely"
+        );
+        assert_eq!(verify_job_timeout_secs(3, Some("120")), 480);
+        assert_eq!(
+            verify_job_timeout_secs(2, Some("invalid")),
+            590 * 3,
+            "invalid env override falls back to default base"
+        );
+        assert_eq!(
+            verify_job_timeout_secs(0, Some("3")),
+            590,
+            "sub-minimum env override falls back to default base"
+        );
+    }
+
+    #[test]
+    fn top_k_desc_tie_matches_full_sort_byte_for_byte() {
+        // Deterministic xorshift64 PRNG (zero extra dependencies).
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        // 1. Random vectors across multiple sizes and k values.
+        for &(len, k) in &[
+            (1usize, 1usize),
+            (16, 1),
+            (16, 5),
+            (16, 15),
+            (16, 16),
+            (16, 32),
+            (1_024, 50),
+            (4_096, 64),
+        ] {
+            let v: Vec<i64> = (0..len).map(|_| next_u64() as i64).collect();
+            let full = order_desc_tie(&v);
+            let fast = top_k_desc_tie(&v, k);
+            assert_eq!(
+                fast,
+                full[..k.min(len)],
+                "random vector mismatch for len={len}, k={k}"
+            );
+        }
+
+        // 2. Heavy tie-breaking: 10,000 elements taking only 5 distinct values,
+        //    plus i64::MIN / i64::MAX boundary values.
+        let palette = [i64::MIN, -7i64, 0, 7, i64::MAX];
+        let heavy_ties: Vec<i64> = (0..10_000)
+            .map(|_| palette[(next_u64() as usize) % palette.len()])
+            .collect();
+        for &k in &[1usize, 10, 50, 200, 5_000] {
+            assert_eq!(
+                top_k_desc_tie(&heavy_ties, k),
+                order_desc_tie(&heavy_ties)[..k],
+                "heavy tie-breaking mismatch for k={k}"
+            );
+        }
+
+        // 3. All-equal vector (pure index tie-break -> 0..k).
+        let all_eq = vec![42i64; 512];
+        assert_eq!(top_k_desc_tie(&all_eq, 50), (0..50).collect::<Vec<usize>>());
+
+        // 4. Full Qwen3 vocab size (V = 151,936, k = 50) with mixed ties.
+        let full_vocab: Vec<i64> = (0..151_936)
+            .map(|i| ((next_u64() % 2048) as i64) - 1024 + ((i & 7) as i64))
+            .collect();
+        assert_eq!(
+            top_k_desc_tie(&full_vocab, 50),
+            order_desc_tie(&full_vocab)[..50],
+            "full vocab (151,936) top-50 mismatch"
+        );
+
+        // 5. End-to-end sampler() bit-exactness against reference full-sort
+        //    implementation on heavy-tie logits across multiple draws.
+        let chain = sqrt_chain_host();
+        let log2e = vidi_kernels_ref::tables::LOG2E;
+        let q = 12;
+        let big_q = 30;
+        let mu = 5120i64;
+        let sh = 12i32;
+        let ref_sampler = |logits: &[i64], draw: u64, k: usize| -> usize {
+            let mut v: Vec<i64> = logits.iter().map(|&x| smp1_rne_shift(x * mu, sh)).collect();
+            let order = order_desc_tie(&v);
+            let keep = &order[..k];
+            v = keep.iter().map(|&i| v[i]).collect();
+            let p = softmax_fx(&v, q, big_q, log2e, &chain);
+            consume(&p, keep, draw, q)
+        };
+        let logits: Vec<i64> = (0..4_096)
+            .map(|_| ((next_u64() % 64) as i64 - 32) * 1024)
+            .collect();
+        for draw in [0u64, 1, 2047, 2048, 4095, 0xDEAD_BEEF_CAFE_BABE] {
+            for k in [1usize, 16, 50, 256] {
+                let got = sampler(
+                    &logits,
+                    draw,
+                    Some(mu),
+                    Some(sh),
+                    Some(k),
+                    None,
+                    q,
+                    big_q,
+                    log2e,
+                    &chain,
+                );
+                let want = ref_sampler(&logits, draw, k);
+                assert_eq!(got, want, "sampler mismatch for draw={draw:#x}, k={k}");
+            }
+        }
+    }
+
+    #[test]
+    fn verify_only_wait_wakes_immediately_on_queued_job() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u64>(16);
+        let tx_send = tx.clone();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            tx_send.send(0xCAFE).expect("send verify job");
+        });
+        let t0 = std::time::Instant::now();
+        let got = verify_only_wait_job(&rx, VERIFY_ONLY_POLL_INTERVAL);
+        let elapsed = t0.elapsed();
+        producer.join().expect("join producer");
+        assert_eq!(got, Some(0xCAFE));
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "verify-only idle wait must wake immediately on queued job (<100ms), took {elapsed:?}"
+        );
+
+        // Empty open queue blocks for the bounded poll interval and returns None.
+        let t1 = std::time::Instant::now();
+        let empty = verify_only_wait_job(&rx, std::time::Duration::from_millis(25));
+        assert!(empty.is_none());
+        assert!(
+            t1.elapsed() >= std::time::Duration::from_millis(20),
+            "open idle queue should wait for poll interval before returning None"
+        );
+        drop(tx);
+        assert!(verify_only_wait_job(&rx, VERIFY_ONLY_POLL_INTERVAL).is_none());
     }
 }
