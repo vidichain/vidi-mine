@@ -330,6 +330,14 @@ sm_86 / sm_89 / sm_120 (RTX 30 / 40 / 50 series); anything else fails closed
 at startup rather than guessing, and the WGSL reference backend remains the
 portable fallback.
 
+## Built in the open
+
+Development of VIDI is heavily AI-assisted and human-directed. Every commit is
+authored, reviewed and owned by the vidichain team; every design decision is
+written down; and every block the chain produces can be replayed bit-exactly
+by anyone, anywhere. We mine with AI, we build with AI — and a human signs
+every release. Mine on the level.
+
 ## License
 
 Apache-2.0 — see [`LICENSE`](LICENSE) and the third-party [`NOTICE`](NOTICE).
