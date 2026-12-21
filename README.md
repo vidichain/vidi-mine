@@ -54,6 +54,8 @@ recomputes the forward — asking this GPU, when it is free, to help verify
 its own block). Verification is the same computation, not a spot check:
 a verifier that cannot redo the math bit-for-bit cannot accept the block.
 
+Template cache and connection reuse: the miner caches the node's template for the current tip height, tip hash and requested seal set, and reuses one node connection per round. It refetches only when the cache key changes, a fetch or transport error clears the cache, or the link reconnects. Measured on the 200 ms latency proxy: 0.1205–0.1478 u/s (v0.3.2) → 0.3391–0.4602 u/s (this build), median 2.6× / peak 3.1×; direct-connection runs measured 0.53–0.57 u/s.
+
 The same binary also serves a **verify RPC**: while waiting between units,
 this machine re-verifies remote blocks for the network. One GPU context,
 serial jobs — mining first, verification in the idle windows.

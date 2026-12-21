@@ -189,6 +189,8 @@ site's hash ledger ([downloads.html](https://vidichain.com/downloads.html),
 section "Mainnet identity"); a node you run yourself prints its own
 fingerprint on its startup line.
 
+Template cache and connection reuse: the miner caches the node's template for the current tip height, tip hash and requested seal set, and reuses one node connection per round. It refetches only when the cache key changes, a fetch or transport error clears the cache, or the link reconnects. Measured on the 200 ms latency proxy: 0.1205–0.1478 u/s (v0.3.2) → 0.3391–0.4602 u/s (this build), median 2.6× / peak 3.1×; direct-connection runs measured 0.53–0.57 u/s.
+
 ### 4.2 Pool or solo
 
 - **Solo:** leave `TN_POOL_ADDR` unset. Every accepted hit credits the

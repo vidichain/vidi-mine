@@ -87,6 +87,12 @@ mod tls;
 
 """
 
+DEFER_COMMENT = """    // WGSL device/pipeline/buffer initialization is deferred until after
+    // pack.wq verification and backend selection (`build_wgsl_forward`),
+    // so `--backend cuda` skips Vulkan/wgpu init, 7.63 GiB weight upload,
+    // and the 593.5 MiB `w8_i8` host-RAM allocation entirely.
+"""
+
 def main() -> None:
     lines = SRC.read_text(encoding="utf-8").splitlines(keepends=True)
     tail = TAIL.read_text(encoding="utf-8")
@@ -123,6 +129,7 @@ def main() -> None:
     i_prompts = anchor(lambda l: "prompts_bin = read" in l, "prompts_bin = read", i_u4dir)
     i_out_path = anchor(lambda l: "let out_path" in l, "out_path", i_prompts)
     i_const = anchor(lambda l: l.strip().startswith("// ---- constants"), "// ---- constants", i_out_path)
+    i_dev = anchor(lambda l: l.strip().startswith("// ---- device"), "// ---- device", i_const)
     i_x0 = anchor(lambda l: "let mut x0_bytes" in l, "let mut x0_bytes", i_const)
     i_log2e = anchor(lambda l: "let log2e_b" in l, "let log2e_b", i_x0)
     # structural sanity: the anchor CHAIN must be strictly ordered (each
@@ -130,7 +137,7 @@ def main() -> None:
     # and main() must sit deep enough for the two-lines-back look below
     assert i_main >= 2, "fn main() too close to the file head for the sampler-closing check"
     chain = [i_pow_seed, i_sampler, i_main, i_dir, i_fixture, i_u4dir,
-             i_prompts, i_out_path, i_const, i_x0, i_log2e]
+             i_prompts, i_out_path, i_const, i_dev, i_x0, i_log2e]
     assert all(a < b for a, b in zip(chain, chain[1:])), f"anchor chain out of order: {chain}"
     assert lines[i_main - 1].strip() == "" and lines[i_main - 2].rstrip() == "}",         "fn main() must be preceded by a blank line closing the sampler family"
 
@@ -159,7 +166,8 @@ def main() -> None:
         line_u4dir,
         seg(i_u4dir + 2, i_prompts),       # mfix parse (through its closing ");")
         seg(i_prompts + 2, i_out_path),    # constants -> max_n
-        seg(i_const + 1, i_log2e + 1),     # constants/device/pipelines/buffers/stage wrappers (through log2e_b)
+        seg(i_const + 1, i_dev),           # constants + G1 gate (WGSL stack lives in the tail)
+        DEFER_COMMENT,
         tail,
     ]
     out = "".join(parts)
@@ -261,194 +269,83 @@ def main() -> None:
     out = out.replace(
         "fn main() {\n", "fn main() {\n" + PRINT_PK_BLOCK + BACKEND_ARGS_BLOCK, 1
     )
-    # no-ReBAR compatibility rewrite (net clone only; frozen base untouched):
-    # mapped_at_creation on huge buffers needs resizable-BAR headroom (a
-    # 256MB-BAR card is the constrained case), so staging is driven with explicit MAP_WRITE staging + queue writes;
-    # the bytes entering VRAM stay bit-identical, forward semantics unchanged.
-    STORAGE_BUF_OLD = """    fn storage_buf(device: &wgpu::Device, bytes: &[u8], extra: wgpu::BufferUsages) -> wgpu::Buffer {
-        let b = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (bytes.len() as u64).max(4),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
-            mapped_at_creation: true,
-        });
-        if !bytes.is_empty() {
-            b.slice(0..bytes.len() as u64).get_mapped_range_mut().expect("buffer map").copy_from_slice(bytes); // wgpu 29+ write views are WriteOnly - map the sub-range instead
-        }
-        b.unmap();
-        b
-    }"""
-    STORAGE_BUF_NEW = """    // [no-ReBAR compatibility rewrite v5 (net clone only)] write_buffer's internal staging
-    // lands in BAR1 by gpu-alloc preference (256MB total / ~29MB free; under dwm churn even 4MB
-    // can be momentarily short -> unrecoverable hard panic). Switch to explicit MAP staging: a
-    // 4MB MAP_WRITE buffer with map_async + memcpy + unmap + copy_buffer_to_buffer + a Wait
-    // submit; map failure is recoverable inside the callback (5 retries). The bytes entering
-    // VRAM stay bit-identical; forward semantics unchanged.
-    let bar1_write = |device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::Buffer, offset: u64, chunk: &[u8]| {
-        // this staging path requires 4-byte alignment (wgpu
-        // COPY_BUFFER_ALIGNMENT) — a precondition the mapped_at_creation
-        // path it replaced did not have. All current call sites pass
-        // to_le_bytes-shaped buffers (8/4-byte elements), so the assert
-        // documents the invariant instead of discovering it as a runtime
-        // validation error on a future unaligned tensor.
-        assert!(
-            chunk.len() % 4 == 0 && offset % 4 == 0,
-            "BAR1 staging requires 4-byte alignment (COPY_BUFFER_ALIGNMENT)"
-        );
-        let st = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: chunk.len() as u64,
-            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let mut mapped = false;
-        for _ in 0..5 {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let s = st.slice(..chunk.len() as u64);
-            s.map_async(wgpu::MapMode::Write, move |r| {
-                tx.send(r).unwrap();
-            });
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            if rx.recv().unwrap().is_ok() {
-                s.get_mapped_range_mut().expect("buffer map").copy_from_slice(chunk); // view covers exactly the mapped sub-range
-                drop(s.get_mapped_range_mut().expect("buffer map"));
-                st.unmap();
-                mapped = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-        assert!(mapped, "BAR1 map retries exhausted");
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        enc.copy_buffer_to_buffer(&st, 0, target, offset, chunk.len() as u64);
-        queue.submit(Some(enc.finish()));
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        drop(st);
-    };
-    let storage_buf = |device: &wgpu::Device, bytes: &[u8], extra: wgpu::BufferUsages| -> wgpu::Buffer {
-        let b = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (bytes.len() as u64).max(4),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
-            mapped_at_creation: false,
-        });
-        const CHUNK: usize = 4 * 1024 * 1024;
-        for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
-            bar1_write(device, &queue, &b, (i * CHUNK) as u64, chunk);
-        }
-        b
-    };"""
-    assert STORAGE_BUF_OLD in out, "storage_buf pattern missed (clone drift)"
-    out = out.replace(STORAGE_BUF_OLD, STORAGE_BUF_NEW)
 
-    READBACK_OLD = """    fn readback(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, size: u64) -> Vec<u8> {
-        let rb = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        enc.copy_buffer_to_buffer(b, 0, &rb, 0, size);
-        queue.submit(Some(enc.finish()));
-        let s = rb.slice(..);
-        let (t, r) = std::sync::mpsc::channel();
-        s.map_async(wgpu::MapMode::Read, move |res| {
-            t.send(res).unwrap();
-        });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        r.recv().unwrap().unwrap_or_else(|e| { eprintln!("mine_8b: map: {e}"); std::process::exit(1); });
-        let out = s.get_mapped_range().expect("buffer map").to_vec();
-        drop(s.get_mapped_range().expect("buffer map"));
-        rb.unmap();
-        out
-    }"""
-    READBACK_NEW = """    // [no-ReBAR compatibility rewrite v7 (net clone only)] adaptive chunked readback:
-    // starts at 32MB (fewer chunks, lower overhead on fast machines); on MAP rejection (BAR1
-    // constrained) drop cand and rebuild halved (no map state carried across attempts), floor
-    // 4MB. One Wait per round (map request -> copy -> submit -> poll complete in a single pass).
-    // Bytes bit-identical.
-    fn readback_at(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, src: u64, size: u64) -> Vec<u8> {
-        let mut chunk_size: u64 = 32 * 1024 * 1024;
-        let mut out = Vec::with_capacity(size as usize);
-        let mut off: u64 = 0;
-        while off < size {
-            let mut len = chunk_size.min(size - off);
-            let rb;
-            loop {
-                let cand = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: None,
-                    size: chunk_size,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-                enc.copy_buffer_to_buffer(b, src + off, &cand, 0, len);
-                queue.submit(Some(enc.finish()));
-                let s = cand.slice(..len);
-                let (t, r) = std::sync::mpsc::channel();
-                s.map_async(wgpu::MapMode::Read, move |res| {
-                    t.send(res).unwrap();
-                });
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
-                if r.recv().unwrap().is_ok() {
-                    rb = cand;
-                    break;
-                }
-                // MAP rejected (BAR1 headroom insufficient) -> cand dropped whole with its stale map state, rebuilt halved
-                drop(cand);
-                if chunk_size > 4 * 1024 * 1024 {
-                    chunk_size /= 2;
-                    len = chunk_size.min(size - off);
-                    continue;
-                }
-                panic!("BAR1 read map retries exhausted");
-            }
-            let s = rb.slice(..len);
-            out.extend_from_slice(&s.get_mapped_range().expect("buffer map")[..len as usize]);
-            drop(s.get_mapped_range().expect("buffer map"));
-            rb.unmap();
-            drop(rb);
-            off += len;
-        }
-        out
+    # base-region alignments for the paragone performance backport (the
+    # committed artifact carries these; the frozen kernels base stays
+    # untouched, so the net clone applies them as post-assembly rewrites).
+    GPU_OLD = "    pipelines: HashMap<&'static str, wgpu::ComputePipeline>,\n"
+    GPU_NEW = "    pipelines: &'a HashMap<&'static str, wgpu::ComputePipeline>,\n"
+    assert out.count(GPU_OLD) == 1, "Gpu pipelines field anchor not unique"
+    out = out.replace(GPU_OLD, GPU_NEW, 1)
+
+    ORDER_FN = """/// Descending by value, ascending by index on ties (= numpy lexsort((idx, -v))).
+fn order_desc_tie(v: &[i64]) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..v.len()).collect();
+    idx.sort_by(|&a, &b| v[b].cmp(&v[a]).then(a.cmp(&b)));
+    idx
+}
+
+"""
+    TOPK_FN = """/// Top-`k` indices in exact `order_desc_tie` order (descending by value,
+/// ascending by index on ties) in O(V + k log k) instead of O(V log V).
+/// Because `cmp` is a strict total order on distinct indices `0..v.len()`,
+/// partitioning at `k` isolates the exact top-`k` elements and sorting them
+/// yields a vector bit-for-bit identical to `&order_desc_tie(v)[..k]`.
+fn top_k_desc_tie(v: &[i64], k: usize) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..v.len()).collect();
+    let cmp = |&a: &usize, &b: &usize| v[b].cmp(&v[a]).then(a.cmp(&b));
+    if k < idx.len() {
+        idx.select_nth_unstable_by(k, cmp);
+        idx.truncate(k);
     }
-    fn readback(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, size: u64) -> Vec<u8> {
-        readback_at(device, queue, b, 0, size)
+    idx.sort_by(cmp);
+    idx
+}
+
+"""
+    assert out.count(ORDER_FN) == 1, "order_desc_tie anchor not unique"
+    out = out.replace(ORDER_FN, ORDER_FN + TOPK_FN, 1)
+
+    SAMPLER_OLD = """    let mut idx: Vec<usize> = (0..v.len()).collect();
+    if let Some(k) = top_k {
+        if 0 < k && k < v.len() {
+            let order = order_desc_tie(&v);
+            let keep = &order[..k];
+            v = keep.iter().map(|&i| v[i]).collect();
+            idx = keep.to_vec();
+        }
     }
 """
-    assert READBACK_OLD in out, "readback pattern missed (clone drift)"
-    out = out.replace(READBACK_OLD, READBACK_NEW)
+    SAMPLER_NEW = """    let idx: Vec<usize> = if let Some(k) = top_k.filter(|&k| 0 < k && k < v.len()) {
+        let keep = top_k_desc_tie(&v, k);
+        v = keep.iter().map(|&i| v[i]).collect();
+        keep
+    } else {
+        (0..v.len()).collect()
+    };
+"""
+    assert out.count(SAMPLER_OLD) == 1, "sampler top_k anchor not unique"
+    out = out.replace(SAMPLER_OLD, SAMPLER_NEW, 1)
 
-    READBACK_R_OLD = """    fn readback_range(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, offset: u64, size: u64) -> Vec<u8> {
-        let rb = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        enc.copy_buffer_to_buffer(b, offset, &rb, 0, size);
-        queue.submit(Some(enc.finish()));
-        let s = rb.slice(..);
-        let (t, r) = std::sync::mpsc::channel();
-        s.map_async(wgpu::MapMode::Read, move |res| {
-            t.send(res).unwrap();
-        });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        r.recv().unwrap().unwrap_or_else(|e| { eprintln!("mine_8b: map: {e}"); std::process::exit(1); });
-        let out = s.get_mapped_range().expect("buffer map").to_vec();
-        drop(s.get_mapped_range().expect("buffer map"));
-        rb.unmap();
-        out
-    }"""
-    READBACK_R_NEW = """    // [no-ReBAR compatibility rewrite (net clone only)] fixed-offset readback = alias of readback_at
-    fn readback_range(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, offset: u64, size: u64) -> Vec<u8> {
-        readback_at(device, queue, b, offset, size)
-    }"""
-    assert READBACK_R_OLD in out, "readback_range pattern missed (clone drift)"
-    out = out.replace(READBACK_R_OLD, READBACK_R_NEW)
-
+    WEIGHT_OLD = """    // ---- side-load: all expected-pack tensors + gains + ids
+    let index = man["weights"]["index"].as_object().unwrap_or_else(|| { eprintln!("mine_8b: json: index: missing or wrong type"); std::process::exit(1); });
+    let mut gains_host: HashMap<String, Vec<u8>> = HashMap::new();
+    for (name, ent) in index {
+        if ent["shape"].as_array().unwrap_or_else(|| { eprintln!("mine_8b: json: shape: missing or wrong type"); std::process::exit(1); }).len() == 1 {
+            let sani = name.replace('/', "__");
+            gains_host.insert(name.clone(), read(&dir.join(format!("expected/gains/{sani}.bin"))));
+        }
+    }
+    let w8_i8 = read(&dir.join("expected/pack/model.embed_tokens.weight.w8.bin"));
+    let s_bytes = read(&dir.join("expected/pack/model.embed_tokens.weight.s.bin"));
+"""
+    WEIGHT_NEW = """    // ---- weight index (actual WGSL host/VRAM loads are deferred until
+    // backend selection so `--backend cuda` never reads or retains 593.5 MiB
+    // embed weights nor uploads ~9 GiB of throwaway WGSL buffers)
+    let index = man["weights"]["index"].as_object().unwrap_or_else(|| { eprintln!("mine_8b: json: index: missing or wrong type"); std::process::exit(1); });
+"""
+    assert out.count(WEIGHT_OLD) == 1, "weight side-load anchor not unique"
+    out = out.replace(WEIGHT_OLD, WEIGHT_NEW, 1)
     # judge-loop fixture helpers with no caller on the net face
     # (sha16/pow_seed serve the base's fixture anchoring and expected-value
     # checks, which the network loop replaces). The frozen base text stays

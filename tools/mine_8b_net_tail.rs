@@ -16,7 +16,7 @@
     // expected-value checks the network loop replaces). One suppression line
     // reads them so the frozen clone text stays verbatim (rustc
     // unused_variables on net-only faces).
-    let _ = (&n_man, &target_bits, &height_v, &miner_b, &tx_root_b, &trace);
+    let _ = (&n_man, &target_bits, &height_v, &miner_b, &tx_root_b);
 
     /// [Domain-string substitution note] mine_8b.rs:1230 `pow_seed` wrapped in its testnet form:
     /// domain string b"norma/pow/seed/v1" -> b"vidi/mainnet/v0/pow/seed/v1", everything else verbatim.
@@ -229,6 +229,33 @@
     node_tls_face();
     let miner_rpc_listen =
         std::env::var("TN_MINER_RPC").unwrap_or_else(|_| "127.0.0.1:9121".into());
+    // A6 close: the verify face authenticates callers with a shared token.
+    // An exposed listener without auth lets any peer queue recompute jobs
+    // (starving mining through the pending-job gate) and collect signed
+    // verdicts over attacker-chosen fields, so a non-loopback bind with no
+    // token refuses to start instead of relying on operator discipline.
+    let verify_token: Option<Vec<u8>> = match std::env::var("TN_VERIFY_TOKEN") {
+        Ok(t) if !t.trim().is_empty() => match hexb_v(t.trim()) {
+            Ok(b) if b.len() >= 16 => Some(b),
+            Ok(_) => {
+                eprintln!(
+                    "M8NET FATAL: TN_VERIFY_TOKEN must be at least 16 bytes of hex (32 hex chars) - refusing a weak verify token"
+                );
+                std::process::exit(2);
+            }
+            Err(e) => {
+                eprintln!("M8NET FATAL: TN_VERIFY_TOKEN is not valid hex ({e}) - refusing to bind the verify face");
+                std::process::exit(2);
+            }
+        },
+        _ => None,
+    };
+    if !bind_is_loopback(&miner_rpc_listen) && verify_token.is_none() {
+        eprintln!(
+            "M8NET FATAL: TN_MINER_RPC binds {miner_rpc_listen} (non-loopback) with no TN_VERIFY_TOKEN - an unauthenticated exposed verify face lets anyone queue jobs and collect signed verdicts; set the token or bind loopback"
+        );
+        std::process::exit(2);
+    }
     let miner_hex: String = miner_hex32.clone();
     println!("M8NET miner={miner_hex}(v1:{_addr_v1}) node={node_rpc} host={}", host_name());
 
@@ -247,13 +274,7 @@
     // job, ~70s), so an unbounded queue let a flood keep the drain non-empty
     // indefinitely — mining starved and the liveness face went silent. 16
     // pending jobs is generous; beyond it the request is refused busy.
-    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(
-        [u8; 32],
-        u64,
-        u64,
-        [u8; 33],
-        std::sync::mpsc::Sender<String>,
-    )>(16);
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<VerifyJob>(16);
     // live verify-connection cap: thread-per-connection with no bound let a
     // connection flood accumulate threads and fds
     let verify_conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -268,10 +289,12 @@
     // is never polled again, and the process holds its VRAM until an
     // operator force-kills it (2026-12-14: a 3h57m chain freeze this way).
     // The supervisor thread watches a heartbeat the main thread stamps at
-    // the loop top and at every drain boundary; past M8NET_WATCHDOG_SECS
-    // (default 660 — above the heaviest honest unit, a ~500s contended
-    // recompute, and above the ~230s solo recompute) it exits the process
-    // so the fleet SOP relaunches clean instead of zombie-holding the GPU.
+    // the loop top and at every drain boundary; past the derived silence
+    // budget — the M8NET_WATCHDOG_SECS unit bound (default 660 — above the
+    // heaviest honest unit, a ~500s contended recompute, and above the
+    // ~230s solo recompute) scaled by the forwards in flight — it exits the
+    // process so the fleet SOP relaunches clean instead of zombie-holding
+    // the GPU.
     static WEDGE_HEARTBEAT_MS: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
     let wedge_beat = || {
@@ -301,9 +324,15 @@
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
             let silent = now_ms.saturating_sub(last) / 1000;
-            if silent >= watchdog_secs {
+            // the silence budget derives from the live workload: the shipped
+            // per-unit window scaled by the forwards in flight (see
+            // watchdog_budget_secs) — in-flight 1 keeps the shipped 660s
+            // wedge latency, a stamp-less burst cannot be false-killed
+            let in_flight = FORWARDS_IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed);
+            let budget_secs = watchdog_budget_secs(watchdog_secs, in_flight);
+            if silent >= budget_secs {
                 eprintln!(
-                    "M8NET WATCHDOG: main-thread heartbeat silent for {silent}s (limit {watchdog_secs}s) — wedged (driver-reset face); exiting so the fleet relaunches clean"
+                    "M8NET WATCHDOG: main-thread heartbeat silent for {silent}s (budget {budget_secs}s = {watchdog_secs}s × in-flight {in_flight}) — wedged (driver-reset face); exiting so the fleet relaunches clean"
                 );
                 std::process::exit(8);
             }
@@ -331,6 +360,7 @@
                 }
                 verify_conns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let job_tx = job_tx.clone();
+                let verify_token = verify_token.clone();
                 let pending_verify_jobs = std::sync::Arc::clone(&pending_verify_jobs);
                 let verify_conns = verify_conns.clone();
                 std::thread::spawn(move || {
@@ -380,6 +410,18 @@
                             return;
                         }
                     };
+                    // A6 close: token gate before any deeper request parsing.
+                    // Replay is not a concern - the request is pinned to one
+                    // block's fields, so a replayed line only re-verifies the
+                    // same block.
+                    if let Some(want) = &verify_token {
+                        if let Err(e) =
+                            verify_auth_check(Some(want), v.get("auth").and_then(|a| a.as_str()))
+                        {
+                            fail(&mut w, e);
+                            return;
+                        }
+                    }
                     let Some(vin) = v.get("verify") else {
                         fail(&mut w, "missing verify key");
                         return;
@@ -421,31 +463,82 @@
                         fail(&mut w, "missing nonce/height");
                         return;
                     };
+                    // Activation-gated additive section: the node may attach
+                    // one prompt seed per body vouch ("extra_seeds", hex32 in
+                    // body order) — the same round-trip then verifies the
+                    // block unit plus every vouch claim. Absent key = a
+                    // legacy request: no extra forwards, no extra key in the
+                    // answer. A malformed entry is a typed refusal (the node
+                    // retries later), never a partial job.
+                    let extra_seeds: Vec<[u8; 32]> = match vin["extra_seeds"].as_array() {
+                        None => Vec::new(),
+                        Some(arr) => {
+                            let mut out: Vec<[u8; 32]> = Vec::with_capacity(arr.len());
+                            for (i, e) in arr.iter().enumerate() {
+                                let Some(hx) = e.as_str() else {
+                                    fail(&mut w, &format!("extra_seeds[{i}] is not a hex string"));
+                                    return;
+                                };
+                                let eb = match hexb_v(hx) {
+                                    Ok(eb) => eb,
+                                    Err(e) => {
+                                        fail(&mut w, &format!("extra_seeds[{i}] hex: {e}"));
+                                        return;
+                                    }
+                                };
+                                if eb.len() != 32 {
+                                    fail(&mut w, &format!("extra_seeds[{i}] is {}B (want 32)", eb.len()));
+                                    return;
+                                }
+                                let mut s = [0u8; 32];
+                                s.copy_from_slice(&eb);
+                                out.push(s);
+                            }
+                            out
+                        }
+                    };
                     // heartbeat gate judged before enqueue: the accepted
                     // frame below and the progress loop share it
                     let hb = match std::env::var("TN_VERIFY_HEARTBEAT") {
                         Ok(v) => !(v == "0" || v.eq_ignore_ascii_case("false")),
                         Err(_) => true,
                     };
+                    // Dynamic verify job timeout: scale with total forward
+                    // units (1 block + extra_seeds.len() full vouches), capped
+                    // safely and overridable via TN_VERIFY_JOB_TIMEOUT_SECS so
+                    // multi-vouch blocks do not time out mid-flight and stack
+                    // duplicate retries.
+                    let job_timeout_secs = verify_job_timeout_secs(
+                        extra_seeds.len(),
+                        std::env::var("TN_VERIFY_JOB_TIMEOUT_SECS").ok().as_deref(),
+                    );
+                    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     // Increment BEFORE the enqueue: the drain's decrement is
                     // then always preceded by this add (send happens-before
                     // recv), so the counter can never strand above zero and
                     // starve the yields gate. A failed send decrements its
                     // own add back.
                     pending_verify_jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if let Err(_full) = job_tx.try_send((
-                        seed_a,
-                        vnonce,
-                        vheight,
-                        miner_a,
+                    if let Err(_full) = job_tx.try_send(VerifyJob {
+                        seed: seed_a,
+                        nonce: vnonce,
+                        height: vheight,
+                        miner: miner_a,
+                        extra_seeds,
+                        cancelled: std::sync::Arc::clone(&cancelled),
                         back,
-                    )) {
+                    }) {
                         pending_verify_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         // queue full: answer busy (the node retries later)
                         // instead of parking an unbounded pending set
                         fail(&mut w, "verify queue full (busy)");
                         return;
                     }
+                    // RAII cancellation guard: any exit from this handler
+                    // thread (caller disconnect, timeout, channel close, or
+                    // panic) flips `cancelled` so the GPU worker aborts the
+                    // orphaned verify job at the next step/seed boundary.
+                    let _cancel_guard = CancelGuard(cancelled);
                     // accepted frame the moment the job is enqueued: the
                     // silent gap between "request delivered" and "recompute
                     // actually started" (pack I/O, jobs ahead in the queue)
@@ -458,30 +551,46 @@
                     // one-line face for a pre-line-loop ordering that
                     // cannot skip progress lines at all.
                     if hb {
-                        let _ = w.write_all(b"{\"vrb\":{\"phase\":\"accepted\"}}\n");
+                        if let Err(e) = w.write_all(b"{\"vrb\":{\"phase\":\"accepted\"}}\n") {
+                            eprintln!(
+                                "M8NET verify: caller disconnected before accepted frame ({e}); cancelling job"
+                            );
+                            return;
+                        }
                     }
                     // V2-2: stream {"vrb":...} progress lines while the job
                     // runs. ON by default at release: the ordering's line loop
                     // re-arms its quiet deadline on each frame, and a slow GPU
-                    // (228s observed on a 3060 under mining load) would
-                    // otherwise be cut at the 90s silent window even though
-                    // the peer is healthy and recomputing.
+                    // (a 3060 recomputes in ~350-550s solo or under mining
+                    // load alike — the seed0 heartbeat distribution over
+                    // genesis day, 2026-12-18; one 228s observation was the
+                    // outlier) would otherwise be cut at the 90s silent
+                    // window even though the peer is healthy and recomputing.
                     let answer = if hb {
                         let mut waited: u64 = 0;
                         loop {
-                            match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                            let step_secs = job_timeout_secs.saturating_sub(waited).min(5);
+                            if step_secs == 0 {
+                                break Err("verify job timed out".to_string());
+                            }
+                            match rx.recv_timeout(std::time::Duration::from_secs(step_secs)) {
                                 Ok(resp) => break Ok(resp),
                                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                    waited += 5;
-                                    if waited >= 590 {
+                                    waited += step_secs;
+                                    if waited >= job_timeout_secs {
                                         break Err("verify job timed out".to_string());
                                     }
-                                    let _ = w.write_all(
+                                    if let Err(e) = w.write_all(
                                         format!(
                                             "{{\"vrb\":{{\"phase\":\"recompute\",\"waited\":{waited}}}}}\n"
                                         )
                                         .as_bytes(),
-                                    );
+                                    ) {
+                                        eprintln!(
+                                            "M8NET verify: caller disconnected while waiting ({e}); cancelling job"
+                                        );
+                                        return;
+                                    }
                                 }
                                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                                     break Err("verify job channel closed".to_string());
@@ -489,7 +598,7 @@
                             }
                         }
                     } else {
-                        match rx.recv_timeout(std::time::Duration::from_secs(590)) {
+                        match rx.recv_timeout(std::time::Duration::from_secs(job_timeout_secs)) {
                             Ok(resp) => Ok(resp),
                             Err(_) => Err("verify job timed out".to_string()),
                         }
@@ -691,83 +800,6 @@
     // the whole stack has been brought up. Same faces, same exit code (2);
     // `flag_backend` is computed there and consumed below.
     #[cfg(feature = "cuda")]
-    {
-        // G19 Phase 1 right-sizing (measurement-driven, 2026-11-30): the WGSL
-        // stack in the cloned main() opening is loaded unconditionally, but
-        // the cuda mining path never touches it — its weight maps + workspace
-        // buffers stay resident alongside the CUDA Forward (~9GB of dead
-        // weight; the two-stack total is what the "17.5GB miner" profile
-        // measured, and it OOMs a 12G card at the second weight load).
-        // Destroy the whole WGSL face when the backend is cuda:
-        // wgpu::Buffer::destroy frees the device memory, clearing the holder
-        // maps drops the handles. The WGSL backend keeps its stack untouched.
-        // The gate tests the FLAG, deliberately: `auto` keeps the WGSL stack
-        // alive as its FALLBACK (auto = try cuda, fall back to wgsl on a
-        // loud WARN — a destroyed stack could not fall back), so on a 12G
-        // card auto runs both stacks and the OOM (if any) surfaces at the
-        // Forward::load probe where the typed fallback still rescues it.
-        // Residual window (documented): an OOM that first surfaces at a
-        // runtime forward has no fallback — the loop retries loudly; run
-        // `--backend cuda` explicitly when VRAM is known to fit.
-        if matches!(flag_backend, Some(Backend::Cuda)) {
-            for b in tb_w8.values() {
-                b.destroy();
-            }
-            for b in tb_wt.values() {
-                b.destroy();
-            }
-            for b in tb_s.values() {
-                b.destroy();
-            }
-            for b in gain_bufs.values() {
-                b.destroy();
-            }
-            x_b.destroy();
-            x2_b.destroy();
-            h_b.destroy();
-            a_b.destroy();
-            step_b.destroy();
-            amax_b.destroy();
-            q_raw_b.destroy();
-            k_raw_b.destroy();
-            v_b.destroy();
-            qn_b.destroy();
-            kn_b.destroy();
-            q_fx_b.destroy();
-            k_fx_b.destroy();
-            qa_b.destroy();
-            ka_b.destroy();
-            qs_b.destroy();
-            ks_b.destroy();
-            va_b.destroy();
-            vs_b.destroy();
-            sc_b.destroy();
-            probs_b.destroy();
-            attn_b.destroy();
-            o_out_b.destroy();
-            act_b.destroy();
-            g_rawb.destroy();
-            u_rawb.destroy();
-            d_outb.destroy();
-            err_b.destroy();
-            dummy_b.destroy();
-            gdbg_b.destroy();
-            qdbg_b.destroy();
-            logits_b.destroy();
-            // wgpu 0.20 defers resource deletion on some backends (Dx12/WDDM):
-            // drive the queue WHILE THE DEVICE IS STILL ALIVE so the pending
-            // buffer frees actually complete before the CUDA side allocates
-            // (otherwise cuMemAlloc still sees them). Do NOT device.destroy()
-            // here — a destroyed device never fires completion callbacks, so
-            // the poll below would park this thread forever (measured 4.7h
-            // hang, polltest 075738, 2026-11-30). The device handle stays
-            // alive but idle (~0 memory) through the cuda path.
-            queue.submit([]);
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            println!("M8NET wgsl stack released (12G single-context discipline)");
-        }
-    }
-    #[cfg(feature = "cuda")]
     let (backend, mut cuda_fwd): (Backend, Option<kernels_cuda::Forward>) = match flag_backend {
         None | Some(Backend::Wgsl) => (Backend::Wgsl, None),
         Some(want) => match kernels_cuda::kat_gemm() {
@@ -827,17 +859,70 @@
     // P2-era tape via logits_with_tape). Default off: no digests, no extra
     // readbacks, byte path untouched.
     let b2c_trace = std::env::var("TN_B2C_TRACE").is_ok();
-    let mut forward_unit = |_seed: &[u8; 32],
+    // Initialize the WGSL/Vulkan stack ONLY when the WGSL backend is active
+    // (default / `--backend wgsl` / `--backend auto` fallback). Under
+    // `--backend cuda`, this skips wgpu/Vulkan init, the 7.63 GiB throwaway
+    // weight upload, and the 593.5 MiB `w8_i8` host-RAM allocation completely.
+    let mut wgsl_fwd: Option<WgslForwardFn> = if backend == Backend::Wgsl {
+        Some(build_wgsl_forward(&WgslConfig {
+            dir: &dir,
+            index,
+            lm_wname,
+            h_dim,
+            layers,
+            nh,
+            kvh,
+            hd,
+            rep,
+            vocab,
+            inter,
+            qdim,
+            kvdim,
+            max_n,
+            top_k,
+            t_mul,
+            t_shift,
+            act_q,
+            big_q,
+            log2e_v,
+            freqs: &freqs,
+            chain: &chain,
+            atan,
+            pi,
+            two_pi,
+            cgain,
+            log2e,
+            sqrt_hd,
+            b2c_trace,
+        }))
+    } else {
+        #[cfg(feature = "cuda")]
+        println!("M8NET wgsl stack skipped (CUDA active; 12G single-context discipline)");
+        None
+    };
+    wedge_beat();
+
+    // Bounded 256-entry LRU cache mapping 32-byte work seeds to
+    // `(toks, logits_digest, pow_digest)` under the immutable startup-verified
+    // `pack.wq` (~30 KiB total). Shared across verify `extra_seeds`, verify
+    // block `vseed`, vouch grinding, pool spotchecks, and mining attempts.
+    let mut seed_cache = SeedLruCache::new(SEED_CACHE_CAP);
+    let mut forward_unit_raw = |_seed: &[u8; 32],
          dr: &[u8],
-         prompt: Vec<i64>|
+         prompt: Vec<i64>,
+         cancelled: Option<&std::sync::atomic::AtomicBool>|
          -> Result<(Vec<i64>, String), String> {
+        // the in-flight seat the wedge watchdog's derived budget reads: taken
+        // here — the ONE shared forward path — so mining, verdict, seal and
+        // grind forwards all account; dropped on every exit (early ? and
+        // error arms included), so the seat tracks the GPU, not the caller
+        let _forward_in_flight = ForwardInFlightGuard::take();
         // CUDA arm (B1b-2): the same judge-loop semantics through the
         // kernels-cuda Forward (int8-resident tensor-core path, bit-exact vs
-        // the pack oracle). Digest computation and sampling stay on the
-        // shared CPU code (SMP1/DRAW1/DIG1 — one source for both backends).
-        // NOTE (B1b-2a): logits() downloads the full n x vocab rows every
-        // step; correctness first, the last-row-only fast path lands with the
-        // B1b-2b optimization pass.
+        // the pack oracle). Steps 0..3 fetch only the last logits row (1.21 MB
+        // via `logits_last_row`) and step 4 hashes logits directly on pinned
+        // host staging via `logits_digest_and_last_row` (zero triple-471 MB
+        // copies).
         #[cfg(feature = "cuda")]
         {
             if let Some(f) = cuda_fwd.as_mut() {
@@ -845,208 +930,67 @@
                 let mut toks: Vec<i64> = Vec::new();
                 let mut logits_digest = String::new();
                 for step in 0..(4 + 1) {
-                    let n = seq.len();
+                    if cancelled
+                        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        return Err(VERIFY_CANCELLED_ERR.to_string());
+                    }
                     f.set_ids(&seq).map_err(|e| format!("cuda set_ids: {e}"))?;
-                    let lg_all: Vec<i64> = if step == 0 && b2c_trace {
+                    if step == 0 && b2c_trace {
                         // one taped forward = same compute + per-layer x hashes
-                        let (lg, tp) = f
+                        let n = seq.len();
+                        let (lg_all, tp) = f
                             .logits_with_tape()
                             .map_err(|e| format!("cuda logits_with_tape: {e}"))?;
                         for (li, h) in tp.iter().enumerate() {
                             println!("B2C C L{} x_mlp {h}", li + 1);
                         }
-                        lg
-                    } else {
-                        f.logits().map_err(|e| format!("cuda logits: {e}"))?
-                    };
-                    let row_off: usize = (n - 1) * vocab;
-                    let last_row: Vec<i64> = lg_all[row_off..row_off + vocab].to_vec();
-                    if step == 4 {
-                        // (Q1b): ONE logits-digest implementation lives in
-                        // kernels-ref (FX domain frozen); no inline derivation here.
-                        logits_digest =
-                            vidi_kernels_ref::digest::logits_digest(&lg_all, n, vocab);
-                    }
-                    if step < 4 {
+                        let row_off: usize = (n - 1) * vocab;
+                        let last_row = &lg_all[row_off..row_off + vocab];
+                        let draw_u = u64::from_le_bytes(dr[step * 8..step * 8 + 8].try_into().unwrap());
+                        let tok = sampler(last_row, draw_u, Some(t_mul), Some(t_shift), Some(top_k), None,
+                                          act_q, big_q, log2e_v, &chain);
+                        toks.push(tok as i64);
+                        seq.push(tok as i64);
+                    } else if step < 4 {
+                        let last_row = f
+                            .logits_last_row()
+                            .map_err(|e| format!("cuda logits_last_row: {e}"))?;
                         let draw_u = u64::from_le_bytes(dr[step * 8..step * 8 + 8].try_into().unwrap());
                         let tok = sampler(&last_row, draw_u, Some(t_mul), Some(t_shift), Some(top_k), None,
                                           act_q, big_q, log2e_v, &chain);
                         toks.push(tok as i64);
                         seq.push(tok as i64);
+                    } else {
+                        let (dg, _last_row) = f
+                            .logits_digest_and_last_row()
+                            .map_err(|e| format!("cuda logits_digest_and_last_row: {e}"))?;
+                        logits_digest = dg;
                     }
                 }
                 return Ok((toks, logits_digest));
             }
         }
-        let mut seq: Vec<i64> = prompt;
-        let mut toks: Vec<i64> = Vec::new();
-        let mut logits_digest = String::new();
-        for step in 0..(4 + 1) {
-            let n = seq.len(); // shadows n_run (384..388); applies to the cloned-segment layer loop
-            queue.write_buffer(&err_b, 0, &[0u8; 4]); // KR-1: clear the C5 overflow flag before this forward
-            embed_x0(&seq, &mut x0_bytes);
-            if step == 0 && b2c_trace {
-                let mut hh = Sha256::new();
-                hh.update(&x0_bytes);
-                let d = hh.finalize();
-                println!(
-                    "B2C W L0 x_in {}",
-                    d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
-                );
-            }
-            // [no-ReBAR compatibility v5] x0 (12.7MB) goes through bar1_write (MAP staging + retries)
-            const EMB_CHUNK: usize = 4 * 1024 * 1024;
-            for (i, chunk) in x0_bytes.chunks(EMB_CHUNK).enumerate() {
-                bar1_write(&device, &queue, &x_b, (i * EMB_CHUNK) as u64, chunk);
-            }
-            let idb: Vec<u8> = seq.iter().flat_map(|v| (*v as i32).to_le_bytes()).collect();
-            queue.write_buffer(&idsb, 0, &idb);
-            for li in 0..layers {
-                let pfx = format!("model.layers.{li}.");
-                {
-                    let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
-                    let gb = gain_bufs.get(&(pfx.clone() + "input_layernorm.weight")).unwrap();
-                    if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
-                }
-                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b);
-                for (wname, outb, rows) in [
-                    (pfx.clone() + "self_attn.q_proj.weight", &q_raw_b, qdim),
-                    (pfx.clone() + "self_attn.k_proj.weight", &k_raw_b, kvdim),
-                    (pfx.clone() + "self_attn.v_proj.weight", &v_b, kvdim),
-                ] {
-                    gemm(&a_b, &a_b, n, h_dim, rows, 0, 0, &wname, outb, &dummy_b, &zero_f_b, &zero_f_b, &step_b);
-                }
-                for (wname, inb, rows, outb) in [
-                    (pfx.clone() + "self_attn.q_norm.weight", &q_raw_b, n * nh, &qn_b),
-                    (pfx.clone() + "self_attn.k_norm.weight", &k_raw_b, n * kvh, &kn_b),
-                ] {
-                    let prm = storage_buf(&device, &u32p(&[rows as u32, hd as u32, 0, 1]), wgpu::BufferUsages::empty());
-                    let gb = gain_bufs.get(&wname).unwrap();
-                    if fastgemm { dispatch(&gpu, "norm2", &[inb, inb, gb, outb, &prm], rows * 256, 256, 0); } else { dispatch(&gpu, "norm", &[inb, inb, gb, outb, &prm], rows, 64, 0); }
-                }
-                {
-                    let cst = storage_buf(&device, &[pi, two_pi, cgain].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
-                    let prmq = storage_buf(&device, &u32p(&[n as u32, nh as u32, hd as u32, 1]), wgpu::BufferUsages::empty());
-                    dispatch2(&gpu, "rope", &[(0, vec![(0u32, &qn_b), (1u32, &q_fx_b), (2u32, &freqs_b), (3u32, &pos_b), (4u32, &prmq), (5u32, &cst)]), (1, vec![(1u32, &atan_b)])], n * nh * (hd / 2), 256);
-                    let prmk = storage_buf(&device, &u32p(&[n as u32, kvh as u32, hd as u32, rep as u32]), wgpu::BufferUsages::empty());
-                    dispatch2(&gpu, "rope", &[(0, vec![(0u32, &kn_b), (1u32, &k_fx_b), (2u32, &freqs_b), (3u32, &pos_b), (4u32, &prmk), (5u32, &cst)]), (1, vec![(1u32, &atan_b)])], n * nh * (hd / 2), 256);
-                }
-                q16(&q_fx_b, n * qdim, n, qdim, &qa_b, &qs_b);
-                q16(&k_fx_b, n * qdim, n, qdim, &ka_b, &ks_b);
-                q16(&v_b, n * kvdim, n, kvdim, &va_b, &vs_b);
-                {
-                    let scst = storage_buf(&device, &[sqrt_hd, 4096.0f64].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::empty());
-                    if fastgemm && hd == 128 {
-                        let qb = n.div_ceil(16);
-                        let ntile = nh * qb * qb;
-                        let d = (ntile as u32).min(65535);
-                        let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32, hd as u32, d, qb as u32]), wgpu::BufferUsages::empty());
-                        dispatch(&gpu, "scores2", &[&qa_b, &ka_b, &qs_b, &ks_b, &sc_b, &prm, &scst], d as usize * 256, 256, 0);
-                    } else {
-                        let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32, hd as u32, kvh as u32]), wgpu::BufferUsages::empty());
-                        dispatch(&gpu, "scores", &[&qa_b, &ka_b, &qs_b, &ks_b, &sc_b, &prm, &scst], n * nh * n, 256, 0);
-                    }
-                }
-                {
-                    let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32]), wgpu::BufferUsages::empty());
-                    if fastgemm { dispatch2(&gpu, "softmax2", &[(0, vec![(0u32, &sc_b), (1u32, &probs_b), (2u32, &prm), (3u32, &log2e_b)]), (1, vec![(0u32, &chain_b)])], n * nh * 256, 256); } else { dispatch2(&gpu, "softmax", &[(0, vec![(0u32, &sc_b), (1u32, &probs_b), (2u32, &prm), (3u32, &log2e_b)]), (1, vec![(0u32, &chain_b)])], n * nh, 64); }
-                }
-                {
-                    let prm = storage_buf(&device, &u32p(&[n as u32, nh as u32, kvh as u32, hd as u32]), wgpu::BufferUsages::empty());
-                    dispatch(&gpu, "wsum2", &[&probs_b, &va_b, &attn_b, &prm], n * qdim, 256, 0);
-                }
-                gemm(&v_b, &attn_b, n, qdim, h_dim, 1, 1, &(pfx.clone() + "self_attn.o_proj.weight"), &dummy_b, &o_out_b, &vs_b, &gain_f_b, &zero_f_b);
-                {
-                    let prm = storage_buf(&device, &u32p(&[(n * h_dim) as u32]), wgpu::BufferUsages::empty());
-                    dispatch(&gpu, "addres", &[&x_b, &o_out_b, &x2_b, &prm], n * h_dim, 256, 0);
-                }
-                std::mem::swap(&mut x_b, &mut x2_b);
-                {
-                    let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
-                    let gb = gain_bufs.get(&(pfx.clone() + "post_attention_layernorm.weight")).unwrap();
-                    if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
-                }
-                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b);
-                gemm(&a_b, &a_b, n, h_dim, inter, 0, 0, &(pfx.clone() + "mlp.gate_proj.weight"), &g_rawb, &dummy_b, &zero_f_b, &zero_f_b, &step_b);
-                gemm(&a_b, &a_b, n, h_dim, inter, 0, 0, &(pfx.clone() + "mlp.up_proj.weight"), &u_rawb, &dummy_b, &zero_f_b, &zero_f_b, &step_b);
-                {
-                    let prm = storage_buf(&device, &u32p(&[(n * inter) as u32]), wgpu::BufferUsages::empty());
-                    dispatch2(&gpu, "silumul", &[(0, vec![(0u32, &g_rawb), (1u32, &u_rawb), (2u32, &act_b), (3u32, &prm), (4u32, &log2e_b)]), (1, vec![(0u32, &chain_b)])], n * inter, 256);
-                }
-                gemm(&act_b, &act_b, n, inter, h_dim, 2, 1, &(pfx.clone() + "mlp.down_proj.weight"), &dummy_b, &d_outb, &zero_f_b, &gain_f_b, &zero_f_b);
-                {
-                    let prm = storage_buf(&device, &u32p(&[(n * h_dim) as u32]), wgpu::BufferUsages::empty());
-                    dispatch(&gpu, "addres", &[&x_b, &d_outb, &x2_b, &prm], n * h_dim, 256, 0);
-                }
-                std::mem::swap(&mut x_b, &mut x2_b);
-                if step == 0 && b2c_trace {
-                    let xb = readback(&device, &queue, &x_b, (n * h_dim * 8) as u64);
-                    let mut hh = Sha256::new();
-                    hh.update(&xb);
-                    let d = hh.finalize();
-                    println!(
-                        "B2C W L{} x_mlp {}",
-                        li + 1,
-                        d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
-                    );
-                    // B1b-2c: full post-L0 bytes for the wgsl↔cuda element diff
-                    if li == 0 {
-                        if let Ok(p) = std::env::var("TN_B2C_DUMP_L1") {
-                            std::fs::write(&p, &xb).expect("write wgsl L1 dump");
-                            println!("B2C W L1 dump: {} bytes -> {p}", xb.len());
-                        }
-                    }
-                }
-            }
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            {
-                let prm = storage_buf(&device, &u32p(&[n as u32, h_dim as u32, 1, 1]), wgpu::BufferUsages::empty());
-                let gb = gain_bufs.get("model.norm.weight").unwrap();
-                if fastgemm { dispatch(&gpu, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0); } else { dispatch(&gpu, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0); }
-                q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b); // non-load-bearing here: the mode-3 lm gemm reads h_b (i32) directly; this q16 mirrors the reference stage order and its outputs a_b/step_b are not read on this path
-                gemm(&h_b, &h_b, n, h_dim, vocab, 3, 0, lm_wname, &dummy_b, &logits_b, &zero_f_b, &gain_f_b, &zero_f_b);
-                {
-                    let eb = readback(&device, &queue, &err_b, 4);
-                    if eb.iter().any(|&x| x != 0) {
-                        eprintln!("mine_8b_net: C5 overflow flag set by a WGSL kernel — reject (fail-closed)");
-                        std::process::exit(1);
-                    }
-                }
-            }
-            let need_full = step == 4;
-            let row_off = ((n - 1) * vocab * 8) as u64;
-            let last_row: Vec<u8> = if need_full {
-                // B1b-2b② measurement: split the step-4 cost into PCIe readback
-                // vs CPU digest (the digest hashes ALL n x vocab rows — protocol
-                // face; if it dominates, the cost is CPU hashing, not GPU work).
-                let t_rb = std::time::Instant::now();
-                let fb = readback(&device, &queue, &logits_b, (n * vocab * 8) as u64);
-                let rb_ms = t_rb.elapsed().as_secs_f64() * 1e3;
-                let t_dg = std::time::Instant::now();
-                // (Q1b): ONE logits-digest; hash the raw readback bytes
-                // verbatim (byte-identical to the i64 wrapper, one formula).
-                logits_digest =
-                    vidi_kernels_ref::digest::logits_digest_from_bytes(&fb, n, vocab);
-                let dg_ms = t_dg.elapsed().as_secs_f64() * 1e3;
-                eprintln!(
-                    "M8NET step4 readback={rb_ms:.0}ms digest={dg_ms:.0}ms bytes={}",
-                    fb.len()
-                );
-                fb[row_off as usize..row_off as usize + vocab * 8].to_vec()
-            } else {
-                readback_range(&device, &queue, &logits_b, row_off, (vocab * 8) as u64)
-            };
-            if step < 4 {
-                let lg_row: Vec<i64> = last_row.as_chunks::<8>().0.iter()
-                    .map(|c| i64::from_le_bytes(*c)).collect();
-                let draw_u = u64::from_le_bytes(dr[step * 8..step * 8 + 8].try_into().unwrap());
-                let tok = sampler(&lg_row, draw_u, Some(t_mul), Some(t_shift), Some(top_k), None,
-                                  act_q, big_q, log2e_v, &chain);
-                toks.push(tok as i64);
-                seq.push(tok as i64);
-            }
+        let wgsl = wgsl_fwd
+            .as_mut()
+            .ok_or_else(|| "WGSL backend not initialized".to_string())?;
+        wgsl(dr, prompt, cancelled)
+    };
+    let mut forward_unit_cached = |seed: &[u8; 32],
+         dr: &[u8],
+         prompt: Vec<i64>,
+         cancelled: Option<&std::sync::atomic::AtomicBool>|
+         -> Result<(Vec<i64>, String, String, bool), String> {
+        if let Some(hit) = seed_cache.get(seed) {
+            let toks: Vec<i64> = hit.toks.iter().map(|&t| t as i64).collect();
+            return Ok((toks, hexs(&hit.logits_digest), hexs(&hit.pow_digest), true));
         }
-        Ok((toks, logits_digest))
+        let (toks, ld) = forward_unit_raw(seed, dr, prompt, cancelled)?;
+        let pd = compute_pow_digest_hex(&toks, &ld);
+        if let Some(entry) = make_seed_cache_entry(&toks, &ld, &pd) {
+            seed_cache.insert(*seed, entry);
+        }
+        Ok((toks, ld, pd, false))
     };
 
     // ---- mining main loop
@@ -1147,11 +1091,12 @@
         }
     }
     // A hit answer in flight: (height, local hash, nonce, unit_ms, toks,
-    // receiver). The submission runs on a background thread because the
-    // node answers hitr only after gpu_recompute — which asks THIS loop to
-    // serve a verify job; an inline blocking read would self-deadlock on
+    // face hex, receiver). The submission runs on a background thread because
+    // the node answers hitr only after gpu_recompute — which asks THIS loop
+    // to serve a verify job; an inline blocking read would self-deadlock on
     // the 30s read timeout (observed live: every hit logged accept-unknown
-    // and the mined-block bookkeeping never ran).
+    // and the mined-block bookkeeping never ran). The face rides the record
+    // so a stale-class rejection can arm the M-b ready-hit slot.
     let mut pending_hit: Option<InFlightHit> = None;
     // pool-relayed hit in flight (S2-b §2 wire contract): (height, local hash,
     // nonce, unit_ms, toks, submitted_at). The ack comes back as {"hit": …}
@@ -1160,6 +1105,81 @@
     type PoolHitSnapshot = (u64, String, u64, f64, Vec<i64>, String, std::time::Instant);
     let mut pending_hit_pool: Option<PoolHitSnapshot> = None;
     let mut pool_hit_ack: Option<serde_json::Value> = None;
+    // M-b ready-hit slot: a mined face held for immediate resubmission —
+    // either a height-mismatch/stale rejection (the work was real; the
+    // ordering just was not on this height yet — resubmit the moment the
+    // tip opens the height) or a second hit for a height whose primary is
+    // still in flight (submitted only if the primary is refused). At most
+    // one slot: the newest face wins, the stale sweep drops anything the
+    // tip has already passed.
+    #[derive(Clone)]
+    struct ReadyHit {
+        height: u64,
+        hash_hex: String,
+        nonce: u64,
+        unit_ms: f64,
+        face_hex: String,
+    }
+    let mut ready_hit: Option<ReadyHit> = None;
+
+    // work-bound vouch producer state. The producer polls the node tip on a
+    // short cadence and, once the vouch face activates on-chain, signs one
+    // work-bound attestation per fresh tip: it grinds the unit nonce until
+    // the forward's pow digest clears VOUCH_TARGET_BITS (expected
+    // 2^VOUCH_TARGET_BITS forwards on this same GPU), signs the claim into
+    // the face and submits it through the node's {"vouch"} RPC. Pre-
+    // activation every tick is one clock check and one cheap tip query —
+    // zero forwards, byte-path untouched. TN_VOUCH_DISABLE=1 parks it.
+    let mut vouch_last_poll = std::time::Instant::now() - std::time::Duration::from_secs(10);
+    let mut vouched_tips: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut vouch_grind_nonce: u128 = 0;
+    let vouch_disabled = std::env::var("TN_VOUCH_DISABLE").ok().as_deref() == Some("1");
+    // B5 window-batched producer (runs only in the batch lane; the legacy
+    // per-tip branch above stays byte-identical on its own lane). The claim
+    // journal rides the key path so a restarted miner re-arms its live/
+    // ground claims instead of re-grinding them (S3 §2.5).
+    let vouch_slice_forwards: u32 = std::env::var("M8NET_VOUCH_SLICE")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(2)
+        .clamp(1, 64);
+    let vouch_journal = {
+        let mut p = key_path.clone().into_os_string();
+        p.push(".vouch.journal");
+        std::path::PathBuf::from(p)
+    };
+    let mut producer = VouchProducer::restore(vouch_journal, &miner_addr);
+
+    // verify-only mode (TN_VERIFY_ONLY=1): the main loop keeps running its
+    // top-half machinery — verdict drain (GPU serves the committee), wedge
+    // heartbeat, STOP sentinel — and only the block-lottery round is gated
+    // off further down. Parking OUTSIDE the loop was the 2026-12-18 bug: the
+    // verdict jobs drain in-loop, so an outer park starved both committee
+    // legs and froze acceptance (h=65, ~50 min).
+    let verify_only = std::env::var("TN_VERIFY_ONLY").ok().as_deref() == Some("1");
+    if verify_only {
+        eprintln!(
+            "M8NET verify-only mode: mining rounds disabled; committee face serving on {miner_rpc_listen}"
+        );
+    }
+    let mut prefetched_verify_job: Option<VerifyJob> = None;
+
+    // doc-89 §3.2: the reused node link — one long-lived TCP(+TLS) connection
+    // the in-loop faces take turns on (tip poll, vouch tick's tip face, the
+    // template fetch). A fresh dial per request paid a full TCP+TLS handshake
+    // every unit (measured 224ms per handshake on a ~227ms-RTT box, 2-3
+    // requests per unit); the slot resets on any transport error and the next
+    // request re-dials. Per-request read timeouts stay, and the wire face is
+    // unchanged: one JSON request line in, one JSON reply line out. The hit
+    // submits keep their own dials (background threads and the retry loop own
+    // their connections; the reuse lane stays strictly sequential).
+    let mut node_link: Option<NodeLink> = None;
+    // doc-89 §3.1: the template cache — one offer keyed by
+    // (height, tip hash, requested seals). A hit skips the {"template"}
+    // roundtrip while the key holds (same tip, same seal request = the node
+    // would fold the same chain face into a fresh draft); a key change, a
+    // fetch error, or any `tip = None` forced refresh drops it.
+    let mut tpl_cache: Option<TplCache> = None;
 
     loop {
         // Persist forwarder state at the loop top (batched: rewrite only when
@@ -1214,7 +1234,7 @@
             t_alive = std::time::Instant::now();
         }
         // consume a hit answer if the background submitter finished one
-        if let Some((ph, pbh, pnonce, punit_ms, ptoks, rx)) = &mut pending_hit {
+        if let Some((ph, pbh, pnonce, punit_ms, ptoks, pface, rx)) = &mut pending_hit {
             match rx.try_recv() {
                 Ok(answer) => {
                     let ok = answer
@@ -1224,6 +1244,12 @@
                         .map(|o| o["ok"].as_bool().unwrap_or(false))
                         .unwrap_or(false);
                     if ok {
+                        // the height is won: a same-height reserve is dead
+                        // weight now (the node accepts one block per height)
+                        if ready_hit.as_ref().map(|r| r.height) == Some(*ph) {
+                            println!("M8NET ready hit h={ph} discarded (the height just landed)");
+                            ready_hit = None;
+                        }
                         let hitr = &answer.as_ref().unwrap()["hitr"];
                         let bh_raw = hitr["hash"].as_str().unwrap_or("").to_string();
                         let forwarded = hitr["forwarded"].as_bool().unwrap_or(false);
@@ -1287,11 +1313,13 @@
                             .and_then(|o| o["err"].as_str())
                             .unwrap_or("")
                             .to_string();
-                        let stale_class = ["height mismatch", "chain advanced", "stale"]
-                            .iter()
-                            .any(|s| err_text.contains(s));
+                        let stale_class = hit_stale_class(&err_text);
                         let landed = stale_class && tip_hash_is(&node_rpc, pbh);
                         if landed {
+                            if ready_hit.as_ref().map(|r| r.height) == Some(*ph) {
+                                println!("M8NET ready hit h={ph} discarded (the height just landed)");
+                                ready_hit = None;
+                            }
                             println!(
                                 "M8NET HIT h={ph} (recovered: hitr said {err_text:?} but tip == our hash) nonce={pnonce} unit_ms={punit_ms:.0} hash={}.. toks={ptoks:?}",
                                 &pbh[..16.min(pbh.len())]
@@ -1318,15 +1346,34 @@
                             }
                         } else {
                             println!("M8NET hit rejected h={ph}: {answer:?}");
+                            // M-b: a stale-class rejection means the work was
+                            // real but the ordering was not on this height (or
+                            // already moved past it) — arm the ready slot so
+                            // the face resubmits the moment its height opens
+                            // again; the tip sweep drops it if the chain moved
+                            // on. A typed non-stale rejection is a dead face —
+                            // never held.
+                            if stale_class && ready_hit.is_none() {
+                                println!("M8NET hit h={ph} face retained for resubmit (ready slot)");
+                                ready_hit = Some(ReadyHit {
+                                    height: *ph,
+                                    hash_hex: pbh.clone(),
+                                    nonce: *pnonce,
+                                    unit_ms: *punit_ms,
+                                    face_hex: pface.clone(),
+                                });
+                            }
                         }
                     }
                     pending_hit = None;
                     tip = None; // force a tip refresh
+                    tpl_cache_force_refresh(&mut tpl_cache);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     pending_hit = None;
                     tip = None;
+                    tpl_cache_force_refresh(&mut tpl_cache);
                 }
             }
         }
@@ -1335,7 +1382,16 @@
         // (tnet_core::keys::vr_sig_* — the ONE implementation, same builder the
         // ordering verifies through). ok=false rejections sign through the
         // zeroed-slot branch: a lying rejection is attributable to this key.
-        while let Ok((vseed, vnonce, vheight, vminer, back)) = job_rx.try_recv() {
+        while let Some(VerifyJob {
+            seed: vseed,
+            nonce: vnonce,
+            height: vheight,
+            miner: vminer,
+            extra_seeds,
+            cancelled,
+            back,
+        }) = prefetched_verify_job.take().or_else(|| job_rx.try_recv().ok())
+        {
             pending_verify_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             // re-probe the stop file at EVERY job boundary — the queue
             // drains serially (one full forward per job) and the loop-bottom
@@ -1348,8 +1404,120 @@
                 println!("M8NET stop-file detected in verify queue, exiting gracefully");
                 break;
             }
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                println!(
+                    "M8NET verify seed={}.. h={vheight} -> CANCELLED before start (caller gone)",
+                    &hexs(&vseed)[..16]
+                );
+                wedge_beat();
+                continue;
+            }
             let t0v = std::time::Instant::now();
-            let resp = match (|| -> Result<(Vec<i64>, String, String, String), String> {
+            // The verdict version is decided ONCE per job, by the REQUEST
+            // height the ordering carried (v2 at/after the verify-committee
+            // pin, the shipped v1 below it — byte-identical legacy behavior).
+            let v2_signed = matches!(
+                tnet_core::v03::VERIFY_COMMITTEE_ACTIVATION_HEIGHT,
+                Some(a) if vheight >= a
+            );
+            let mut cache_hits: usize = 0;
+            // Activation-gated vouch-work answers: ONE forward per requested
+            // extra seed (or 0 ms LRU cache hit), the exact same shape as the
+            // block unit (prompt_from_seed(151936, 384) + draws + digest chain
+            // — the node derived these seeds as
+            // sha256(DOMAIN_VOUCH_WORK || block_hash || signer || nonce)).
+            // A failed forward answers ok=false with zeroed digests — the
+            // entry is never omitted (the signed preimage carries one
+            // (seed, logits) pair per requested seed) and the node's
+            // semantic layer rejects on ok=false. An empty list (legacy
+            // request) runs no extra forwards and adds no key to the answer.
+            // If the caller disconnects mid-job, abort immediately without
+            // running the remaining seeds.
+            let zero32 = "00".repeat(32);
+            let Some(extra_answers) = extra_forward_answers_cancellable(
+                    &extra_seeds,
+                    &cancelled,
+                    |es| {
+                        let unit = (|| -> Result<(String, String, bool, bool), String> {
+                            let prompt = pow2_pcg64::prompt_from_seed(es, 151936, 384);
+                            let dr = draws_bytes(es, 4, dom_draws);
+                            let (_toks, ld, pd, hit) =
+                                forward_unit_cached(es, &dr, prompt, Some(&cancelled))?;
+                            // the ok verdict reads the single height-derived
+                            // source (S3 §6): vheight is the carrying block
+                            // height the job tuple carries, so a batch-active
+                            // height judges at the batch bits and every
+                            // pre-batch height keeps today's constant —
+                            // monotone, so an 8-bit claim can never be judged
+                            // under a 4-bit target it fails
+                            let ok = tnet_core::validate::check_target_v2(
+                                &pd,
+                                tnet_core::v03::vouch_target_bits_at(vheight),
+                            );
+                            Ok((ld, pd, ok, hit))
+                        })();
+                        match unit {
+                            Ok((ld, pd, ok, hit)) => {
+                                if hit {
+                                    cache_hits += 1;
+                                }
+                                Some((*es, ld, pd, ok))
+                            }
+                            Err(_) if cancelled.load(std::sync::atomic::Ordering::Acquire) => None,
+                            Err(_) => Some((*es, zero32.clone(), zero32.clone(), false)),
+                        }
+                    },
+                    wedge_beat,
+                )
+            else {
+                println!(
+                    "M8NET verify seed={}.. h={vheight} -> CANCELLED during extra_seeds ({:.1}s)",
+                    &hexs(&vseed)[..16],
+                    t0v.elapsed().as_secs_f64()
+                );
+                wedge_beat();
+                continue;
+            };
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                println!(
+                    "M8NET verify seed={}.. h={vheight} -> CANCELLED before block unit ({:.1}s)",
+                    &hexs(&vseed)[..16],
+                    t0v.elapsed().as_secs_f64()
+                );
+                wedge_beat();
+                continue;
+            }
+            // (seed, logits) pairs for the verdict preimage's extra section:
+            // decoded from the answers above (a zeroed-digest failure entry
+            // still binds — the node decodes the same hex it checks).
+            let extra_pairs: Vec<([u8; 32], [u8; 32])> = extra_answers
+                .iter()
+                .map(|(s, ld, _, _)| {
+                    let lg = hexb_v(ld)
+                        .ok()
+                        .filter(|b| b.len() == 32)
+                        .map(|b| {
+                            let mut a = [0u8; 32];
+                            a.copy_from_slice(&b);
+                            a
+                        })
+                        .unwrap_or([0u8; 32]);
+                    (*s, lg)
+                })
+                .collect();
+            // JSON answers, attached ONLY when the request carried
+            // extra_seeds (a legacy request gets a byte-identical answer);
+            // the node builds its expected signature fields from THESE
+            // entries, so the pairs cannot ride unsigned.
+            let extra_json: Vec<serde_json::Value> = extra_answers
+                .iter()
+                .map(|(s, ld, pd, ok)| {
+                    serde_json::json!({
+                        "seed": hexs(s), "logits_digest": ld, "pow_digest": pd, "ok": ok,
+                    })
+                })
+                .collect();
+            let block_fwd = (|| -> Result<(Vec<i64>, String, String, String, bool), String> {
                 let prompt = pow2_pcg64::prompt_from_seed(&vseed, 151936, 384);
                 let ps = {
                     let mut hh = Sha256::new();
@@ -1359,30 +1527,47 @@
                     hexs(&hh.finalize())
                 };
                 let dr = draws_bytes(&vseed, 4, dom_draws);
-                let (toks, ld) = forward_unit(&vseed, &dr, prompt)?;
-                let tag = format!("vidi/mainnet/v0/pow/v1|{ld}"); // [domain-string substitution note]
-                let pd = {
-                    let mut hh = Sha256::new();
-                    hh.update(b"vidi/mainnet/v0/fx/v1|"); // [domain-string substitution note]
-                    hh.update(tag.as_bytes());
-                    hh.update(b"|int64|(4,)|");
-                    for t in &toks {
-                        hh.update(t.to_le_bytes());
-                    }
-                    hh.update(b";");
-                    hexs(&hh.finalize())
-                };
-                Ok((toks, ld, pd, ps))
-            })() {
+                let (toks, ld, pd, hit) =
+                    forward_unit_cached(&vseed, &dr, prompt, Some(&cancelled))?;
+                Ok((toks, ld, pd, ps, hit))
+            })();
+            if block_fwd.is_err() && cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                println!(
+                    "M8NET verify seed={}.. h={vheight} -> CANCELLED during block unit ({:.1}s)",
+                    &hexs(&vseed)[..16],
+                    t0v.elapsed().as_secs_f64()
+                );
+                wedge_beat();
+                continue;
+            }
+            let resp = match block_fwd.map(|(toks, ld, pd, ps, hit)| {
+                if hit {
+                    cache_hits += 1;
+                }
+                (toks, ld, pd, ps)
+            }) {
                 Ok((toks, ld, pd, ps)) => {
                     let mut r = serde_json::json!({"vr": {"ok": true, "err": null,
                         "toks": toks, "logits_digest": ld, "pow_digest": pd, "prompt_sha": ps}});
-                    match tnet_core::keys::vr_sig_sign(&miner_sk, &tnet_core::keys::VrSignFields {
+                    // additive vouch answers ride only when requested (a
+                    // legacy request keeps its byte-identical answer shape)
+                    if !extra_seeds.is_empty() {
+                        r["vr"]["extra"] = serde_json::Value::Array(extra_json.clone());
+                    }
+                    // The verdict version follows the REQUEST height: at/after
+                    // the verify-committee pin the v2 preimage binds the
+                    // measured recompute wall-clock (signature payload only);
+                    // below the pin the v1 call and the answer face stay
+                    // byte-identical to the shipped behavior.
+                    let vduration_ms = t0v.elapsed().as_millis() as u64;
+                    attach_duration_face(v2_signed, &mut r, vduration_ms);
+                    match vr_sig_sign_for_height(&miner_sk, &tnet_core::keys::VrSignFields {
                         seed: &vseed, nonce: vnonce, height: vheight, miner: &vminer,
                         ok: true, toks: &r["vr"]["toks"].as_array().cloned().unwrap_or_default()
                             .iter().filter_map(|x| x.as_i64()).collect::<Vec<i64>>(),
                         logits_digest_hex: ld.as_str(), pow_digest_hex: pd.as_str(), prompt_sha_hex: ps.as_str(),
-                    }) {
+                        extra: &extra_pairs,
+                    }, vheight, vduration_ms) {
                         Ok(sig) => {
                             r["vr"]["pk"] = serde_json::Value::String(hexs(&miner_pk_bytes));
                             r["vr"]["sig"] = serde_json::Value::String(hexs(&sig));
@@ -1434,10 +1619,21 @@
                 Err(e) => {
                     let mut r = serde_json::json!({"vr": {"ok": false, "err": e, "toks": null,
                         "logits_digest": null, "pow_digest": null, "prompt_sha": null}});
-                    match tnet_core::keys::vr_sig_sign(&miner_sk, &tnet_core::keys::VrSignFields {
+                    // additive vouch answers ride a rejection verdict too (a
+                    // legacy request keeps its byte-identical answer shape)
+                    if !extra_seeds.is_empty() {
+                        r["vr"]["extra"] = serde_json::Value::Array(extra_json.clone());
+                    }
+                    // Same height-keyed version choice as the PASS face: a
+                    // lying rejection at/after the pin binds the recompute
+                    // duration too (attributable either way).
+                    let vduration_ms = t0v.elapsed().as_millis() as u64;
+                    attach_duration_face(v2_signed, &mut r, vduration_ms);
+                    match vr_sig_sign_for_height(&miner_sk, &tnet_core::keys::VrSignFields {
                         seed: &vseed, nonce: vnonce, height: vheight, miner: &vminer,
                         ok: false, toks: &[], logits_digest_hex: "", pow_digest_hex: "", prompt_sha_hex: "",
-                    }) {
+                        extra: &extra_pairs,
+                    }, vheight, vduration_ms) {
                         Ok(sig) => {
                             r["vr"]["pk"] = serde_json::Value::String(hexs(&miner_pk_bytes));
                             r["vr"]["sig"] = serde_json::Value::String(hexs(&sig));
@@ -1467,10 +1663,11 @@
                 }
             };
             println!(
-                "M8NET verify seed={}.. h={vheight} → {} ({:.1}s)",
+                "M8NET verify seed={}.. h={vheight} → {} ({:.1}s, cache_hits={cache_hits}/{})",
                 &hexs(&vseed)[..16],
                 if resp["vr"]["ok"].as_bool().unwrap() { "PASS" } else { "FAIL" },
-                t0v.elapsed().as_secs_f64()
+                t0v.elapsed().as_secs_f64(),
+                1 + extra_seeds.len(),
             );
             let _ = back.send(serde_json::to_string(&resp).unwrap() + "\n");
             // liveness inside the drain: a deep verify queue used to hold the
@@ -1731,6 +1928,10 @@
                     .unwrap_or(false);
                 let tip_landed = !ok && tip_hash_is(&node_rpc, &pbh2);
                 if ok || tip_landed {
+                    if ready_hit.as_ref().map(|r| r.height) == Some(ph2) {
+                        println!("M8NET ready hit h={ph2} discarded (the height just landed)");
+                        ready_hit = None;
+                    }
                     println!(
                         "M8NET HIT h={ph2} (pool relay{}) nonce={pnonce2} unit_ms={punit2:.0} hash={}.. toks={ptoks2:?}",
                         if ok { " ack" } else { " tip-reconciled" },
@@ -1761,8 +1962,11 @@
                     // acceptance per height makes the duplicate safe; without
                     // this the block reward was lost permanently.
                     eprintln!("M8NET hit: pool relay lost h={ph2}; one direct-node resubmit of the same face");
-                    let req2 = serde_json::json!({"hit": {"face": pface2,
-                        "verify_rpc": miner_rpc_listen.clone()}});
+                    let req2 = hit_req(
+                        &pface2,
+                        pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) == 0,
+                        &miner_rpc_listen,
+                    );
                     match hit_submit_once(&node_rpc, &req2, 12) {
                         Ok(v) => {
                             let ok2 = v
@@ -1797,9 +2001,27 @@
                                     pending_fwd.push(fwd_h);
                                 }
                             } else {
+                                let err2 = v
+                                    .get("hitr")
+                                    .and_then(|o| o["err"].as_str())
+                                    .unwrap_or("")
+                                    .to_string();
                                 println!(
                                     "M8NET hit rejected h={ph2} (direct resubmit): hitr ok={ok2} hash={bh2s}"
                                 );
+                                // M-b: the face was real, the ordering was
+                                // simply behind — arm the ready slot exactly
+                                // like the node-path rejection above.
+                                if hit_stale_class(&err2) && ready_hit.is_none() {
+                                    println!("M8NET hit h={ph2} face retained for resubmit (ready slot)");
+                                    ready_hit = Some(ReadyHit {
+                                        height: ph2,
+                                        hash_hex: pbh2.clone(),
+                                        nonce: pnonce2,
+                                        unit_ms: punit2,
+                                        face_hex: pface2.clone(),
+                                    });
+                                }
                             }
                         }
                         Err(e) => {
@@ -1810,8 +2032,29 @@
                     }
                 } else {
                     println!("M8NET hit rejected h={ph2} (pool relay): {ack:?}");
+                    // M-b: the relay's height gate was behind the miner (the
+                    // measured "got N+1 want N" flight-window reject) — the
+                    // face is retained and resubmits the moment the tip opens
+                    // its height, instead of being discarded and re-mined
+                    // (30s+ of lead work lost per the pool deep-dive).
+                    let err3 = ack
+                        .as_ref()
+                        .and_then(|a| a.get("err"))
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("");
+                    if hit_stale_class(err3) && ready_hit.is_none() {
+                        println!("M8NET hit h={ph2} face retained for resubmit (ready slot)");
+                        ready_hit = Some(ReadyHit {
+                            height: ph2,
+                            hash_hex: pbh2.clone(),
+                            nonce: pnonce2,
+                            unit_ms: punit2,
+                            face_hex: pface2.clone(),
+                        });
+                    }
                 }
                 tip = None; // force a tip refresh
+                tpl_cache_force_refresh(&mut tpl_cache);
             }
         }
         // (a3) pool spotchecks (S2-b §3): the same GPU idle window, the same
@@ -1849,19 +2092,8 @@
             let answer = (|| -> Result<String, String> {
                 let prompt = pow2_pcg64::prompt_from_seed(&seed_a, 151936, 384);
                 let dr = draws_bytes(&seed_a, 4, dom_draws);
-                let (toks, ld) = forward_unit(&seed_a, &dr, prompt)?;
-                let tag = format!("vidi/mainnet/v0/pow/v1|{ld}"); // [domain-string substitution note]
-                let pd = {
-                    let mut hh = Sha256::new();
-                    hh.update(b"vidi/mainnet/v0/fx/v1|"); // [domain-string substitution note]
-                    hh.update(tag.as_bytes());
-                    hh.update(b"|int64|(4,)|");
-                    for t in &toks {
-                        hh.update(t.to_le_bytes());
-                    }
-                    hh.update(b";");
-                    hexs(&hh.finalize())
-                };
+                let (toks, ld, pd, _cached) =
+                    forward_unit_cached(&seed_a, &dr, prompt, None)?;
                 let toks_json = serde_json::to_string(&toks).unwrap_or_else(|_| "[]".into());
                 let pre = spotcheck_preimage(&sc_id, &seed_hex, sc_nonce, sc_height, &toks_json, &ld);
                 let sig = tnet_core::keys::sign(&miner_sk, &pre).map_err(|e| format!("sig: {e}"))?;
@@ -1914,8 +2146,10 @@
         // immediate in-place retry absorbs the single-RTO shape (its
         // retransmission already burned the second), and the budgets
         // widen above the measured p99.
-        let poll_once = || {
-            let mut line = String::new();
+        let mut poll_once = || {
+            // declared before the macro (macro_rules! binds local identifiers
+            // at the definition site's scope); filled by the roundtrip below
+            let line;
             macro_rules! poll_step {
                 ($step:expr, $opt:expr) => {
                     match $opt {
@@ -1927,19 +2161,23 @@
                     }
                 };
             }
-            // bound the connect — an OS-default SYN timeout (up to ~2min
-            // on Linux) would hold the loop past the stop-file probe in the
-            // unreachable branch below and stall the control plane exactly when
-            // the node is restarting (2026-11-30 stall family). Resolution
-            // failure shares the silent node-down semantics.
-            let Ok(mut link) = dial_node(&node_rpc, Some(std::time::Duration::from_secs(5)))
-            else {
-                return None; // node down/loading: the normal case, silent
+            // The reused link (doc-89 §3.2) skips the dial entirely while it
+            // lives; a cold dial stays bounded to the shared 3s in-loop
+            // connect budget (an OS-default SYN timeout would hold the loop
+            // past the stop-file probe exactly when the node is restarting —
+            // the 2026-11-30 stall family). Transport failure keeps the
+            // silent node-down semantics (the slot resets inside
+            // node_roundtrip and the retry below dials fresh).
+            let raw = match node_roundtrip(
+                &node_rpc,
+                &mut node_link,
+                "{\"tip\":null}",
+                std::time::Duration::from_secs(8),
+            ) {
+                Ok(s) => s,
+                Err(_) => return None, // node down/loading: the normal case, silent
             };
-            poll_step!("set_read_timeout", link.set_read_timeout(Some(std::time::Duration::from_secs(8))).ok());
-            poll_step!("send", link.write_all(b"{\"tip\":null}\n").ok());
-            let mut r = std::io::BufReader::new(link);
-            poll_step!("read", read_line_capped(&mut r, &mut line).ok());
+            line = raw;
             let v: serde_json::Value = poll_step!("json", serde_json::from_str(line.trim()).ok());
             let t = poll_step!("tip key", v.get("tip"));
             let height = poll_step!("height u64", t["height"].as_u64());
@@ -1975,6 +2213,58 @@
         }
         let (tip_h, prev_hex) = tip.clone().unwrap();
         let h = tip_h + 1; // TIP returns the chain-top height; height to mine = +1
+        // M-b ready-hit service: a retained face whose height just OPENED
+        // resubmits FIRST — the forward work is already done, and the
+        // ordering's single-acceptance-per-height makes the resubmit safe;
+        // a retained face the tip has already passed is dead and dropped.
+        // The slot never overlaps an in-flight hit (the promotion guard).
+        if let Some(r) = ready_hit.clone() {
+            if r.height < h {
+                println!("M8NET ready hit h={} dropped (tip passed it)", r.height);
+                ready_hit = None;
+            } else if r.height == h
+                && pending_hit.is_none()
+                && pending_hit_pool.is_none()
+            {
+                println!("M8NET ready hit h={} resubmitting (height opened)", r.height);
+                let advertise =
+                    pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) == 0;
+                let mut dispatched = false;
+                if let Some(pl) = &pool {
+                    let hit_line = hit_req(&r.face_hex, advertise, &miner_rpc_listen)
+                        .to_string();
+                    if pool_write_line(pl, &hit_line) {
+                        pending_hit_pool = Some((
+                            r.height,
+                            r.hash_hex.clone(),
+                            r.nonce,
+                            r.unit_ms,
+                            Vec::new(),
+                            r.face_hex.clone(),
+                            std::time::Instant::now(),
+                        ));
+                        dispatched = true;
+                    }
+                }
+                if !dispatched {
+                    let req = hit_req(&r.face_hex, advertise, &miner_rpc_listen);
+                    let rx = spawn_hit_submit(&node_rpc, req);
+                    pending_hit = Some((
+                        r.height,
+                        r.hash_hex.clone(),
+                        r.nonce,
+                        r.unit_ms,
+                        Vec::new(),
+                        r.face_hex,
+                        rx,
+                    ));
+                }
+                ready_hit = None;
+                tip = None; // force a tip refresh
+                tpl_cache_force_refresh(&mut tpl_cache);
+                continue;
+            }
+        }
         // C4 partial reconciliation (chain-authoritative): entries beyond the
         // chain tip cannot be real — trim once, on the first tip we see
         {
@@ -2100,6 +2390,7 @@
                             pool = Some(l);
                             ping_gate.reset(); // fresh session, fresh probe cycle
                             tip = None; // the hello named a pool-side tip; refresh ours
+                            tpl_cache_force_refresh(&mut tpl_cache);
                         }
                         Err(e) => {
                             pool_fail_streak += 1;
@@ -2114,14 +2405,17 @@
                 }
             }
         }
-        if pending_hit.is_some() || pending_hit_pool.is_some() {
-            // a hit is in flight: the loop top serves verify jobs and consumes
-            // the answer — mining another unit for this height would be wasted.
-            // The pool session face above already ran this pass, so a dead
-            // pool revives the session even while this drain holds the loop.
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            continue;
-        }
+        // M-a (batch mining): the hit-in-flight PARK is gone. Mining another
+        // unit while the acceptance is pending is exactly the throughput the
+        // pool deep-dive measured as lost ("2 units/67s" against winners
+        // producing a new hit within 2s): the loop now keeps refreshing the
+        // tip and mining through the acceptance window, a same-height hit
+        // lands in the M-b ready slot (submitted only if the primary is
+        // refused), and a next-height hit rides the normal path. The
+        // single-in-flight invariant is untouched — at most one primary hit
+        // plus the ready slot — and the verdict-priority faces above (the
+        // (a) drain and the yields gate at the template fetch) already
+        // bound every GPU unit between committee jobs.
         // Ack-timeout sweep: the pool answers a forward report inline on the
         // same socket, so an ack that never lands means the FIFO desynced
         // (a stale reply drained after a reconnect shifts every match by
@@ -2449,105 +2743,290 @@
         // queue cap (16) — a hostile verify flood cannot pin the miner
         // forever, and the node's own judgment cadence is per accepted
         // block.
+        // work-bound vouch producer tick — runs BEFORE the verify-only gate
+        // so a verdict-only card still vouches (after 3400 its staking
+        // income depends on exactly this). Verdict jobs always go first: the
+        // grind breaks out whenever the committee queue is non-empty and
+        // resumes on a later tick.
+        if !vouch_disabled && vouch_last_poll.elapsed() >= std::time::Duration::from_secs(3) {
+            vouch_last_poll = std::time::Instant::now();
+            let tip_req = serde_json::json!({"tip": {}});
+            let got_tip: Result<(u64, [u8; 32]), String> = (|| {
+                // reused link (doc-89 §3.2): this tick face fires every 3s,
+                // so a fresh dial here used to add a full handshake per tick
+                let raw = node_roundtrip(
+                    &node_rpc,
+                    &mut node_link,
+                    &format!("{tip_req}"),
+                    std::time::Duration::from_secs(5),
+                )?;
+                let v: serde_json::Value = serde_json::from_str(raw.trim())
+                    .map_err(|e| format!("decode: {e} (raw={raw:?})"))?;
+                let t = v.get("tip").ok_or("missing tip key")?;
+                let th = t["height"].as_u64().ok_or("tip height")?;
+                let hs = t["hash"].as_str().ok_or("tip hash")?;
+                let hb = tnet_core::tx::hex_to_bytes(hs).map_err(|e| format!("tip hash hex: {e}"))?;
+                let arr: [u8; 32] = hb.try_into().map_err(|_| "tip hash length".to_string())?;
+                Ok((th, arr))
+            })();
+            if let Ok((tip_h, tip_hash)) = got_tip {
+                match vouch_producer_lane(tip_h + 1) {
+                    // shipped gates (both None): fully inert — no grind, no
+                    // submit, no probe; even TN_VOUCH_DISABLE is redundant
+                    // while the gates are shut (pinned by the lane test)
+                    VouchLane::Inert => {}
+                    VouchLane::LegacyPerTip => {
+                        if !vouched_tips.contains(&hexs(&tip_hash))
+                        {
+                            let signer = miner_addr;
+                            let (claim, next_nonce) = grind_vouch_work(
+                                &tip_hash,
+                                &signer,
+                                vouch_grind_nonce,
+                                dom_draws,
+                                stop_file_set,
+                                || pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) > 0,
+                                |s, dr, p| {
+                                    forward_unit_cached(s, dr, p, None)
+                                        .map(|(toks, ld, _, _)| (toks, ld))
+                                },
+                                wedge_beat,
+                            );
+                            vouch_grind_nonce = next_nonce;
+                            if let Some((nonce_bytes, ldb)) = claim {
+                                vouch_grind_nonce += 1;
+                                let mut v = tnet_core::v03::VouchV03 {
+                                    signer,
+                                    block_hash: tip_hash,
+                                    work_nonce: nonce_bytes,
+                                    work_logits: ldb,
+                                    sig: Vec::new(),
+                                };
+                                let built = tnet_core::v03::sign_vouch(&miner_sk, &miner_pk_bytes, &mut v)
+                                    .and_then(|_| tnet_core::v03::encode_vouch_v03(&v));
+                                match built {
+                                    Ok(face) => {
+                                        let req = serde_json::json!({"vouch": {"face": hexs(&face)}});
+                                        let sent: Result<String, String> = (|| {
+                                            let mut link =
+                                                dial_node(&node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+                                            link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                                                .map_err(|e| format!("set_read_timeout: {e}"))?;
+                                            link.write_all(format!("{req}\n").as_bytes())
+                                                .map_err(|e| format!("send: {e}"))?;
+                                            let mut r = std::io::BufReader::new(link);
+                                            let mut line = String::new();
+                                            read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
+                                            Ok(line.trim().to_string())
+                                        })();
+                                        match sent {
+                                            Ok(ans) if vouch_submit_accepted(&ans) => {
+                                                println!("M8NET vouch h={tip_h} submitted: {ans}");
+                                                // only an ACCEPTED submit marks the tip: an
+                                                // interrupted grind (verdict contention /
+                                                // STOP), a failed submit, or a node refusal
+                                                // must retry on the next tick, resuming from
+                                                // the monotonic grind nonce
+                                                if vouched_tips.len() > 1024 {
+                                                    vouched_tips.clear();
+                                                }
+                                                vouched_tips.insert(hexs(&tip_hash));
+                                            }
+                                            Ok(ans) => println!("M8NET vouch h={tip_h} refused: {ans}"),
+                                            Err(e) => eprintln!("M8NET vouch h={tip_h} submit: {e}"),
+                                        }
+                                    }
+                                    Err(e) => eprintln!("M8NET vouch build: {e}"),
+                                }
+                            }
+                        }
+                    }
+                    VouchLane::BatchPipeline => {
+                        // B5 window-batched producer (S3): one tick = advance
+                        // (expiry / reorg probe / re-assert / ground promotion /
+                        // grind abort / re-point) + one 2-forward grind slice.
+                        // Verdict jobs always outrank the slice — the slice's
+                        // per-iteration committee-busy probe breaks to the drain
+                        // within one forward, so the tick can never starve the
+                        // committee. The claim anchors to the tip AT GRIND
+                        // START and the slice reuses that anchor across ticks
+                        // (re-taking the tip mid-attempt would change the grind
+                        // target and waste every forward already spent).
+                        let submit = |face_hex: &str| -> VouchSubmitOutcome {
+                            let req = serde_json::json!({"vouch": {"face": face_hex}});
+                            (|| -> Result<String, String> {
+                                let mut link = dial_node(&node_rpc, None)
+                                    .map_err(|e| format!("connect: {e}"))?;
+                                link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                                    .map_err(|e| format!("set_read_timeout: {e}"))?;
+                                link.write_all(format!("{req}\n").as_bytes())
+                                    .map_err(|e| format!("send: {e}"))?;
+                                let mut r = std::io::BufReader::new(link);
+                                let mut line = String::new();
+                                read_line_capped(&mut r, &mut line)
+                                    .map_err(|e| format!("read: {e}"))?;
+                                Ok(line.trim().to_string())
+                            })()
+                            .map(|ans| {
+                                if vouch_submit_accepted(&ans) {
+                                    VouchSubmitOutcome::Accepted
+                                } else {
+                                    VouchSubmitOutcome::Refused
+                                }
+                            })
+                            .unwrap_or(VouchSubmitOutcome::Transport)
+                        };
+                        let anchor_alive = |hash_hex: &str| -> Result<bool, ()> {
+                            let req = serde_json::json!({"block": {"hash": hash_hex}});
+                            let ans = (|| -> Result<String, String> {
+                                let mut link = dial_node(&node_rpc, None)
+                                    .map_err(|e| format!("connect: {e}"))?;
+                                link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                                    .map_err(|e| format!("set_read_timeout: {e}"))?;
+                                link.write_all(format!("{req}\n").as_bytes())
+                                    .map_err(|e| format!("send: {e}"))?;
+                                let mut r = std::io::BufReader::new(link);
+                                let mut line = String::new();
+                                read_line_capped(&mut r, &mut line)
+                                    .map_err(|e| format!("read: {e}"))?;
+                                Ok(line.trim().to_string())
+                            })()
+                            .map_err(|_| ())?;
+                            let v: serde_json::Value =
+                                serde_json::from_str(&ans).map_err(|_| ())?;
+                            // the typed face: an unknown hash is a definitive
+                            // orphan answer; any other err (or a transport
+                            // failure above) is NOT evidence — the claim stays
+                            if let Some(err) = v.get("err").and_then(|e| e.as_str()) {
+                                if err.starts_with("unknown block hash") {
+                                    Ok(false)
+                                } else {
+                                    Err(())
+                                }
+                            } else {
+                                Ok(true)
+                            }
+                        };
+                        let grind = |anchor: &[u8; 32],
+                                         start_nonce: u128,
+                                         bits: usize,
+                                         max_forwards: u32|
+                         -> (Option<VouchClaim>, u128) {
+                            grind_vouch_work_sliced(
+                                anchor,
+                                &miner_addr,
+                                start_nonce,
+                                dom_draws,
+                                stop_file_set,
+                                || {
+                                    pending_verify_jobs
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                        > 0
+                                },
+                                |s, dr, p| {
+                                    forward_unit_cached(s, dr, p, None)
+                                        .map(|(toks, ld, _, _)| (toks, ld))
+                                },
+                                wedge_beat,
+                                max_forwards,
+                                bits,
+                            )
+                        };
+                        let sign_encode = |claim: VouchClaim,
+                                           anchor: [u8; 32]|
+                         -> Result<String, String> {
+                            let (nonce_bytes, ldb) = claim;
+                            let mut v = tnet_core::v03::VouchV03 {
+                                signer: miner_addr,
+                                block_hash: anchor,
+                                work_nonce: nonce_bytes,
+                                work_logits: ldb,
+                                sig: Vec::new(),
+                            };
+                            tnet_core::v03::sign_vouch(&miner_sk, &miner_pk_bytes, &mut v)
+                                .and_then(|_| tnet_core::v03::encode_vouch_v03(&v))
+                                .map(|f| hexs(&f))
+                        };
+                        producer.tick(
+                            tip_h,
+                            tip_hash,
+                            vouch_slice_forwards,
+                            grind,
+                            submit,
+                            anchor_alive,
+                            sign_encode,
+                        );
+                    }
+                }
+            }
+        }
+        // verify-only gate: placed AFTER the verdict drain — the loop keeps
+        // draining verdicts (the committee's GPU work), stamping the
+        // heartbeat and honoring STOP; only the block-lottery round below is
+        // skipped. Gating before the drain was the 2026-12-18 freeze.
+        if verify_only {
+            // Wake immediately when a verify job arrives instead of sleeping
+            // blindly for 15s (saving 0-15s, avg 7.5s per block verification),
+            // while still stamping wedge_beat(), polling STOP every 500ms, and
+            // letting the outer loop tick VouchProducer at its normal 3s cadence.
+            let wait_started = std::time::Instant::now();
+            while wait_started.elapsed() < VERIFY_ONLY_IDLE_CYCLE {
+                wedge_beat();
+                if stop_file_set() {
+                    eprintln!("M8NET STOP sentinel seen (verify-only); exiting");
+                    std::process::exit(0);
+                }
+                if prefetched_verify_job.is_some() {
+                    break;
+                }
+                if let Some(job) = verify_only_wait_job(&job_rx, VERIFY_ONLY_POLL_INTERVAL) {
+                    prefetched_verify_job = Some(job);
+                    break;
+                }
+            }
+            continue;
+        }
         if pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) > 0 {
             continue;
         }
         let tpl_req = serde_json::json!({"template": {"miner": hexs(&miner_addr),
             "seals": tpl_seals}});
-        let got_tpl: Result<TemplateOffer, String> = (|| {
-            let mut link =
-                dial_node(&node_rpc, None).map_err(|e| format!("connect: {e}"))?;
-            link.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                .map_err(|e| format!("set_read_timeout: {e}"))?;
-            link.write_all(format!("{tpl_req}\n").as_bytes())
-                .map_err(|e| format!("send: {e}"))?;
-            let mut r = std::io::BufReader::new(link);
-            let mut line = String::new();
-            read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
-            let v: serde_json::Value =
-                serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e} (raw={line:?})"))?;
-            if let Some(err) = v.get("err").and_then(|e| e.as_str()) {
-                // node-origin errors are prefixed so downstream classification
-                // can tell a node refusal from a LOCAL template-parse error —
-                // both used to collide on the bare substring "seal", and a
-                // parse failure then mutated the seal memory (dropping real
-                // escrow) with no chain disagreement anywhere
-                return Err(format!("{NODE_ERR}{err}"));
-            }
-            let t = v.get("template").ok_or("missing template key")?;
-            let height = t["height"].as_u64().ok_or("template height")?;
-            let prev = t["prev"].as_str().ok_or("template prev")?.to_string();
-            let bits = u8::try_from(t["bits"].as_u64().ok_or("template bits")?)
-                .map_err(|e| format!("bits: {e}"))?;
-            // S2-a pin 1 (bits three-site fix): impossible difficulty is node
-            // confusion, not a slow day — refuse the template for the round
-            // (the fail-closed fallback below owns the loud pause). The
-            // domain is [1, BITS_MAX], deliberately NOT ">= START_BITS": the
-            // retarget legitimately walks below the genesis 4 (v1 clamps at
-            // BITS_MIN=2, v2 at 1 — bits_for_height), and mining at
-            // retargeted-low bits is the chain working as designed.
-            if bits == 0 || bits as u32 > tnet_core::BITS_MAX {
-                return Err(format!(
-                    "template bits {bits} outside the protocol domain [1, {}]",
-                    tnet_core::BITS_MAX
-                ));
-            }
-            let sr = match t["state_root"].as_str() {
-                Some(x) if !x.is_empty() => {
-                    let b = tnet_core::tx::hex_to_bytes(x).map_err(|e| format!("state_root hex: {e}"))?;
-                    Some(<[u8; 32]>::try_from(b).map_err(|_| "state_root not 32B")?)
-                }
-                _ => None,
+        // doc-89 §3.1: serve the draft from the cache while the key holds —
+        // same height, same tip hash, same requested seals means the node
+        // would fold the same chain face into a fresh template (later mempool
+        // or vouch-echo drift only ADDS to a newer draft; a block carrying
+        // the cached older sets still validates against its own state root
+        // at acceptance), so the ~96KB roundtrip is skipped instead of
+        // re-paid every unit.
+        let cache_key = tpl_cache_key(h, &prev_hex, &tpl_seals);
+        let got_tpl: Result<TemplateOffer, String> =
+            if tpl_cache_matches(&tpl_cache, &cache_key) {
+                let cached = tpl_cache.as_ref().expect("cache match checked");
+                println!(
+                    "M8NET tpl cache hit h={h} (age {}s)",
+                    cached.fetched_at.elapsed().as_secs()
+                );
+                Ok(cached.offer.clone())
+            } else {
+                let fetched: Result<TemplateOffer, String> = (|| {
+                    let raw = node_roundtrip(
+                        &node_rpc,
+                        &mut node_link,
+                        &format!("{tpl_req}"),
+                        std::time::Duration::from_secs(10),
+                    )?;
+                    let v: serde_json::Value = serde_json::from_str(raw.trim())
+                        .map_err(|e| format!("decode: {e} (raw={raw:?})"))?;
+                    parse_template_offer(&v, &hexs(&miner_addr))
+                })();
+                // success arms the key; ANY failure (transport, decode, or
+                // the node's own NODE_ERR face) drops the cache — a stale
+                // cache must never outlive the error that says the world
+                // moved (the reused link already reset its slot on transport
+                // error; the cache travels with it here)
+                tpl_cache_apply_fetch(&mut tpl_cache, cache_key, &fetched);
+                fetched
             };
-            let mut txs = Vec::new();
-            for x in t["txs"].as_array().ok_or("missing template txs")? {
-                let b = tnet_core::tx::hex_to_bytes(x.as_str().ok_or("tx hex")?)
-                    .map_err(|e| format!("tx hex: {e}"))?;
-                txs.push(tnet_core::v03::decode_tx_v03(&b)?);
-            }
-            // seals_echo: the wire hex of the seals that entered the state
-            // root — the block must carry exactly these, byte for byte
-            let mut seals = Vec::new();
-            let mut seals_hex = Vec::new();
-            for x in t["seals_echo"].as_array().ok_or("missing seals_echo")? {
-                let hex = x.as_str().ok_or("seals_echo entry")?.to_string();
-                let b = tnet_core::tx::hex_to_bytes(&hex).map_err(|e| format!("seal hex: {e}"))?;
-                let dec = tnet_core::v03::decode_seal_v03(&b)?;
-                // template-fidelity, typed: the echo must re-encode
-                // byte-for-byte to what the node used for the state root
-                // (this check used to live behind loop-side asserts that
-                // panicked on encoder skew — a crash-restart loop instead
-                // of a typed round skip)
-                let re = tnet_core::v03::encode_seal_v03(&dec)
-                    .map_err(|e| format!("seal re-encode: {e}"))?;
-                if hexs(&re) != hex {
-                    return Err(
-                        "seal echo does not re-encode byte-identically (encoder skew)".into(),
-                    );
-                }
-                seals.push(dec);
-                seals_hex.push(hex);
-            }
-            // vouches_echo: the verified vouches riding this
-            // draft — see vouches_of_template (DEFAULT EMPTY: a pre-vouch
-            // template carries no field, byte-compatible both ways)
-            let (vouches, vouches_hex) = vouches_of_template(t)?;
-            // the escrow leaf is keyed by (address, height): a root computed
-            // for another miner can never match ours — assert the echo
-            if t["miner"].as_str().ok_or("template miner")? != hexs(&miner_addr) {
-                return Err("template miner is not us".into());
-            }
-            // the fee face: the schedule demand and the
-            // fee_burned claim for THIS tx set, priced under the same lock.
-            // Options: absent on pre-fee-face nodes (the poll fallback
-            // covers those).
-            let tf_base = t["base_fee"].as_u64();
-            let tf_burned = t["fee_burned"].as_u64();
-            Ok((
-                height, prev, bits, sr, txs, seals, seals_hex, vouches, vouches_hex, tf_base,
-                tf_burned,
-            ))
-        })();
         let got_tpl = match got_tpl {
             Ok(t) => Some(t),
             // a seal refusal FROM THE NODE means the node's block_root
@@ -2685,6 +3164,7 @@
                             );
                             std::thread::sleep(std::time::Duration::from_secs(2));
                             tip = None; // force a refresh; the chain may have moved
+                            tpl_cache_force_refresh(&mut tpl_cache);
                             continue;
                         }
                     },
@@ -2697,6 +3177,7 @@
                         eprintln!("M8NET template prev hash malformed ({e}); skipping this round");
                         std::thread::sleep(std::time::Duration::from_secs(2));
                         tip = None; // force a refresh
+                        tpl_cache_force_refresh(&mut tpl_cache);
                         continue;
                     }
                 };
@@ -2738,6 +3219,7 @@
                     }
                     std::thread::sleep(std::time::Duration::from_secs(30));
                     tip = None; // force a refresh; the chain may have moved past it
+                    tpl_cache_force_refresh(&mut tpl_cache);
                     continue;
                 }
                 // the interim path has no template face, so
@@ -2751,6 +3233,7 @@
                         );
                         std::thread::sleep(std::time::Duration::from_secs(2));
                         tip = None; // force a refresh; the chain may have moved
+                        tpl_cache_force_refresh(&mut tpl_cache);
                         continue;
                     }
                 };
@@ -2827,6 +3310,7 @@
                         eprintln!("M8NET interim prev hash malformed ({e}); skipping this round");
                         std::thread::sleep(std::time::Duration::from_secs(2));
                         tip = None;
+                        tpl_cache_force_refresh(&mut tpl_cache);
                         continue;
                     }
                 };
@@ -2856,6 +3340,8 @@
                 txs: body_txs,
                 seals: body_seals,
                 vouches: body_vouches,
+                service_vouches: Vec::new(),
+                seal_votes: Vec::new(),
             },
         )
         .expect("assemble v0.3 block skeleton");
@@ -2886,11 +3372,11 @@
         // the busy flag tells the pool reader to answer spotchecks inline
         // (busy — counted, never punished) while this unit owns the GPU
         gpu_busy.store(true, std::sync::atomic::Ordering::Relaxed);
-        let fwd = forward_unit(&seed, &dr, prompt);
+        let fwd = forward_unit_cached(&seed, &dr, prompt, None);
         gpu_busy.store(false, std::sync::atomic::Ordering::Relaxed);
         let unit_ms = u_t0.elapsed().as_secs_f64() * 1e3;
         n_win += 1;
-        let (toks, logits_digest) = match fwd {
+        let (toks, logits_digest, pd_hex, _cached) = match fwd {
             Ok(v) => v,
             Err(e) => {
                 println!("M8NET forward failed: {e}");
@@ -2905,22 +3391,6 @@
                     .expect("logits_digest carries 64 hex chars");
             }
             a
-        };
-        // pow_digest (fx face; the same domains the node's cheap layer recomputes)
-        let pd_hex: String = {
-            let mut hh = Sha256::new();
-            hh.update(b"vidi/mainnet/v0/fx/v1|"); // [domain-string substitution note] same fx face as forward_unit
-            hh.update(format!("vidi/mainnet/v0/pow/v1|{logits_digest}").as_bytes());
-            hh.update(b"|");
-            hh.update(b"int64");
-            hh.update(b"|");
-            hh.update(b"(4,)");
-            hh.update(b"|");
-            for t in &toks {
-                hh.update(t.to_le_bytes());
-            }
-            hh.update(b";");
-            hh.finalize().iter().map(|b| format!("{b:02x}")).collect()
         };
         let pd_bytes: [u8; 32] = {
             let mut a = [0u8; 32];
@@ -3008,6 +3478,33 @@
         };
         let my_hash = tnet_core::v03::block_hash_v03(&block).expect("local header hash");
         let bh = hexs(&my_hash);
+        // M-a (batch mining): with a hit already in flight, this face is the
+        // same-height reserve — it goes to the M-b ready slot instead of the
+        // wire, and submits the moment the primary is refused. The lottery
+        // itself keeps mining through the acceptance window (the park is
+        // gone below), so this is the natural second hit of the height.
+        if pending_hit.is_some() || pending_hit_pool.is_some() {
+            if let Some(old) = &ready_hit {
+                println!(
+                    "M8NET ready hit h={} discarded (a newer face takes the slot)",
+                    old.height
+                );
+            }
+            println!(
+                "M8NET hit h={h} held as the ready reserve (a hit for this height is already in flight)"
+            );
+            ready_hit = Some(ReadyHit {
+                height: h,
+                hash_hex: bh.clone(),
+                nonce: nonce.wrapping_sub(1),
+                unit_ms,
+                face_hex: hexs(&face),
+            });
+            tip = None; // force a tip refresh
+            tpl_cache_force_refresh(&mut tpl_cache);
+            nonce = nonce.wrapping_add(1);
+            continue;
+        }
         // S2-b §2 (wire contract): pool mode relays the hit THROUGH the pool —
         // route_hit forwards it (with the L2 delegation advertisement) to the
         // node and opens the settlement obligation keyed by the block's
@@ -3016,10 +3513,15 @@
         // direct-node submit below (degradation face — the block must not be
         // lost on a pool hiccup).
         if let Some(pl) = &pool {
-            let hit_line = serde_json::json!({"hit": {"face": hexs(&face), "verify_rpc": miner_rpc_listen.clone()}})
-                .to_string();
+            let hit_line = hit_req(
+                &hexs(&face),
+                pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) == 0,
+                &miner_rpc_listen,
+            )
+            .to_string();
             if pool_write_line(pl, &hit_line) {
                 tip = None; // force a tip refresh
+                tpl_cache_force_refresh(&mut tpl_cache);
                 nonce = nonce.wrapping_add(1);
                 pending_hit_pool = Some((
                     h,
@@ -3043,67 +3545,66 @@
         // ordering recomputes THIS block on the hitting miner (same backend
         // that produced the hit) instead of its configured fallback verifier.
         // Old orderings ignore the extra field — wire compatible both ways.
-        let req = serde_json::json!({"hit": {"face": hexs(&face), "verify_rpc": miner_rpc_listen.clone()}});
-        let (hit_tx, hit_rx) = std::sync::mpsc::channel::<Result<serde_json::Value, String>>();
-        {
-            let node_rpc = node_rpc.clone();
-            std::thread::spawn(move || {
-                // V2-1/V2-2 (2026-11-18): the ordering may stream {"hitp":...}
-                // progress lines while its GPU verify delegation runs. Read a
-                // LINE LOOP with a quiet deadline (TN_HIT_REPLY_QUIET_S,
-                // default 12): progress re-arms the deadline, the hitr answer
-                // returns. TRUE silence (ordering dead / wedged pre-heartbeat)
-                // triggers SAFE RESUBMIT of the SAME face: same height+bytes
-                // means the ordering's acceptance is single per height — a
-                // duplicate can never double-enter; a stale-class reject is
-                // reconciled at the loop top against the chain tip. Attempts
-                // capped (TN_HIT_SUBMIT_ATTEMPTS, 1..=5, default 3; backoff
-                // 2/4/8s).
-                let answer = (|| -> Result<serde_json::Value, String> {
-                    let attempts: u32 = std::env::var("TN_HIT_SUBMIT_ATTEMPTS")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(3)
-                        .clamp(1, 5);
-                    let quiet: u64 = std::env::var("TN_HIT_REPLY_QUIET_S")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        // 0 → set_read_timeout(ZERO) is Err(InvalidInput) in
-                        // std, which failed EVERY attempt before the request
-                        // was even written; huge values parked the hit (and
-                        // mining) for that long. Sane window: 1..=600s.
-                        .unwrap_or(12)
-                        .clamp(1, 600);
-                    let mut last_err = String::new();
-                    for attempt in 1..=attempts {
-                        if attempt > 1 {
-                            let backoff = 2u64.saturating_pow(attempt - 1).min(8);
-                            eprintln!(
-                                "M8NET hit: quiet reply — resubmit attempt {attempt}/{attempts} (same face, nonce unchanged) after {backoff}s"
-                            );
-                            std::thread::sleep(std::time::Duration::from_secs(backoff));
-                        }
-                        match hit_submit_once(&node_rpc, &req, quiet) {
-                            Ok(v) => return Ok(v),
-                            Err(e) => last_err = e,
-                        }
-                    }
-                    Err(last_err)
-                })();
-                let _ = hit_tx.send(answer);
-            });
-        }
+        // N1: the advertisement yields to a busy verify queue (hit_req).
+        let req = hit_req(
+            &hexs(&face),
+            pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) == 0,
+            &miner_rpc_listen,
+        );
+        let hit_rx = spawn_hit_submit(&node_rpc, req);
         // the answer is consumed at the loop top while verify jobs keep being
         // served; the block is already submitted, so nothing may be mined for
         // this height again
         tip = None; // force a tip refresh
+        tpl_cache_force_refresh(&mut tpl_cache);
         nonce = nonce.wrapping_add(1);
-        pending_hit = Some((h, bh, nonce - 1, unit_ms, toks.clone(), hit_rx));
+        pending_hit = Some((h, bh, nonce - 1, unit_ms, toks.clone(), hexs(&face), hit_rx));
         continue;
     }
 }
 
 // ---- network-loop helpers (new; not part of the cloned segment)
+/// The stale rejection class: the face was REAL work but the ordering/pool
+/// was not on this height yet (or already moved past it) — the M-b ready
+/// slot retains such a face for resubmit, never a typed non-stale refusal.
+/// Sign a verify verdict at the right signature VERSION for the request
+/// height: below the verify-committee pin the shipped v1 call runs
+/// byte-identical; at/after the pin the v2 preimage ([0x02]-prefixed v1
+/// field sequence plus the u64-LE recompute duration) attributes the
+/// wall-clock this leg spent on the verdict. The duration is SIGNATURE
+/// PAYLOAD ONLY — never consensus arithmetic (the recompute itself stays
+/// bit-exact int8 on every path).
+fn vr_sig_sign_for_height(
+    sk: &[u8],
+    f: &tnet_core::keys::VrSignFields,
+    height: u64,
+    duration_ms: u64,
+) -> Result<Vec<u8>, String> {
+    if matches!(
+        tnet_core::v03::VERIFY_COMMITTEE_ACTIVATION_HEIGHT,
+        Some(a) if height >= a
+    ) {
+        tnet_core::keys::vr_sig_sign_v2(sk, f, duration_ms)
+    } else {
+        tnet_core::keys::vr_sig_sign(sk, f)
+    }
+}
+
+/// Attach the measured recompute duration to the verdict JSON face — the
+/// v2 face only: a legacy (below-pin) answer keeps its byte-identical
+/// shape with no new key.
+fn attach_duration_face(v2_signed: bool, r: &mut serde_json::Value, duration_ms: u64) {
+    if v2_signed {
+        r["vr"]["duration_ms"] = serde_json::Value::from(duration_ms);
+    }
+}
+
+fn hit_stale_class(err_text: &str) -> bool {
+    ["height mismatch", "chain advanced", "stale"]
+        .iter()
+        .any(|s| err_text.contains(s))
+}
+
 /// The hitr wire-equality gate: `Ok((bh, forwarded_ack))` with the hash to
 /// record — the echoed hash, or the local hash for a hash-less forwarded
 /// ack (a follower answers ok:true with only "forwarded":true, the same
@@ -3125,6 +3626,64 @@ fn hitr_gate(bh_raw: &str, forwarded: bool, pbh: &str) -> Result<(String, bool),
     Ok((bh, forwarded_ack))
 }
 
+/// Forwards started but not yet completed (the in-flight forward count the
+/// wedge watchdog's silence budget scales by). Incremented by every
+/// [`ForwardInFlightGuard`] construction — the guard lives at the top of the
+/// shared `forward_unit` closure, so mining units, verdict legs, seal and
+/// grind forwards all account through one site — and decremented by its
+/// `Drop` on every exit path (early `?`, error arm, panic unwind included).
+/// Serial execution keeps this at 1 during any live forward; only a burst
+/// driver that forgets its per-forward heartbeat stamps lets it grow, and
+/// that is exactly the burst the derived budget must stop the supervisor
+/// from false-killing (the vouch-verdict 1+N window, 34z stake-gate batch).
+static FORWARDS_IN_FLIGHT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// RAII seat for one running forward: construction takes the in-flight
+/// seat, drop releases it. Bind it to a NAMED local (`let _guard = ..`) —
+/// `let _ = ..` would drop immediately and seat nothing. No field, no
+/// constructor arguments: the counter is the process-wide static above.
+struct ForwardInFlightGuard;
+
+impl ForwardInFlightGuard {
+    fn take() -> Self {
+        FORWARDS_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ForwardInFlightGuard {
+    fn drop(&mut self) {
+        // saturating: the counter never underflows even if a future edit
+        // unbalances take/drop — the budget degrades to the base window
+        // (fail toward today's shipped behavior, never toward a wider one)
+        // (fetch_update: kept for the crate MSRV; the newer std renamed it
+        // try_update and deprecates this spelling — allowed here)
+        #[allow(deprecated)]
+        FORWARDS_IN_FLIGHT.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |v| v.checked_sub(1).or(Some(0)),
+        ).ok();
+    }
+}
+
+/// The wedge watchdog's derived silence budget (watchdog repair, design 39
+/// Option C): the shipped `M8NET_WATCHDOG_SECS` window already means "one
+/// heaviest honest unit" (~500s contended recompute under the 660 default),
+/// so the budget for a silence span is that unit bound scaled by the
+/// forwards in flight — with the per-forward heartbeat stamps feeding every
+/// completion, a live span holds in-flight 1 and the budget is byte-identical
+/// to the shipped 660; a burst driver that loses its stamps (the regression
+/// face this repair exists for) lets the budget grow with the real workload
+/// instead of killing healthy committee legs. A wedge still holds exactly
+/// the hung forward's seat (in-flight 1) and trips at the shipped 660s —
+/// detection latency does not move. Derived only from constants that
+/// already exist; no new constant, no wire, no consensus surface.
+fn watchdog_budget_secs(base: u64, in_flight: u64) -> u64 {
+    base.saturating_mul(std::cmp::max(in_flight, 1))
+}
+
 /// STOP-file probe (): one helper so every starvation-prone drain and
 /// wait path probes the SAME file the SAME way. The control plane
 /// (restart-a4/watchdog) signals only through this file; drains that can hold
@@ -3137,6 +3696,2237 @@ fn stop_file_set() -> bool {
         .map(|p| std::fs::metadata(p).is_ok())
         .unwrap_or(false)
 }
+
+/// One completed forward's output: tokens + logits digest hex (the same
+/// (toks, ld) pair every forward path returns).
+type VouchForward = Result<(Vec<i64>, String), String>;
+
+/// A cleared work claim: the nonce the hit ran at + the forward's own
+/// logits digest (both ride the signed vouch face).
+type VouchClaim = ([u8; 32], [u8; 32]);
+
+/// The verdict job's extra forward driver (vouch-work answers): ONE
+/// forward per requested seed, in request order, with the wedge
+/// watchdog fed after EACH forward completes. A vouch-bearing verdict
+/// job runs 1+N full forwards inside one watchdog window — without a
+/// per-extra stamp both committee legs sit silent past
+/// M8NET_WATCHDOG_SECS mid-verdict and the supervisor kills a healthy
+/// miner, so the chain cannot accept vouch-carrying blocks. The beat
+/// is the same stamp the drain boundary uses: a deterministic stamp
+/// per completed forward, no latency guesses. An empty seed list (a
+/// legacy request) runs no forward and stamps nothing.
+/// Cancellable variant of [`extra_forward_answers_with_beats`]: checks
+/// `cancelled` before starting each extra seed (and after each forward).
+/// Returns `None` as soon as cancellation is observed so an orphaned verify
+/// job aborts immediately without running the remaining seeds.
+fn extra_forward_answers_cancellable<T>(
+    seeds: &[[u8; 32]],
+    cancelled: &std::sync::atomic::AtomicBool,
+    mut forward: impl FnMut(&[u8; 32]) -> Option<T>,
+    mut beat: impl FnMut(),
+) -> Option<Vec<T>> {
+    let mut out = Vec::with_capacity(seeds.len());
+    for s in seeds {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let r = forward(s)?;
+        // the forward may hold this job for another full-forward
+        // wall clock: stamp the heartbeat at each completion so a
+        // (1+N)-forward job cannot go silent past the watchdog
+        beat();
+        out.push(r);
+    }
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+fn extra_forward_answers_with_beats<T>(
+    seeds: &[[u8; 32]],
+    mut forward: impl FnMut(&[u8; 32]) -> T,
+    beat: impl FnMut(),
+) -> Vec<T> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    extra_forward_answers_cancellable(seeds, &never, |s| Some(forward(s)), beat)
+        .expect("uncancellable extra_forward_answers_with_beats never cancels")
+}
+
+const VERIFY_CANCELLED_ERR: &str = "verify job cancelled (caller disconnected)";
+const SEED_CACHE_CAP: usize = 256;
+const DEFAULT_VERIFY_JOB_TIMEOUT_SECS: u64 = 590;
+const MIN_VERIFY_JOB_TIMEOUT_SECS: u64 = 10;
+const MAX_VERIFY_JOB_TIMEOUT_SECS: u64 = 10_800;
+const VERIFY_ONLY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+const VERIFY_ONLY_IDLE_CYCLE: std::time::Duration = std::time::Duration::from_secs(3);
+
+struct VerifyJob {
+    seed: [u8; 32],
+    nonce: u64,
+    height: u64,
+    miner: [u8; 33],
+    // activation-gated vouch-work seeds (one per body vouch, hex32 in the
+    // request's "extra_seeds"); empty = legacy request, no extra forwards
+    extra_seeds: Vec<[u8; 32]>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    back: std::sync::mpsc::Sender<String>,
+}
+
+/// RAII guard that marks a verify job cancelled when the TCP handler thread
+/// exits (caller disconnect, timeout, channel close, or panic).
+struct CancelGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Scale the verify-RPC handler timeout by total forward units
+/// (`1 + extra_seed_count`), capped safely and overridable via
+/// `TN_VERIFY_JOB_TIMEOUT_SECS`.
+fn verify_job_timeout_secs(extra_seed_count: usize, env_override: Option<&str>) -> u64 {
+    let base = env_override
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v >= MIN_VERIFY_JOB_TIMEOUT_SECS)
+        .unwrap_or(DEFAULT_VERIFY_JOB_TIMEOUT_SECS);
+    let units = (extra_seed_count as u64).saturating_add(1);
+    base.saturating_mul(units)
+        .min(MAX_VERIFY_JOB_TIMEOUT_SECS.max(base))
+}
+
+/// Wait up to `timeout` for a queued verify job in `TN_VERIFY_ONLY=1` mode.
+/// Wakes immediately when a job arrives instead of sleeping blindly, while
+/// still returning `None` at `timeout` so the main loop stamps `wedge_beat()`,
+/// checks `stop_file_set()`, and ticks `VouchProducer`.
+fn verify_only_wait_job<T>(
+    job_rx: &std::sync::mpsc::Receiver<T>,
+    timeout: std::time::Duration,
+) -> Option<T> {
+    match job_rx.recv_timeout(timeout) {
+        Ok(job) => Some(job),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+    }
+}
+
+/// Compact cached forward result for a 32-byte work seed under the immutable
+/// startup-verified `pack.wq` (~96 B per entry; ~30 KiB total at cap 256).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SeedCacheEntry {
+    toks: Vec<u32>,
+    logits_digest: [u8; 32],
+    pow_digest: [u8; 32],
+}
+
+/// Bounded deterministic LRU cache keyed by 32-byte work seed (ordered LRU at
+/// front, MRU at back).
+struct SeedLruCache {
+    cap: usize,
+    entries: std::collections::VecDeque<([u8; 32], SeedCacheEntry)>,
+}
+
+impl SeedLruCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            entries: std::collections::VecDeque::with_capacity(cap),
+        }
+    }
+
+    fn get(&mut self, seed: &[u8; 32]) -> Option<SeedCacheEntry> {
+        let pos = self.entries.iter().position(|(k, _)| k == seed)?;
+        let item = self.entries.remove(pos)?;
+        let val = item.1.clone();
+        self.entries.push_back(item);
+        Some(val)
+    }
+
+    fn insert(&mut self, seed: [u8; 32], entry: SeedCacheEntry) {
+        if self.cap == 0 {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == seed) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.cap {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((seed, entry));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, seed: &[u8; 32]) -> bool {
+        self.entries.iter().any(|(k, _)| k == seed)
+    }
+}
+
+fn compute_pow_digest_hex(toks: &[i64], logits_digest_hex: &str) -> String {
+    let tag = format!("vidi/mainnet/v0/pow/v1|{logits_digest_hex}"); // [domain-string substitution note]
+    let mut hh = Sha256::new();
+    hh.update(b"vidi/mainnet/v0/fx/v1|"); // [domain-string substitution note]
+    hh.update(tag.as_bytes());
+    hh.update(b"|int64|(4,)|");
+    for t in toks {
+        hh.update(t.to_le_bytes());
+    }
+    hh.update(b";");
+    hexs(&hh.finalize())
+}
+
+fn parse_hex32(hex: &str) -> Option<[u8; 32]> {
+    let b = hexb_v(hex).ok()?;
+    if b.len() != 32 {
+        return None;
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&b);
+    Some(arr)
+}
+
+fn make_seed_cache_entry(
+    toks: &[i64],
+    logits_digest_hex: &str,
+    pow_digest_hex: &str,
+) -> Option<SeedCacheEntry> {
+    let toks_u32: Option<Vec<u32>> = toks.iter().map(|&t| u32::try_from(t).ok()).collect();
+    Some(SeedCacheEntry {
+        toks: toks_u32?,
+        logits_digest: parse_hex32(logits_digest_hex)?,
+        pow_digest: parse_hex32(pow_digest_hex)?,
+    })
+}
+
+type WgslForwardFn = Box<
+    dyn FnMut(
+        &[u8],
+        Vec<i64>,
+        Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(Vec<i64>, String), String>,
+>;
+
+struct WgslConfig<'a> {
+    dir: &'a std::path::Path,
+    index: &'a serde_json::Map<String, serde_json::Value>,
+    lm_wname: &'static str,
+    h_dim: usize,
+    layers: usize,
+    nh: usize,
+    kvh: usize,
+    hd: usize,
+    rep: usize,
+    vocab: usize,
+    inter: usize,
+    qdim: usize,
+    kvdim: usize,
+    max_n: usize,
+    top_k: usize,
+    t_mul: i64,
+    t_shift: i32,
+    act_q: i32,
+    big_q: i32,
+    log2e_v: i64,
+    freqs: &'a [i64],
+    chain: &'a [i64],
+    atan: [i32; 32],
+    pi: i64,
+    two_pi: i64,
+    cgain: i64,
+    log2e: i64,
+    sqrt_hd: f64,
+    b2c_trace: bool,
+}
+
+fn wgsl_bar1_write(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &wgpu::Buffer,
+    offset: u64,
+    chunk: &[u8],
+) {
+    assert!(
+        chunk.len() % 4 == 0 && offset % 4 == 0,
+        "BAR1 staging requires 4-byte alignment (COPY_BUFFER_ALIGNMENT)"
+    );
+    let st = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: chunk.len() as u64,
+        usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let mut mapped = false;
+    for _ in 0..5 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = st.slice(..chunk.len() as u64);
+        s.map_async(wgpu::MapMode::Write, move |r| {
+            tx.send(r).unwrap();
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        if rx.recv().unwrap().is_ok() {
+            s.get_mapped_range_mut()
+                .expect("buffer map")
+                .copy_from_slice(chunk);
+            drop(s.get_mapped_range_mut().expect("buffer map"));
+            st.unmap();
+            mapped = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(mapped, "BAR1 map retries exhausted");
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    enc.copy_buffer_to_buffer(&st, 0, target, offset, chunk.len() as u64);
+    queue.submit(Some(enc.finish()));
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    drop(st);
+}
+
+fn wgsl_storage_buf(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bytes: &[u8],
+    extra: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    let b = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (bytes.len() as u64).max(4),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
+        mapped_at_creation: false,
+    });
+    const CHUNK: usize = 4 * 1024 * 1024;
+    for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
+        wgsl_bar1_write(device, queue, &b, (i * CHUNK) as u64, chunk);
+    }
+    b
+}
+
+fn wgsl_empty_buf(device: &wgpu::Device, size: u64, _extra: wgpu::BufferUsages) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })
+}
+
+fn wgsl_readback_at(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    b: &wgpu::Buffer,
+    src: u64,
+    size: u64,
+) -> Vec<u8> {
+    let mut chunk_size: u64 = 32 * 1024 * 1024;
+    let mut out = Vec::with_capacity(size as usize);
+    let mut off: u64 = 0;
+    while off < size {
+        let mut len = chunk_size.min(size - off);
+        let rb;
+        loop {
+            let cand = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: chunk_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            enc.copy_buffer_to_buffer(b, src + off, &cand, 0, len);
+            queue.submit(Some(enc.finish()));
+            let s = cand.slice(..len);
+            let (t, r) = std::sync::mpsc::channel();
+            s.map_async(wgpu::MapMode::Read, move |res| {
+                t.send(res).unwrap();
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            if r.recv().unwrap().is_ok() {
+                rb = cand;
+                break;
+            }
+            drop(cand);
+            if chunk_size > 4 * 1024 * 1024 {
+                chunk_size /= 2;
+                len = chunk_size.min(size - off);
+                continue;
+            }
+            panic!("BAR1 read map retries exhausted");
+        }
+        let s = rb.slice(..len);
+        out.extend_from_slice(&s.get_mapped_range().expect("buffer map")[..len as usize]);
+        drop(s.get_mapped_range().expect("buffer map"));
+        rb.unmap();
+        drop(rb);
+        off += len;
+    }
+    out
+}
+
+fn wgsl_readback(device: &wgpu::Device, queue: &wgpu::Queue, b: &wgpu::Buffer, size: u64) -> Vec<u8> {
+    wgsl_readback_at(device, queue, b, 0, size)
+}
+
+fn wgsl_readback_range(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    b: &wgpu::Buffer,
+    offset: u64,
+    size: u64,
+) -> Vec<u8> {
+    wgsl_readback_at(device, queue, b, offset, size)
+}
+
+struct WgslProf {
+    qs: wgpu::QuerySet,
+    counter: std::cell::Cell<u32>,
+    names: std::cell::RefCell<Vec<&'static str>>,
+}
+
+const WGSL_PROF_SLOTS: u32 = 2048;
+
+fn wgsl_dispatch(
+    gpu: &Gpu,
+    prof: &Option<WgslProf>,
+    entry: &'static str,
+    bufids: &[&wgpu::Buffer],
+    threads: usize,
+    wg: usize,
+    group: u32,
+) {
+    let pipeline = gpu.pipelines.get(entry).unwrap();
+    let layout = pipeline.get_bind_group_layout(group);
+    let entries: Vec<wgpu::BindGroupEntry> = bufids
+        .iter()
+        .enumerate()
+        .map(|(i, b)| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: b.as_entire_binding(),
+        })
+        .collect();
+    let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(entry),
+        layout: &layout,
+        entries: &entries,
+    });
+    let tw = if let Some(p) = prof {
+        if p.counter.get() + 2 <= WGSL_PROF_SLOTS {
+            let i = p.counter.get();
+            p.counter.set(i + 2);
+            p.names.borrow_mut().push(entry);
+            Some(wgpu::ComputePassTimestampWrites {
+                query_set: &p.qs,
+                beginning_of_pass_write_index: Some(i),
+                end_of_pass_write_index: Some(i + 1),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut enc = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: tw,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(group, &bg, &[]);
+        pass.dispatch_workgroups((threads as u32).div_ceil(wg as u32), 1, 1);
+    }
+    gpu.queue.submit(Some(enc.finish()));
+}
+
+fn wgsl_dispatch2(
+    gpu: &Gpu,
+    prof: &Option<WgslProf>,
+    entry: &'static str,
+    groups: &[(u32, Vec<(u32, &wgpu::Buffer)>)],
+    threads: usize,
+    wg: usize,
+) {
+    let pipeline = gpu.pipelines.get(entry).unwrap();
+    let mut bgs = Vec::new();
+    for (gi, bufs) in groups {
+        let layout = pipeline.get_bind_group_layout(*gi);
+        let entries: Vec<wgpu::BindGroupEntry> = bufs
+            .iter()
+            .map(|(bi, b)| wgpu::BindGroupEntry {
+                binding: *bi,
+                resource: b.as_entire_binding(),
+            })
+            .collect();
+        bgs.push((
+            *gi,
+            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(entry),
+                layout: &layout,
+                entries: &entries,
+            }),
+        ));
+    }
+    let tw = if let Some(p) = prof {
+        if p.counter.get() + 2 <= WGSL_PROF_SLOTS {
+            let i = p.counter.get();
+            p.counter.set(i + 2);
+            p.names.borrow_mut().push(entry);
+            Some(wgpu::ComputePassTimestampWrites {
+                query_set: &p.qs,
+                beginning_of_pass_write_index: Some(i),
+                end_of_pass_write_index: Some(i + 1),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut enc = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: tw,
+        });
+        pass.set_pipeline(pipeline);
+        for (gi, bg) in &bgs {
+            pass.set_bind_group(*gi, bg, &[]);
+        }
+        pass.dispatch_workgroups((threads as u32).div_ceil(wg as u32), 1, 1);
+    }
+    gpu.queue.submit(Some(enc.finish()));
+}
+
+/// Build the WGSL/wgpu forward runtime lazily (called ONLY when `Backend::Wgsl`
+/// is selected). Preserves the exact bit-identical WGSL pipelines, BAR1
+/// staging, host `embed_x0`, and layer loop while avoiding all Vulkan/wgpu
+/// init, 7.63 GiB tensor upload, and 593.5 MiB `w8_i8` host-RAM allocation
+/// when `--backend cuda` is active.
+fn build_wgsl_forward(cfg: &WgslConfig<'_>) -> WgslForwardFn {
+    let dir = cfg.dir;
+    let index = cfg.index;
+    let lm_wname = cfg.lm_wname;
+    let h_dim = cfg.h_dim;
+    let layers = cfg.layers;
+    let nh = cfg.nh;
+    let kvh = cfg.kvh;
+    let hd = cfg.hd;
+    let rep = cfg.rep;
+    let vocab = cfg.vocab;
+    let inter = cfg.inter;
+    let qdim = cfg.qdim;
+    let kvdim = cfg.kvdim;
+    let max_n = cfg.max_n;
+    let top_k = cfg.top_k;
+    let t_mul = cfg.t_mul;
+    let t_shift = cfg.t_shift;
+    let act_q = cfg.act_q;
+    let big_q = cfg.big_q;
+    let log2e_v = cfg.log2e_v;
+    let chain = cfg.chain.to_vec();
+    let pi = cfg.pi;
+    let two_pi = cfg.two_pi;
+    let cgain = cfg.cgain;
+    let sqrt_hd = cfg.sqrt_hd;
+    let b2c_trace = cfg.b2c_trace;
+
+    let mut gains_host: HashMap<String, Vec<u8>> = HashMap::new();
+    for (name, ent) in index {
+        if ent["shape"]
+            .as_array()
+            .unwrap_or_else(|| {
+                eprintln!("mine_8b: json: shape: missing or wrong type");
+                std::process::exit(1);
+            })
+            .len()
+            == 1
+        {
+            let sani = name.replace('/', "__");
+            gains_host.insert(
+                name.clone(),
+                read(&dir.join(format!("expected/gains/{sani}.bin"))),
+            );
+        }
+    }
+    let w8_raw = read(&dir.join("expected/pack/model.embed_tokens.weight.w8.bin"));
+    let s_bytes = read(&dir.join("expected/pack/model.embed_tokens.weight.s.bin"));
+
+    let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    instance_desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+    let instance = wgpu::Instance::new(instance_desc);
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .unwrap_or_else(|e| {
+        eprintln!("mine_8b: no adapter: {e}");
+        std::process::exit(1);
+    });
+    let feats = adapter.features();
+    assert!(
+        feats.contains(wgpu::Features::SHADER_F64 | wgpu::Features::SHADER_INT64),
+        "fail-closed: missing SHADER_F64/SHADER_INT64"
+    );
+    let al = adapter.limits();
+    let limits = wgpu::Limits {
+        max_buffer_size: al.max_buffer_size,
+        max_storage_buffer_binding_size: al.max_storage_buffer_binding_size,
+        max_storage_buffers_per_shader_stage: al.max_storage_buffers_per_shader_stage,
+        ..Default::default()
+    };
+    let profiling_env = std::env::var("P1_PROFILE").is_ok();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("p1"),
+        required_features: wgpu::Features::SHADER_F64
+            | wgpu::Features::SHADER_INT64
+            | if profiling_env {
+                wgpu::Features::TIMESTAMP_QUERY
+            } else {
+                wgpu::Features::empty()
+            },
+        required_limits: limits,
+        ..Default::default()
+    }))
+    .unwrap_or_else(|e| {
+        eprintln!("mine_8b: request_device: {e}");
+        std::process::exit(1);
+    });
+
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("p1"),
+        source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Owned(format!("{COMMON}{SHADERS}"))),
+    });
+    let mk_pipe = |device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &'static str| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: None,
+            module,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        })
+    };
+    let mut pipelines = HashMap::new();
+    for e in [
+        "norm", "norm2", "q16amax", "q16amax2", "q16quant", "gemm", "gemm2", "gemm2i", "rope",
+        "scores", "scores2", "softmax", "softmax2", "wsum", "wsum2", "silumul", "embed", "addres",
+    ] {
+        pipelines.insert(e, mk_pipe(&device, &module, e));
+    }
+    for m in 0..4u32 {
+        let key: &'static str = Box::leak(format!("gemm2_m{m}").into_boxed_str());
+        pipelines.insert(key, mk_pipe(&device, &module, "gemm2"));
+        let key2: &'static str = Box::leak(format!("gemm2i_m{m}").into_boxed_str());
+        pipelines.insert(key2, mk_pipe(&device, &module, "gemm2i"));
+    }
+    for r in [nh * hd, kvh * hd, inter] {
+        let key: &'static str = Box::leak(format!("gemm2_m0_r{r}").into_boxed_str());
+        pipelines.insert(key, mk_pipe(&device, &module, "gemm2"));
+    }
+
+    let profiling = profiling_env;
+    let prof = if profiling_env {
+        Some(WgslProf {
+            qs: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("p1-prof"),
+                ty: wgpu::QueryType::Timestamp,
+                count: WGSL_PROF_SLOTS,
+            }),
+            counter: std::cell::Cell::new(0),
+            names: std::cell::RefCell::new(Vec::new()),
+        })
+    } else {
+        None
+    };
+
+    let _trace = std::env::var("P1_TRACE").is_ok();
+    let dbg_layer_now: std::cell::Cell<u32> = std::cell::Cell::new(u32::MAX);
+
+    let freqs_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &cfg.freqs
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+        wgpu::BufferUsages::empty(),
+    );
+    let chain_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &chain
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+        wgpu::BufferUsages::empty(),
+    );
+    let atan_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &cfg.atan
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+        wgpu::BufferUsages::empty(),
+    );
+    let pos_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &(0..max_n as i64)
+            .map(|v| v as i32)
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+        wgpu::BufferUsages::empty(),
+    );
+    let _emb_sb = wgsl_storage_buf(&device, &queue, &s_bytes, wgpu::BufferUsages::empty());
+    let idsb = wgsl_storage_buf(
+        &device,
+        &queue,
+        &vec![0u8; max_n * 4],
+        wgpu::BufferUsages::empty(),
+    );
+
+    let fastgemm = std::env::var("P1_GEMM2").map(|v| v != "0").unwrap_or(true);
+    let m0t4 = std::env::var("P1_M0T4").map(|v| v != "0").unwrap_or(false);
+    let mut tb_w8: HashMap<String, wgpu::Buffer> = HashMap::new();
+    let mut tb_wt: HashMap<String, wgpu::Buffer> = HashMap::new();
+    let mut tb_s: HashMap<String, wgpu::Buffer> = HashMap::new();
+    let mut tcount = 0;
+    for name in index.keys() {
+        let sani = name.replace('/', "__");
+        if name.ends_with("q_norm.weight")
+            || name.ends_with("k_norm.weight")
+            || name.ends_with("input_layernorm.weight")
+            || name.ends_with("post_attention_layernorm.weight")
+            || name == "model.norm.weight"
+        {
+            continue;
+        }
+        let wb = read(&dir.join(format!("expected/pack/{sani}.w8.bin")));
+        let sb = read(&dir.join(format!("expected/pack/{sani}.s.bin")));
+        if fastgemm {
+            let shp = index.get(name).unwrap()["shape"]
+                .as_array()
+                .unwrap_or_else(|| {
+                    eprintln!("mine_8b: json: shape: missing or wrong type");
+                    std::process::exit(1);
+                })
+                .clone();
+            let rows = shp[0].as_u64().unwrap_or_else(|| {
+                eprintln!("mine_8b: json: shape: missing or wrong type");
+                std::process::exit(1);
+            }) as usize;
+            let kk = shp[1].as_u64().unwrap_or_else(|| {
+                eprintln!("mine_8b: json: shape: missing or wrong type");
+                std::process::exit(1);
+            }) as usize;
+            assert_eq!(
+                wb.len(),
+                rows * kk,
+                "pack w8 size does not match manifest shape: {name}"
+            );
+            let r4 = rows.div_ceil(4);
+            let mut wt = vec![0u32; kk * r4];
+            for ki in 0..kk {
+                for q in 0..r4 {
+                    let mut w = 0u32;
+                    for j in 0..4 {
+                        let rr = q * 4 + j;
+                        if rr < rows {
+                            w |= (wb[rr * kk + ki] as u32) << (8 * j);
+                        }
+                    }
+                    wt[ki * r4 + q] = w;
+                }
+            }
+            let bytes: Vec<u8> = wt.iter().flat_map(|v| v.to_le_bytes()).collect();
+            tb_wt.insert(
+                name.clone(),
+                wgsl_storage_buf(&device, &queue, &bytes, wgpu::BufferUsages::empty()),
+            );
+        } else {
+            let mut w32 = Vec::with_capacity(wb.len() * 4);
+            for &b in &wb {
+                w32.extend_from_slice(&(b as i8 as i32).to_le_bytes());
+            }
+            tb_w8.insert(
+                name.clone(),
+                wgsl_storage_buf(&device, &queue, &w32, wgpu::BufferUsages::empty()),
+            );
+        }
+        tb_s.insert(
+            name.clone(),
+            wgsl_storage_buf(&device, &queue, &sb, wgpu::BufferUsages::empty()),
+        );
+        tcount += 1;
+    }
+    let mut gain_bufs: HashMap<String, wgpu::Buffer> = HashMap::new();
+    for (name, bytes) in &gains_host {
+        gain_bufs.insert(
+            name.clone(),
+            wgsl_storage_buf(&device, &queue, bytes, wgpu::BufferUsages::empty()),
+        );
+    }
+    println!("tensors uploaded: {tcount}");
+
+    let w8_i8: Vec<i8> = w8_raw.into_iter().map(|b| b as i8).collect();
+    let s_emb: Vec<f64> = s_bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_le_bytes(*c))
+        .collect();
+    let gain_emb = 4096.0f64;
+    let mut x0_bytes: Vec<u8> = Vec::with_capacity(max_n * h_dim * 8);
+
+    let mut x_b = wgsl_empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
+    let mut x2_b = wgsl_empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
+    let h_b = wgsl_empty_buf(&device, (max_n * h_dim * 4) as u64, wgpu::BufferUsages::empty());
+    let a_b = wgsl_empty_buf(&device, (max_n * h_dim * 4) as u64, wgpu::BufferUsages::empty());
+    let step_b = wgsl_empty_buf(&device, 8, wgpu::BufferUsages::empty());
+    let amax_b = wgsl_empty_buf(&device, 4, wgpu::BufferUsages::empty());
+    let q_raw_b = wgsl_empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let k_raw_b = wgsl_empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
+    let v_b = wgsl_empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
+    let qn_b = wgsl_empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let kn_b = wgsl_empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
+    let q_fx_b = wgsl_empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let k_fx_b = wgsl_empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let qa_b = wgsl_empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let ka_b = wgsl_empty_buf(&device, (max_n * qdim * 4) as u64, wgpu::BufferUsages::empty());
+    let qs_b = wgsl_empty_buf(&device, 8, wgpu::BufferUsages::empty());
+    let ks_b = wgsl_empty_buf(&device, 8, wgpu::BufferUsages::empty());
+    let va_b = wgsl_empty_buf(&device, (max_n * kvdim * 4) as u64, wgpu::BufferUsages::empty());
+    let vs_b = wgsl_empty_buf(&device, 8, wgpu::BufferUsages::empty());
+    let sc_b = wgsl_empty_buf(
+        &device,
+        (max_n * nh * max_n * 4) as u64,
+        wgpu::BufferUsages::empty(),
+    );
+    let probs_b = wgsl_empty_buf(
+        &device,
+        (max_n * nh * max_n * 8) as u64,
+        wgpu::BufferUsages::empty(),
+    );
+    let attn_b = wgsl_empty_buf(&device, (max_n * qdim * 8) as u64, wgpu::BufferUsages::empty());
+    let o_out_b = wgsl_empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
+    let act_b = wgsl_empty_buf(&device, (max_n * inter * 8) as u64, wgpu::BufferUsages::empty());
+    let g_rawb = wgsl_empty_buf(&device, (max_n * inter * 4) as u64, wgpu::BufferUsages::empty());
+    let u_rawb = wgsl_empty_buf(&device, (max_n * inter * 4) as u64, wgpu::BufferUsages::empty());
+    let d_outb = wgsl_empty_buf(&device, (max_n * h_dim * 8) as u64, wgpu::BufferUsages::empty());
+    let err_b = wgsl_empty_buf(&device, 4, wgpu::BufferUsages::empty());
+    queue.write_buffer(&err_b, 0, &[0u8; 4]);
+    let dummy_b = wgsl_empty_buf(&device, 8, wgpu::BufferUsages::empty());
+    let gdbg_b = wgsl_empty_buf(&device, 64, wgpu::BufferUsages::empty());
+    let qdbg_b = wgsl_empty_buf(&device, 16, wgpu::BufferUsages::empty());
+    let logits_b = wgsl_empty_buf(&device, (max_n * vocab * 8) as u64, wgpu::BufferUsages::empty());
+
+    let gain_f_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &4096f64.to_le_bytes(),
+        wgpu::BufferUsages::empty(),
+    );
+    let zero_f_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &0f64.to_le_bytes(),
+        wgpu::BufferUsages::empty(),
+    );
+    let _sqrt_hd_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &sqrt_hd.to_le_bytes(),
+        wgpu::BufferUsages::empty(),
+    );
+    let log2e_b = wgsl_storage_buf(
+        &device,
+        &queue,
+        &cfg.log2e.to_le_bytes(),
+        wgpu::BufferUsages::empty(),
+    );
+
+    Box::new(
+        move |dr: &[u8],
+              prompt: Vec<i64>,
+              cancelled: Option<&std::sync::atomic::AtomicBool>|
+              -> Result<(Vec<i64>, String), String> {
+            let gpu = Gpu {
+                device: &device,
+                queue: &queue,
+                pipelines: &pipelines,
+            };
+            let embed_x0 = |seq_ids: &[i64], out: &mut Vec<u8>| {
+                out.clear();
+                for &sid in seq_ids.iter() {
+                    if sid < 0 || (sid as usize) >= w8_i8.len() / h_dim {
+                        eprintln!(
+                            "mine_8b: token id {sid} out of embed range (rows {})",
+                            w8_i8.len() / h_dim
+                        );
+                        std::process::exit(1);
+                    }
+                    let row = sid as usize;
+                    let s_row = if s_emb.len() == 1 {
+                        s_emb[0]
+                    } else {
+                        s_emb[row]
+                    };
+                    for j in 0..h_dim {
+                        let v = (w8_i8[row * h_dim + j] as f64 * s_row) * gain_emb;
+                        let f = v.floor();
+                        let diff = v - f;
+                        let r: i64 = if diff > 0.5 {
+                            f as i64 + 1
+                        } else if diff < 0.5 || (f as i64) % 2 == 0 {
+                            f as i64
+                        } else {
+                            f as i64 + 1
+                        };
+                        out.extend_from_slice(&r.to_le_bytes());
+                    }
+                }
+            };
+            let q16 = |input: &wgpu::Buffer,
+                       nelem: usize,
+                       trows: usize,
+                       k: usize,
+                       out: &wgpu::Buffer,
+                       step: &wgpu::Buffer| {
+                let p1 = wgsl_storage_buf(
+                    &device,
+                    &queue,
+                    &u32p(&[trows as u32, k as u32]),
+                    wgpu::BufferUsages::empty(),
+                );
+                queue.write_buffer(&amax_b, 0, &0u32.to_le_bytes());
+                if fastgemm {
+                    wgsl_dispatch(&gpu, &prof, "q16amax2", &[input, &amax_b, &p1], trows * 256, 256, 0);
+                } else {
+                    wgsl_dispatch(&gpu, &prof, "q16amax", &[input, &amax_b, &p1], trows, 64, 0);
+                }
+                let p2 = wgsl_storage_buf(
+                    &device,
+                    &queue,
+                    &u32p(&[nelem as u32]),
+                    wgpu::BufferUsages::empty(),
+                );
+                wgsl_dispatch(
+                    &gpu,
+                    &prof,
+                    "q16quant",
+                    &[input, &amax_b, out, step, &p2, &qdbg_b],
+                    nelem,
+                    256,
+                    0,
+                );
+            };
+            #[allow(clippy::too_many_arguments)]
+            let gemm = |in32: &wgpu::Buffer,
+                        in64: &wgpu::Buffer,
+                        trows: usize,
+                        k: usize,
+                        rows: usize,
+                        mode: u32,
+                        in_i64: u32,
+                        wname: &str,
+                        out32: &wgpu::Buffer,
+                        out64: &wgpu::Buffer,
+                        gsc0: &wgpu::Buffer,
+                        gsc1: &wgpu::Buffer,
+                        gsc2: &wgpu::Buffer| {
+                let sb = tb_s.get(wname).unwrap();
+                if fastgemm {
+                    let rb = rows.div_ceil(1024);
+                    let d = ((trows * rb) as u32).min(65535);
+                    let rowsp4 = rows.div_ceil(4) as u32;
+                    let win: u32 = if mode == 0 { 512 } else { 8 };
+                    let gate: u32 = 2113664;
+                    let f4t: u32 = if mode == 0 && m0t4 { 1 } else { 0 };
+                    let wt = tb_wt.get(wname).unwrap();
+                    let prm = wgsl_storage_buf(
+                        &device,
+                        &queue,
+                        &u32p(&[
+                            trows as u32,
+                            k as u32,
+                            rows as u32,
+                            mode,
+                            in_i64,
+                            d,
+                            rb as u32,
+                            rowsp4,
+                            win,
+                            gate,
+                            f4t,
+                        ]),
+                        wgpu::BufferUsages::empty(),
+                    );
+                    let ename: &'static str = if in_i64 == 1 {
+                        if profiling {
+                            Box::leak(format!("gemm2i_m{mode}").into_boxed_str())
+                        } else {
+                            "gemm2i"
+                        }
+                    } else if profiling {
+                        if mode == 0 {
+                            Box::leak(format!("gemm2_m0_r{rows}").into_boxed_str())
+                        } else {
+                            Box::leak(format!("gemm2_m{mode}").into_boxed_str())
+                        }
+                    } else {
+                        "gemm2"
+                    };
+                    if in_i64 == 1 {
+                        wgsl_dispatch2(
+                            &gpu,
+                            &prof,
+                            ename,
+                            &[(
+                                0,
+                                vec![
+                                    (1u32, in64),
+                                    (2u32, wt),
+                                    (4u32, sb),
+                                    (6u32, out64),
+                                    (8u32, &prm),
+                                    (9u32, gsc0),
+                                    (10u32, gsc1),
+                                ],
+                            )],
+                            d as usize * 256,
+                            256,
+                        );
+                    } else {
+                        wgsl_dispatch(
+                            &gpu,
+                            &prof,
+                            ename,
+                            &[
+                                in32, in64, wt, &amax_b, sb, out32, out64, &err_b, &prm, gsc0,
+                                gsc1, gsc2,
+                            ],
+                            d as usize * 256,
+                            256,
+                            0,
+                        );
+                    }
+                } else {
+                    let wg = ((trows * rows) as u32).div_ceil(256).min(65535);
+                    let stride = wg * 256u32;
+                    let dbg_layer: u32 = dbg_layer_now.get();
+                    let prm = wgsl_storage_buf(
+                        &device,
+                        &queue,
+                        &u32p(&[
+                            trows as u32,
+                            k as u32,
+                            rows as u32,
+                            mode,
+                            in_i64,
+                            stride,
+                            dbg_layer,
+                            0,
+                        ]),
+                        wgpu::BufferUsages::empty(),
+                    );
+                    let wb = tb_w8.get(wname).unwrap();
+                    wgsl_dispatch(
+                        &gpu,
+                        &prof,
+                        "gemm",
+                        &[
+                            in32, in64, wb, sb, out32, out64, &err_b, &prm, gsc0, gsc1, gsc2,
+                            &gdbg_b,
+                        ],
+                        (wg * 256) as usize,
+                        256,
+                        0,
+                    );
+                }
+            };
+
+            let mut seq: Vec<i64> = prompt;
+            let mut toks: Vec<i64> = Vec::new();
+            let mut logits_digest = String::new();
+            for step in 0..(4 + 1) {
+                if cancelled
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    return Err(VERIFY_CANCELLED_ERR.to_string());
+                }
+                let n = seq.len();
+                queue.write_buffer(&err_b, 0, &[0u8; 4]);
+                embed_x0(&seq, &mut x0_bytes);
+                if step == 0 && b2c_trace {
+                    let mut hh = Sha256::new();
+                    hh.update(&x0_bytes);
+                    let d = hh.finalize();
+                    println!(
+                        "B2C W L0 x_in {}",
+                        d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
+                    );
+                }
+                const EMB_CHUNK: usize = 4 * 1024 * 1024;
+                for (i, chunk) in x0_bytes.chunks(EMB_CHUNK).enumerate() {
+                    wgsl_bar1_write(&device, &queue, &x_b, (i * EMB_CHUNK) as u64, chunk);
+                }
+                let idb: Vec<u8> = seq.iter().flat_map(|v| (*v as i32).to_le_bytes()).collect();
+                queue.write_buffer(&idsb, 0, &idb);
+                for li in 0..layers {
+                    let pfx = format!("model.layers.{li}.");
+                    {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[n as u32, h_dim as u32, 1, 1]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        let gb = gain_bufs
+                            .get(&(pfx.clone() + "input_layernorm.weight"))
+                            .unwrap();
+                        if fastgemm {
+                            wgsl_dispatch(&gpu, &prof, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0);
+                        } else {
+                            wgsl_dispatch(&gpu, &prof, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0);
+                        }
+                    }
+                    q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b);
+                    for (wname, outb, rows) in [
+                        (pfx.clone() + "self_attn.q_proj.weight", &q_raw_b, qdim),
+                        (pfx.clone() + "self_attn.k_proj.weight", &k_raw_b, kvdim),
+                        (pfx.clone() + "self_attn.v_proj.weight", &v_b, kvdim),
+                    ] {
+                        gemm(
+                            &a_b, &a_b, n, h_dim, rows, 0, 0, &wname, outb, &dummy_b, &zero_f_b,
+                            &zero_f_b, &step_b,
+                        );
+                    }
+                    for (wname, inb, rows, outb) in [
+                        (pfx.clone() + "self_attn.q_norm.weight", &q_raw_b, n * nh, &qn_b),
+                        (pfx.clone() + "self_attn.k_norm.weight", &k_raw_b, n * kvh, &kn_b),
+                    ] {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[rows as u32, hd as u32, 0, 1]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        let gb = gain_bufs.get(&wname).unwrap();
+                        if fastgemm {
+                            wgsl_dispatch(&gpu, &prof, "norm2", &[inb, inb, gb, outb, &prm], rows * 256, 256, 0);
+                        } else {
+                            wgsl_dispatch(&gpu, &prof, "norm", &[inb, inb, gb, outb, &prm], rows, 64, 0);
+                        }
+                    }
+                    {
+                        let cst = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &[pi, two_pi, cgain]
+                                .iter()
+                                .flat_map(|v| v.to_le_bytes())
+                                .collect::<Vec<u8>>(),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        let prmq = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[n as u32, nh as u32, hd as u32, 1]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        wgsl_dispatch2(
+                            &gpu,
+                            &prof,
+                            "rope",
+                            &[
+                                (
+                                    0,
+                                    vec![
+                                        (0u32, &qn_b),
+                                        (1u32, &q_fx_b),
+                                        (2u32, &freqs_b),
+                                        (3u32, &pos_b),
+                                        (4u32, &prmq),
+                                        (5u32, &cst),
+                                    ],
+                                ),
+                                (1, vec![(1u32, &atan_b)]),
+                            ],
+                            n * nh * (hd / 2),
+                            256,
+                        );
+                        let prmk = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[n as u32, kvh as u32, hd as u32, rep as u32]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        wgsl_dispatch2(
+                            &gpu,
+                            &prof,
+                            "rope",
+                            &[
+                                (
+                                    0,
+                                    vec![
+                                        (0u32, &kn_b),
+                                        (1u32, &k_fx_b),
+                                        (2u32, &freqs_b),
+                                        (3u32, &pos_b),
+                                        (4u32, &prmk),
+                                        (5u32, &cst),
+                                    ],
+                                ),
+                                (1, vec![(1u32, &atan_b)]),
+                            ],
+                            n * nh * (hd / 2),
+                            256,
+                        );
+                    }
+                    q16(&q_fx_b, n * qdim, n, qdim, &qa_b, &qs_b);
+                    q16(&k_fx_b, n * qdim, n, qdim, &ka_b, &ks_b);
+                    q16(&v_b, n * kvdim, n, kvdim, &va_b, &vs_b);
+                    {
+                        let scst = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &[sqrt_hd, 4096.0f64]
+                                .iter()
+                                .flat_map(|v| v.to_le_bytes())
+                                .collect::<Vec<u8>>(),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        if fastgemm && hd == 128 {
+                            let qb = n.div_ceil(16);
+                            let ntile = nh * qb * qb;
+                            let d = (ntile as u32).min(65535);
+                            let prm = wgsl_storage_buf(
+                                &device,
+                                &queue,
+                                &u32p(&[n as u32, nh as u32, hd as u32, d, qb as u32]),
+                                wgpu::BufferUsages::empty(),
+                            );
+                            wgsl_dispatch(
+                                &gpu,
+                                &prof,
+                                "scores2",
+                                &[&qa_b, &ka_b, &qs_b, &ks_b, &sc_b, &prm, &scst],
+                                d as usize * 256,
+                                256,
+                                0,
+                            );
+                        } else {
+                            let prm = wgsl_storage_buf(
+                                &device,
+                                &queue,
+                                &u32p(&[n as u32, nh as u32, hd as u32, kvh as u32]),
+                                wgpu::BufferUsages::empty(),
+                            );
+                            wgsl_dispatch(
+                                &gpu,
+                                &prof,
+                                "scores",
+                                &[&qa_b, &ka_b, &qs_b, &ks_b, &sc_b, &prm, &scst],
+                                n * nh * n,
+                                256,
+                                0,
+                            );
+                        }
+                    }
+                    {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[n as u32, nh as u32]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        if fastgemm {
+                            wgsl_dispatch2(
+                                &gpu,
+                                &prof,
+                                "softmax2",
+                                &[
+                                    (
+                                        0,
+                                        vec![
+                                            (0u32, &sc_b),
+                                            (1u32, &probs_b),
+                                            (2u32, &prm),
+                                            (3u32, &log2e_b),
+                                        ],
+                                    ),
+                                    (1, vec![(0u32, &chain_b)]),
+                                ],
+                                n * nh * 256,
+                                256,
+                            );
+                        } else {
+                            wgsl_dispatch2(
+                                &gpu,
+                                &prof,
+                                "softmax",
+                                &[
+                                    (
+                                        0,
+                                        vec![
+                                            (0u32, &sc_b),
+                                            (1u32, &probs_b),
+                                            (2u32, &prm),
+                                            (3u32, &log2e_b),
+                                        ],
+                                    ),
+                                    (1, vec![(0u32, &chain_b)]),
+                                ],
+                                n * nh,
+                                64,
+                            );
+                        }
+                    }
+                    {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[n as u32, nh as u32, kvh as u32, hd as u32]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        wgsl_dispatch(
+                            &gpu,
+                            &prof,
+                            "wsum2",
+                            &[&probs_b, &va_b, &attn_b, &prm],
+                            n * qdim,
+                            256,
+                            0,
+                        );
+                    }
+                    gemm(
+                        &v_b,
+                        &attn_b,
+                        n,
+                        qdim,
+                        h_dim,
+                        1,
+                        1,
+                        &(pfx.clone() + "self_attn.o_proj.weight"),
+                        &dummy_b,
+                        &o_out_b,
+                        &vs_b,
+                        &gain_f_b,
+                        &zero_f_b,
+                    );
+                    {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[(n * h_dim) as u32]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        wgsl_dispatch(
+                            &gpu,
+                            &prof,
+                            "addres",
+                            &[&x_b, &o_out_b, &x2_b, &prm],
+                            n * h_dim,
+                            256,
+                            0,
+                        );
+                    }
+                    std::mem::swap(&mut x_b, &mut x2_b);
+                    {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[n as u32, h_dim as u32, 1, 1]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        let gb = gain_bufs
+                            .get(&(pfx.clone() + "post_attention_layernorm.weight"))
+                            .unwrap();
+                        if fastgemm {
+                            wgsl_dispatch(&gpu, &prof, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0);
+                        } else {
+                            wgsl_dispatch(&gpu, &prof, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0);
+                        }
+                    }
+                    q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b);
+                    gemm(
+                        &a_b,
+                        &a_b,
+                        n,
+                        h_dim,
+                        inter,
+                        0,
+                        0,
+                        &(pfx.clone() + "mlp.gate_proj.weight"),
+                        &g_rawb,
+                        &dummy_b,
+                        &zero_f_b,
+                        &zero_f_b,
+                        &step_b,
+                    );
+                    gemm(
+                        &a_b,
+                        &a_b,
+                        n,
+                        h_dim,
+                        inter,
+                        0,
+                        0,
+                        &(pfx.clone() + "mlp.up_proj.weight"),
+                        &u_rawb,
+                        &dummy_b,
+                        &zero_f_b,
+                        &zero_f_b,
+                        &step_b,
+                    );
+                    {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[(n * inter) as u32]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        wgsl_dispatch2(
+                            &gpu,
+                            &prof,
+                            "silumul",
+                            &[
+                                (
+                                    0,
+                                    vec![
+                                        (0u32, &g_rawb),
+                                        (1u32, &u_rawb),
+                                        (2u32, &act_b),
+                                        (3u32, &prm),
+                                        (4u32, &log2e_b),
+                                    ],
+                                ),
+                                (1, vec![(0u32, &chain_b)]),
+                            ],
+                            n * inter,
+                            256,
+                        );
+                    }
+                    gemm(
+                        &act_b,
+                        &act_b,
+                        n,
+                        inter,
+                        h_dim,
+                        2,
+                        1,
+                        &(pfx.clone() + "mlp.down_proj.weight"),
+                        &dummy_b,
+                        &d_outb,
+                        &zero_f_b,
+                        &gain_f_b,
+                        &zero_f_b,
+                    );
+                    {
+                        let prm = wgsl_storage_buf(
+                            &device,
+                            &queue,
+                            &u32p(&[(n * h_dim) as u32]),
+                            wgpu::BufferUsages::empty(),
+                        );
+                        wgsl_dispatch(
+                            &gpu,
+                            &prof,
+                            "addres",
+                            &[&x_b, &d_outb, &x2_b, &prm],
+                            n * h_dim,
+                            256,
+                            0,
+                        );
+                    }
+                    std::mem::swap(&mut x_b, &mut x2_b);
+                    if step == 0 && b2c_trace {
+                        let xb = wgsl_readback(&device, &queue, &x_b, (n * h_dim * 8) as u64);
+                        let mut hh = Sha256::new();
+                        hh.update(&xb);
+                        let d = hh.finalize();
+                        println!(
+                            "B2C W L{} x_mlp {}",
+                            li + 1,
+                            d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
+                        );
+                        if li == 0 {
+                            if let Ok(p) = std::env::var("TN_B2C_DUMP_L1") {
+                                std::fs::write(&p, &xb).expect("write wgsl L1 dump");
+                                println!("B2C W L1 dump: {} bytes -> {p}", xb.len());
+                            }
+                        }
+                    }
+                }
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                {
+                    let prm = wgsl_storage_buf(
+                        &device,
+                        &queue,
+                        &u32p(&[n as u32, h_dim as u32, 1, 1]),
+                        wgpu::BufferUsages::empty(),
+                    );
+                    let gb = gain_bufs.get("model.norm.weight").unwrap();
+                    if fastgemm {
+                        wgsl_dispatch(&gpu, &prof, "norm2", &[&x_b, &x_b, gb, &h_b, &prm], n * 256, 256, 0);
+                    } else {
+                        wgsl_dispatch(&gpu, &prof, "norm", &[&x_b, &x_b, gb, &h_b, &prm], n, 64, 0);
+                    }
+                    q16(&h_b, n * h_dim, n, h_dim, &a_b, &step_b);
+                    gemm(
+                        &h_b, &h_b, n, h_dim, vocab, 3, 0, lm_wname, &dummy_b, &logits_b,
+                        &zero_f_b, &gain_f_b, &zero_f_b,
+                    );
+                    {
+                        let eb = wgsl_readback(&device, &queue, &err_b, 4);
+                        if eb.iter().any(|&x| x != 0) {
+                            eprintln!("mine_8b_net: C5 overflow flag set by a WGSL kernel — reject (fail-closed)");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                let need_full = step == 4;
+                let row_off = ((n - 1) * vocab * 8) as u64;
+                let last_row: Vec<u8> = if need_full {
+                    let t_rb = std::time::Instant::now();
+                    let fb = wgsl_readback(&device, &queue, &logits_b, (n * vocab * 8) as u64);
+                    let rb_ms = t_rb.elapsed().as_secs_f64() * 1e3;
+                    let t_dg = std::time::Instant::now();
+                    logits_digest =
+                        vidi_kernels_ref::digest::logits_digest_from_bytes(&fb, n, vocab);
+                    let dg_ms = t_dg.elapsed().as_secs_f64() * 1e3;
+                    eprintln!(
+                        "M8NET step4 readback={rb_ms:.0}ms digest={dg_ms:.0}ms bytes={}",
+                        fb.len()
+                    );
+                    fb[row_off as usize..row_off as usize + vocab * 8].to_vec()
+                } else {
+                    wgsl_readback_range(&device, &queue, &logits_b, row_off, (vocab * 8) as u64)
+                };
+                if step < 4 {
+                    let lg_row: Vec<i64> = last_row
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|c| i64::from_le_bytes(*c))
+                        .collect();
+                    let draw_u =
+                        u64::from_le_bytes(dr[step * 8..step * 8 + 8].try_into().unwrap());
+                    let tok = sampler(
+                        &lg_row,
+                        draw_u,
+                        Some(t_mul),
+                        Some(t_shift),
+                        Some(top_k),
+                        None,
+                        act_q,
+                        big_q,
+                        log2e_v,
+                        &chain,
+                    );
+                    toks.push(tok as i64);
+                    seq.push(tok as i64);
+                }
+            }
+            Ok((toks, logits_digest))
+        },
+    )
+}
+
+/// One vouch-producer grind tick: derive the work unit from
+/// (anchor hash, signer, monotonic nonce), forward it, and return the
+/// claim whose pow digest clears [`VOUCH_TARGET_BITS`]. Three liveness
+/// faces ride every iteration:
+/// - verdict-first: the committee queue outranks the grind;
+/// - the STOP sentinel, probed at EVERY iteration boundary with the
+///   drain loop's graceful-exit semantics — a 4096-miss grind at one
+///   full forward per miss would hold the main loop for hours with
+///   the control plane silent; an interrupted tick leaves the claim
+///   empty, so it submits nothing and the tip stays unmarked;
+/// - the wedge beat, stamped after each completed forward, so a miss
+///   streak cannot chain forwards inside a single watchdog window and
+///   get killed mid-grind (~660s watchdog vs one forward per stamp).
+///
+/// Returns (claim, next nonce): claim None leaves the tip unmarked so
+/// the next tick resumes from the monotonic nonce; a hit advances
+/// past its own nonce (the producer's post-claim advance, kept
+/// byte-identical).
+///
+/// Legacy full-attempt shape: the 4096 cap and the shipped
+/// [`VOUCH_TARGET_BITS`] constant, exactly as the A3 liveness pins call
+/// it. The window-batched producer drives [`grind_vouch_work_sliced`]
+/// directly.
+#[allow(clippy::too_many_arguments)] // three liveness probes + the forward/beat pair ride one tick; bundling them hides the face the call site feeds
+fn grind_vouch_work(
+    tip_hash: &[u8; 32],
+    signer: &[u8; 33],
+    start_nonce: u128,
+    dom_draws: &[u8],
+    stop: impl Fn() -> bool,
+    committee_busy: impl Fn() -> bool,
+    forward: impl FnMut(&[u8; 32], &[u8], Vec<i64>) -> VouchForward,
+    beat: impl FnMut(),
+) -> (Option<VouchClaim>, u128) {
+    grind_vouch_work_sliced(
+        tip_hash,
+        signer,
+        start_nonce,
+        dom_draws,
+        stop,
+        committee_busy,
+        forward,
+        beat,
+        4096,
+        tnet_core::v03::VOUCH_TARGET_BITS,
+    )
+}
+
+/// Sliced grind core (B5 producer, S3 §2.4): the same loop, forward and
+/// digest face as [`grind_vouch_work`], bounded by `max_forwards` per call
+/// (the producer passes a 2-forward slice so the grind, the mining lottery
+/// and the verdict drain rotate inside the main loop instead of one grind
+/// holding the card for hours) and targeting `bits` — the producer feeds
+/// `vouch_target_bits_at(anchor_h + 1)` so the grind target stays on the
+/// single height-derived source. Exhausting `max_forwards` without a hit
+/// returns (None, next nonce): the caller keeps the anchor and the nonce in
+/// its continuation state and the next slice resumes exactly where this one
+/// stopped. An anchor change (re-grind) restarts from the monotonic nonce —
+/// the seed binds (hash, signer, nonce), so no work is silently reused.
+#[allow(clippy::too_many_arguments)] // three liveness probes + the forward/beat pair ride one tick; bundling them hides the face the call site feeds
+fn grind_vouch_work_sliced(
+    tip_hash: &[u8; 32],
+    signer: &[u8; 33],
+    start_nonce: u128,
+    dom_draws: &[u8],
+    stop: impl Fn() -> bool,
+    committee_busy: impl Fn() -> bool,
+    mut forward: impl FnMut(&[u8; 32], &[u8], Vec<i64>) -> VouchForward,
+    mut beat: impl FnMut(),
+    max_forwards: u32,
+    bits: usize,
+) -> (Option<VouchClaim>, u128) {
+    let mut nonce = start_nonce;
+    for _ in 0..max_forwards {
+        // verdict-first: the committee queue outranks the grind
+        if committee_busy() {
+            break;
+        }
+        // stop-file probe at every iteration boundary — the loop-bottom
+        // check is unreachable inside a long grind (2026-11-30 starvation
+        // family). Nothing is submitted from an interrupted tick.
+        if stop() {
+            println!("M8NET stop-file detected in vouch grind, stopping (nothing submitted)");
+            break;
+        }
+        let mut nonce_bytes = [0u8; 32];
+        nonce_bytes[16..].copy_from_slice(&nonce.to_be_bytes());
+        let ps = tnet_core::v03::vouch_work_prompt_seed(tip_hash, signer, &nonce_bytes);
+        let prompt = pow2_pcg64::prompt_from_seed(
+            &ps,
+            tnet_core::v03::VOUCH_WORK_VOCAB,
+            tnet_core::v03::VOUCH_WORK_SEQ,
+        );
+        let dr = draws_bytes(&ps, 4, dom_draws);
+        let fwd = forward(&ps, &dr, prompt);
+        // the forward may hold the card for a full unit wall clock:
+        // feed the watchdog per completed forward, miss or hit
+        beat();
+        let (toks, ld) = match fwd {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("M8NET vouch forward: {e}");
+                break;
+            }
+        };
+        let pow_hex = tnet_core::validate::pow_digest_of(&toks, &ld);
+        if tnet_core::validate::check_target_v2(&pow_hex, bits) {
+            let mut ldb = [0u8; 32];
+            let mut ok = true;
+            for i in 0..32 {
+                match u8::from_str_radix(&ld[i * 2..i * 2 + 2], 16) {
+                    Ok(b) => ldb[i] = b,
+                    Err(e) => {
+                        eprintln!("M8NET vouch ld hex: {e}");
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return (Some((nonce_bytes, ldb)), nonce + 1);
+            }
+            break;
+        }
+        nonce += 1;
+    }
+    (None, nonce)
+}
+
+/// The node's vouch-receive answer face: ONLY `{"vouch":{"ok":true,...}}`
+/// counts as a submitted vouch. A connect error, an undecodable body, or
+/// the node's typed `ok:false` refusal all leave the tip unmarked so the
+/// producer retries on the next tick — recording a refused face as vouched
+/// retired that tip's vouch on a failed send (the face never reached the
+/// chain and the tick never came back for it).
+fn vouch_submit_accepted(ans: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(ans)
+        .ok()
+        .and_then(|v| v.get("vouch")?.get("ok")?.as_bool())
+        .unwrap_or(false)
+}
+
+// ---- B5 window-batched vouch producer (S3; seams ruled 2026-12-18) ----
+// The miner grinds ONE claim at a time against a fixed anchor (the tip at
+// grind start), signs it, and submits the FULL face (seam #6: the node, not
+// the miner, assembles Refs — the miner never sees or submits the 97B form).
+// The claim then covers K consecutive carrying bodies anchor-relatively
+// (1 <= carrying - anchor <= vouch_window_at(carrying)); the producer keeps
+// the pipeline full — at most one LIVE (node-accepted, in-window) claim, one
+// GROUND (signed, awaiting promotion) claim and one GRINDING attempt —
+// because at K=8 and the measured 4-7 min block cadence a serial grinder
+// covers only ~72.7% of the duty window (< the 75% compliance line); the
+// overlap cadence is mandatory, not an optimization.
+
+/// The producer lane at a carrying height. Shipped gates are both `None`,
+/// so every height is [`VouchLane::Inert`]: no grind, no submit, no probe —
+/// the producer is fully inert even without TN_VOUCH_DISABLE (pinned).
+/// [`VouchLane::LegacyPerTip`] (vouch gate lit, batch gate shut) keeps the
+/// pre-batch per-tip semantics byte for byte; [`VouchLane::BatchPipeline`]
+/// (batch gate lit) runs the state machine below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VouchLane {
+    Inert,
+    LegacyPerTip,
+    BatchPipeline,
+}
+
+fn vouch_producer_lane_from(
+    vouch_gate: Option<u64>,
+    batch_gate: Option<u64>,
+    carrying_h: u64,
+) -> VouchLane {
+    if tnet_core::v03::vouch_batch_active_from(batch_gate, carrying_h) {
+        VouchLane::BatchPipeline
+    } else if tnet_core::v03::vouches_active_from(vouch_gate, carrying_h) {
+        VouchLane::LegacyPerTip
+    } else {
+        VouchLane::Inert
+    }
+}
+
+fn vouch_producer_lane(carrying_h: u64) -> VouchLane {
+    vouch_producer_lane_from(
+        tnet_core::v03::VOUCH_ACTIVATION_HEIGHT,
+        tnet_core::v03::VOUCH_BATCH_ACTIVATION_HEIGHT,
+        carrying_h,
+    )
+}
+
+/// The node's vouch-receive answer, classified for the producer:
+/// only an ACCEPTED submit may ever mark a claim live (A3). `Refused` is a
+/// deterministic, node-signed semantic failure (poisoning); `Transport` is
+/// a delivery failure (never poisons — the claim retries on a later tick).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VouchSubmitOutcome {
+    Accepted,
+    Refused,
+    Transport,
+}
+
+/// Re-assert cadence (S3 §5.1): re-send the live face every ceil(K/2)
+/// carrying heights so a node restart (RAM buffer lost) re-buffers the
+/// claim within at most half a window.
+fn vouch_reassert_every(window: u64) -> u64 {
+    window.div_ceil(2)
+}
+
+/// Off-by-one (S3 §1.2): the claim's carriers are [anchor+1, anchor+K]; the
+/// body being mined at `tip_h` is the last carrier when
+/// `tip_h == anchor+K-1`; the tip REACHING anchor+K means the last carrier
+/// exists and the claim retires. The `*_from` variant is the injectable
+/// test seam (same convention as the core's `*_from` gates).
+fn vouch_claim_expired_from(anchor_h: u64, tip_h: u64, window: u64) -> bool {
+    tip_h.saturating_sub(anchor_h) >= window
+}
+
+fn vouch_claim_expired_at(anchor_h: u64, tip_h: u64) -> bool {
+    vouch_claim_expired_from(anchor_h, tip_h, tnet_core::v03::vouch_window_at(tip_h))
+}
+
+/// Submission guard (S3 §1.3): only submit while the claim still covers the
+/// NEXT body (tip+1 must be a carrier): `tip - anchor <= K-1`. A claim that
+/// aged past the guard is dropped, never submitted to a guaranteed refusal.
+fn vouch_submit_in_guard_from(anchor_h: u64, tip_h: u64, window: u64) -> bool {
+    match tip_h.checked_sub(anchor_h) {
+        Some(d) => d < window,
+        None => false, // tip behind the anchor: fail-closed, never submit
+    }
+}
+
+fn vouch_submit_in_guard(anchor_h: u64, tip_h: u64) -> bool {
+    vouch_submit_in_guard_from(
+        anchor_h,
+        tip_h,
+        tnet_core::v03::vouch_window_at(tip_h.saturating_add(1)),
+    )
+}
+
+/// Where a finished grind goes: FOR{LIVE} products submit immediately (no
+/// live claim exists); FOR{GROUND} products are held for promotion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VouchGrindFor {
+    Live,
+    Ground,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VouchLiveClaim {
+    face_hex: String,
+    anchor_hash: [u8; 32],
+    anchor_h: u64,
+    last_submit_tip: u64,
+    reasserts: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VouchGroundClaim {
+    face_hex: String,
+    anchor_hash: [u8; 32],
+    anchor_h: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VouchGrindAttempt {
+    anchor: [u8; 32],
+    anchor_h: u64,
+    purpose: VouchGrindFor,
+}
+
+/// Cap: at most 1 live + 1 ground + 1 grinding (ruled seam #9). The struct
+/// fields ARE the cap — there is no representation for a second claim of
+/// any kind.
+#[derive(Default)]
+struct VouchProducer {
+    live: Option<VouchLiveClaim>,
+    ground: Option<VouchGroundClaim>,
+    grinding: Option<VouchGrindAttempt>,
+    /// Monotonic grind nonce (u128), continuous across attempts and claims.
+    /// Not journaled: the seed binds (anchor, signer, nonce), so a restart
+    /// restarting the count is safe — at worst it re-derives an identical
+    /// face for the same anchor, which the node answers idempotently.
+    next_nonce: u128,
+    journal_path: std::path::PathBuf,
+    journal_last: String,
+}
+
+impl VouchProducer {
+    /// Boot replay (S3 §2.5): restore Live/Ground from the journal. A face
+    /// that no longer decodes, or decodes to a DIFFERENT signer, is dropped
+    /// (fail-closed — a swapped key file must not resurrect a foreign
+    /// claim). `expires` is re-derived from anchor_h + K on the fly, never
+    /// journaled, so a K change cannot serve stale arithmetic.
+    fn restore(path: std::path::PathBuf, signer: &[u8; 33]) -> Self {
+        let mut p = VouchProducer {
+            journal_path: path,
+            ..Default::default()
+        };
+        if let Ok(text) = std::fs::read_to_string(&p.journal_path) {
+            for line in text.lines() {
+                let mut it = line.split_whitespace();
+                let kind = it.next();
+                let face = it.next();
+                let anchor_h = it.next().and_then(|h| h.parse::<u64>().ok());
+                let (kind, face, anchor_h) = match (kind, face, anchor_h) {
+                    (Some(k), Some(f), Some(h)) if k == "L" || k == "G" => (k, f, h),
+                    _ => continue,
+                };
+                let claim = (|| -> Option<VouchGroundClaim> {
+                    let bytes = tnet_core::tx::hex_to_bytes(face).ok()?;
+                    let v = tnet_core::v03::decode_vouch_v03(&bytes).ok()?;
+                    if &v.signer != signer {
+                        return None; // foreign identity: fail-closed
+                    }
+                    Some(VouchGroundClaim {
+                        face_hex: face.to_string(),
+                        anchor_hash: v.block_hash,
+                        anchor_h,
+                    })
+                })();
+                let Some(claim) = claim else {
+                    eprintln!(
+                        "M8NET vouch journal: undecodable/foreign {kind} line dropped"
+                    );
+                    continue;
+                };
+                if kind == "L" {
+                    p.live = Some(VouchLiveClaim {
+                        face_hex: claim.face_hex.clone(),
+                        anchor_hash: claim.anchor_hash,
+                        anchor_h: claim.anchor_h,
+                        // unknown submit history after a restart: anchor-honest
+                        // baseline — the re-assert cadence re-buffers within
+                        // half a window, capped by VOUCH_MAX_REASSERTS
+                        last_submit_tip: claim.anchor_h,
+                        reasserts: 0,
+                    });
+                } else {
+                    p.ground = Some(claim);
+                }
+            }
+            if p.live.is_some() || p.ground.is_some() {
+                println!(
+                    "M8NET vouch journal: restored {} live, {} ground claim(s)",
+                    p.live.is_some() as u8,
+                    p.ground.is_some() as u8
+                );
+            }
+        }
+        p.journal_last = p.journal_snapshot();
+        p
+    }
+
+    fn journal_snapshot(&self) -> String {
+        let mut s = String::new();
+        if let Some(l) = &self.live {
+            s.push_str(&format!("L {} {}\n", l.face_hex, l.anchor_h));
+        }
+        if let Some(g) = &self.ground {
+            s.push_str(&format!("G {} {}\n", g.face_hex, g.anchor_h));
+        }
+        s
+    }
+
+    /// Persist the Live/Ground face after every transition (fwd_journal
+    /// discipline: tmp + rename, write only on change). Grinding attempts
+    /// are deliberately not journaled — an in-flight grind restarts from
+    /// the monotonic nonce at zero cost.
+    fn journal(&mut self) {
+        let snap = self.journal_snapshot();
+        if snap != self.journal_last {
+            let tmp =
+                std::path::PathBuf::from(format!("{}.tmp", self.journal_path.display()));
+            if std::fs::write(&tmp, snap.as_bytes()).is_ok()
+                && std::fs::rename(&tmp, &self.journal_path).is_ok()
+            {
+                self.journal_last = snap;
+            }
+        }
+    }
+
+    /// One producer tick at a fresh (tip_h, tip_hash), in S3 §5.3's fixed
+    /// order: advance (expiry / reorg / re-assert / promotion / grind abort
+    /// / re-point), then slice-or-refill. Every RPC face is injected so the
+    /// transition table is unit-testable: `submit` posts a face to the
+    /// node's vouch RPC, `anchor_alive` asks the node's block-by-hash face
+    /// whether the anchor is still held (`Err` = probe failed, fail-safe
+    /// keep), `grind` runs one sliced attempt, `sign_encode` builds the
+    /// signed Full face from a hit.
+    #[allow(clippy::too_many_arguments)] // the four injected RPC faces ride one tick; bundling them hides the machine's seams
+    fn tick<G, S, P, E>(
+        &mut self,
+        tip_h: u64,
+        tip_hash: [u8; 32],
+        slice_forwards: u32,
+        grind: G,
+        mut submit: S,
+        mut anchor_alive: P,
+        sign_encode: E,
+    ) where
+        G: FnMut(&[u8; 32], u128, usize, u32) -> (Option<VouchClaim>, u128),
+        S: FnMut(&str) -> VouchSubmitOutcome,
+        P: FnMut(&str) -> Result<bool, ()>,
+        E: FnMut(VouchClaim, [u8; 32]) -> Result<String, String>,
+    {
+        // -- advance 1: live expiry (S3 §1.2 off-by-one) --
+        if let Some(l) = &self.live {
+            if vouch_claim_expired_at(l.anchor_h, tip_h) {
+                println!(
+                    "M8NET vouch live claim retired (window exhausted) anchor_h={} tip_h={tip_h}",
+                    l.anchor_h
+                );
+                self.live = None;
+                self.journal();
+            }
+        }
+        // -- advance 2: live reorg probe (ruled posture: the node's existing
+        // block-by-hash face; a definitive "not held" drops the claim, a
+        // failed probe keeps it) --
+        if let Some(l) = &self.live {
+            match anchor_alive(&hexs(&l.anchor_hash)) {
+                Err(()) => {} // probe failed: the claim stays (fail-safe)
+                Ok(true) => {}
+                Ok(false) => {
+                    println!(
+                        "M8NET vouch live anchor orphaned (node does not hold it) anchor_h={} — dropping to re-grind",
+                        l.anchor_h
+                    );
+                    self.live = None;
+                    self.journal();
+                }
+            }
+        }
+        // -- advance 3: re-assert (S3 §5.1; a typed refusal poisons — seam #9
+        // keeps logits divergence and transport failures OUT of the
+        // poisoning set, and `Refused` here is exactly the node's typed
+        // ok:false, never a divergence signal) --
+        if let Some(l) = self.live.clone() {
+            let window = tnet_core::v03::vouch_window_at(tip_h);
+            if tip_h.saturating_sub(l.last_submit_tip) >= vouch_reassert_every(window)
+                && l.reasserts < VOUCH_MAX_REASSERTS
+            {
+                match submit(&l.face_hex) {
+                    VouchSubmitOutcome::Accepted => {
+                        if let Some(l) = &mut self.live {
+                            l.reasserts += 1;
+                            l.last_submit_tip = tip_h;
+                        }
+                        println!("M8NET vouch re-assert h={tip_h} accepted (buffered)");
+                    }
+                    VouchSubmitOutcome::Refused => {
+                        println!(
+                            "M8NET vouch re-assert h={tip_h} refused (typed) — poisoning the live claim"
+                        );
+                        self.live = None;
+                        self.journal();
+                    }
+                    VouchSubmitOutcome::Transport => {
+                        // the claim stays; the cadence retries next tick
+                    }
+                }
+            }
+        }
+        // -- advance 4: ground promotion (the live slot is empty — either it
+        // never was or advance 1-3 just freed it; the same tick promotes,
+        // S3 §5.3) --
+        if self.live.is_none() {
+            if let Some(g) = self.ground.clone() {
+                if !vouch_submit_in_guard(g.anchor_h, tip_h) {
+                    println!(
+                        "M8NET vouch ground claim aged out of the submission guard anchor_h={} — dropping",
+                        g.anchor_h
+                    );
+                    self.ground = None;
+                    self.journal();
+                } else {
+                    match submit(&g.face_hex) {
+                        VouchSubmitOutcome::Accepted => {
+                            println!(
+                                "M8NET vouch ground promoted to live anchor_h={} at tip_h={tip_h}",
+                                g.anchor_h
+                            );
+                            let g = self.ground.take().expect("ground held above");
+                            self.live = Some(VouchLiveClaim {
+                                face_hex: g.face_hex,
+                                anchor_hash: g.anchor_hash,
+                                anchor_h: g.anchor_h,
+                                last_submit_tip: tip_h,
+                                reasserts: 0,
+                            });
+                            self.journal();
+                        }
+                        VouchSubmitOutcome::Refused => {
+                            println!(
+                                "M8NET vouch ground promotion refused (typed) — dropping the claim"
+                            );
+                            self.ground = None;
+                            self.journal();
+                        }
+                        VouchSubmitOutcome::Transport => {
+                            // keep the signed face; the next tick retries
+                        }
+                    }
+                }
+            }
+        }
+        // -- advance 5: grind expiry (an attempt whose anchor aged past the
+        // guard can never submit its product — abort; the nonce stays
+        // consumed) --
+        if let Some(g) = &self.grinding {
+            if vouch_claim_expired_at(g.anchor_h, tip_h) {
+                println!(
+                    "M8NET vouch grind attempt window exhausted anchor_h={} — aborting",
+                    g.anchor_h
+                );
+                self.grinding = None;
+            }
+        }
+        // -- advance 6: live-death grind re-point (ruled seam #9, the S3
+        // blocker): an in-flight FOR{GROUND} grind re-points to FOR{LIVE}
+        // when no claim holds any slot — its product submits immediately
+        // instead of stalling in a slot that no longer exists --
+        if self.live.is_none() && self.ground.is_none() {
+            if let Some(g) = &mut self.grinding {
+                if g.purpose == VouchGrindFor::Ground {
+                    g.purpose = VouchGrindFor::Live;
+                    println!(
+                        "M8NET vouch grind re-pointed to FOR{{LIVE}} (live died mid-grind; the product submits immediately)"
+                    );
+                }
+            }
+        }
+        // -- slice / refill (S3 §2.2 step 4) --
+        let attempt = self.grinding.clone();
+        match attempt {
+            Some(g) => self.run_slice(
+                tip_h,
+                &g.anchor,
+                g.anchor_h,
+                g.purpose,
+                slice_forwards,
+                grind,
+                submit,
+                sign_encode,
+            ),
+            None => {
+                let purpose = if self.live.is_none() && self.ground.is_none() {
+                    Some(VouchGrindFor::Live)
+                } else if self.live.is_some() && self.ground.is_none() {
+                    Some(VouchGrindFor::Ground)
+                } else {
+                    None // live + ground already held: no grind this tick (save the card)
+                };
+                if let Some(purpose) = purpose {
+                    self.grinding = Some(VouchGrindAttempt {
+                        anchor: tip_hash,
+                        anchor_h: tip_h,
+                        purpose,
+                    });
+                    self.run_slice(
+                        tip_h,
+                        &tip_hash,
+                        tip_h,
+                        purpose,
+                        slice_forwards,
+                        grind,
+                        submit,
+                        sign_encode,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Run one grind slice against a fixed anchor and disposition the hit.
+    #[allow(clippy::too_many_arguments)]
+    fn run_slice<G, S, E>(
+        &mut self,
+        tip_h: u64,
+        anchor: &[u8; 32],
+        anchor_h: u64,
+        purpose: VouchGrindFor,
+        slice_forwards: u32,
+        mut grind: G,
+        mut submit: S,
+        mut sign_encode: E,
+    ) where
+        G: FnMut(&[u8; 32], u128, usize, u32) -> (Option<VouchClaim>, u128),
+        S: FnMut(&str) -> VouchSubmitOutcome,
+        E: FnMut(VouchClaim, [u8; 32]) -> Result<String, String>,
+    {
+        // the grind target comes from the single height-derived source
+        // (S3 §6): the claim's first carrying height is anchor+1
+        let bits = tnet_core::v03::vouch_target_bits_at(anchor_h.saturating_add(1));
+        let (claim, ret_nonce) = grind(anchor, self.next_nonce, bits, slice_forwards);
+        self.next_nonce = ret_nonce;
+        let Some((nonce_bytes, ldb)) = claim else {
+            return; // miss (or interrupted): the attempt continues next tick
+        };
+        // a hit consumes AND skips its own nonce (the legacy producer's
+        // post-claim advance, byte-identical)
+        self.next_nonce = ret_nonce + 1;
+        let face = sign_encode((nonce_bytes, ldb), *anchor);
+        let face_hex = match face {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("M8NET vouch build: {e}");
+                self.grinding = None;
+                return;
+            }
+        };
+        match purpose {
+            VouchGrindFor::Live => {
+                if self.live.is_some() {
+                    // a promotion raced in mid-grind: the product becomes the
+                    // next ground if the slot is free, else it is discarded
+                    // (the older ground is closer to its own promotion)
+                    if self.ground.is_some() {
+                        println!("M8NET vouch grind hit has no free slot — discarding the fresh face");
+                    } else {
+                        println!("M8NET vouch grind hit held as ground (a live claim exists)");
+                        self.ground = Some(VouchGroundClaim {
+                            face_hex,
+                            anchor_hash: *anchor,
+                            anchor_h,
+                        });
+                    }
+                } else if !vouch_submit_in_guard(anchor_h, tip_h) {
+                    println!("M8NET vouch grind hit aged out of the submission guard — dropping");
+                } else {
+                    match submit(&face_hex) {
+                        VouchSubmitOutcome::Accepted => {
+                            println!("M8NET vouch live anchor_h={anchor_h} submitted at tip_h={tip_h}");
+                            self.live = Some(VouchLiveClaim {
+                                face_hex,
+                                anchor_hash: *anchor,
+                                anchor_h,
+                                last_submit_tip: tip_h,
+                                reasserts: 0,
+                            });
+                        }
+                        // A3: only an ACCEPTED submit marks the claim live. A
+                        // typed refusal poisons this claim (deterministic
+                        // semantic failure); a transport failure holds the
+                        // signed face as ground so the work is not wasted.
+                        VouchSubmitOutcome::Refused => {
+                            println!("M8NET vouch submit refused (typed) — claim dropped, nothing marked live");
+                        }
+                        VouchSubmitOutcome::Transport => {
+                            if self.ground.is_none() {
+                                println!("M8NET vouch submit transport failure — face held as ground for the next tick");
+                                self.ground = Some(VouchGroundClaim {
+                                    face_hex,
+                                    anchor_hash: *anchor,
+                                    anchor_h,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            VouchGrindFor::Ground => {
+                if self.ground.is_some() {
+                    println!("M8NET vouch grind hit but the ground slot is occupied — discarding the fresh face");
+                } else {
+                    println!("M8NET vouch grind hit held as ground anchor_h={anchor_h}");
+                    self.ground = Some(VouchGroundClaim {
+                        face_hex,
+                        anchor_hash: *anchor,
+                        anchor_h,
+                    });
+                }
+            }
+        }
+        self.grinding = None;
+        self.journal();
+    }
+}
+
+/// Re-assert cadence cap per claim (S3 §2.2): a typed-refusal poison loop
+/// cannot re-buffer forever.
+const VOUCH_MAX_REASSERTS: u8 = 8;
 
 /// Payment serialization: at most one funding tx may be in flight. Until the
 /// predecessor confirms (the pool's fwd ack), a following round's payment
@@ -3222,13 +6012,16 @@ fn require_template_bits(tbits: u8) -> u8 {
 const NODE_ERR: &str = "node: ";
 
 // named aliases for the two wide protocol tuple types (clippy
-// type_complexity; layout and semantics unchanged).
+// type_complexity; layout and semantics unchanged). The in-flight hit
+// carries its face hex so a stale-class rejection can arm the M-b
+// ready-hit slot.
 type InFlightHit = (
     u64,
     String,
     u64,
     f64,
     Vec<i64>,
+    String,
     std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
 );
 type TemplateOffer = (
@@ -3239,11 +6032,97 @@ type TemplateOffer = (
     Vec<tnet_core::v03::TxV03>,
     Vec<tnet_core::v03::SealV03>,
     Vec<String>,
-    Vec<tnet_core::v03::VouchV03>,
+    // the DUAL-FORM echo entries (FULL claims and, at batch-active heights,
+    // 97-byte REF pointers the node assembled — the producer skips Refs for
+    // every decision and the body carries them face-for-face)
+    Vec<tnet_core::v03::VouchEntryV03>,
     Vec<String>,
     Option<u64>,
     Option<u64>,
 );
+
+/// Parse one `{"template"}` reply into the offer tuple (doc-89 §3.1: the
+/// same face a cache hit serves, so a cached draft and a fresh fetch are
+/// indistinguishable downstream). Node-origin errors carry the NODE_ERR
+/// prefix so downstream classification can tell a node refusal from a LOCAL
+/// parse error — both used to collide on the bare substring "seal", and a
+/// parse failure then mutated the seal memory (dropping real escrow) with
+/// no chain disagreement anywhere.
+fn parse_template_offer(v: &serde_json::Value, miner_hex: &str) -> Result<TemplateOffer, String> {
+    if let Some(err) = v.get("err").and_then(|e| e.as_str()) {
+        return Err(format!("{NODE_ERR}{err}"));
+    }
+    let t = v.get("template").ok_or("missing template key")?;
+    let height = t["height"].as_u64().ok_or("template height")?;
+    let prev = t["prev"].as_str().ok_or("template prev")?.to_string();
+    let bits =
+        u8::try_from(t["bits"].as_u64().ok_or("template bits")?).map_err(|e| format!("bits: {e}"))?;
+    // S2-a pin 1 (bits three-site fix): impossible difficulty is node
+    // confusion, not a slow day — refuse the template for the round
+    // (the fail-closed fallback below owns the loud pause). The
+    // domain is [1, BITS_MAX], deliberately NOT ">= START_BITS": the
+    // retarget legitimately walks below the genesis 4 (v1 clamps at
+    // BITS_MIN=2, v2 at 1 — bits_for_height), and mining at
+    // retargeted-low bits is the chain working as designed.
+    if bits == 0 || bits as u32 > tnet_core::BITS_MAX {
+        return Err(format!(
+            "template bits {bits} outside the protocol domain [1, {}]",
+            tnet_core::BITS_MAX
+        ));
+    }
+    let sr = match t["state_root"].as_str() {
+        Some(x) if !x.is_empty() => {
+            let b = tnet_core::tx::hex_to_bytes(x).map_err(|e| format!("state_root hex: {e}"))?;
+            Some(<[u8; 32]>::try_from(b).map_err(|_| "state_root not 32B")?)
+        }
+        _ => None,
+    };
+    let mut txs = Vec::new();
+    for x in t["txs"].as_array().ok_or("missing template txs")? {
+        let b = tnet_core::tx::hex_to_bytes(x.as_str().ok_or("tx hex")?)
+            .map_err(|e| format!("tx hex: {e}"))?;
+        txs.push(tnet_core::v03::decode_tx_v03(&b)?);
+    }
+    // seals_echo: the wire hex of the seals that entered the state
+    // root — the block must carry exactly these, byte for byte
+    let mut seals = Vec::new();
+    let mut seals_hex = Vec::new();
+    for x in t["seals_echo"].as_array().ok_or("missing seals_echo")? {
+        let hex = x.as_str().ok_or("seals_echo entry")?.to_string();
+        let b = tnet_core::tx::hex_to_bytes(&hex).map_err(|e| format!("seal hex: {e}"))?;
+        let dec = tnet_core::v03::decode_seal_v03(&b)?;
+        // template-fidelity, typed: the echo must re-encode
+        // byte-for-byte to what the node used for the state root
+        // (this check used to live behind loop-side asserts that
+        // panicked on encoder skew — a crash-restart loop instead
+        // of a typed round skip)
+        let re = tnet_core::v03::encode_seal_v03(&dec).map_err(|e| format!("seal re-encode: {e}"))?;
+        if hexs(&re) != hex {
+            return Err("seal echo does not re-encode byte-identically (encoder skew)".into());
+        }
+        seals.push(dec);
+        seals_hex.push(hex);
+    }
+    // vouches_echo: the verified vouch ENTRIES riding this
+    // draft — see vouches_of_template (DEFAULT EMPTY: a pre-vouch
+    // template carries no field, byte-compatible both ways; the
+    // height gates the dual-form REF echo at the batch activation)
+    let (vouches, vouches_hex) = vouches_of_template(t, height)?;
+    // the escrow leaf is keyed by (address, height): a root computed
+    // for another miner can never match ours — assert the echo
+    if t["miner"].as_str().ok_or("template miner")? != miner_hex {
+        return Err("template miner is not us".into());
+    }
+    // the fee face: the schedule demand and the
+    // fee_burned claim for THIS tx set, priced under the same lock.
+    // Options: absent on pre-fee-face nodes (the poll fallback
+    // covers those).
+    let tf_base = t["base_fee"].as_u64();
+    let tf_burned = t["fee_burned"].as_u64();
+    Ok((
+        height, prev, bits, sr, txs, seals, seals_hex, vouches, vouches_hex, tf_base, tf_burned,
+    ))
+}
 
 /// Epoch-1 interim window (S2-a pin 8, bits three-site fix ②): with no
 /// template, mining on the genesis START_BITS floor is only allowed while
@@ -3738,6 +6617,102 @@ impl std::io::Write for NodeLink {
     }
 }
 
+/// One request/response line over the REUSED node link (doc-89 §3.2). The
+/// slot holds the long-lived connection between the sequential in-loop
+/// faces (tip poll, vouch tick's tip face, template fetch): a miss dials
+/// once, every later request rides the warm link, and any transport error
+/// resets the slot so the next request dials fresh. The per-request read
+/// timeout stays (set before every write — the historical semantics), and
+/// the wire shape is unchanged: one JSON request line in, one JSON reply
+/// line out (the node RPC answers strictly one line per request, so the
+/// temporary BufReader cannot swallow a pipelined reply).
+fn node_roundtrip(
+    node_rpc: &str,
+    link_slot: &mut Option<NodeLink>,
+    req_line: &str,
+    read_timeout: std::time::Duration,
+) -> Result<String, String> {
+    use std::io::Write as _;
+    if link_slot.is_none() {
+        *link_slot = Some(dial_node(node_rpc, None)?);
+    }
+    let outcome = (|| -> Result<String, String> {
+        let link = link_slot.as_mut().expect("link dialed above");
+        link.set_read_timeout(Some(read_timeout))
+            .map_err(|e| format!("set_read_timeout: {e}"))?;
+        link.write_all(format!("{req_line}\n").as_bytes())
+            .map_err(|e| format!("send: {e}"))?;
+        let mut r = std::io::BufReader::new(&mut *link);
+        let mut line = String::new();
+        read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
+        Ok(line.trim().to_string())
+    })();
+    if outcome.is_err() {
+        // a broken or half-open link poisons every later request on it:
+        // drop it here so the next roundtrip dials fresh (the template
+        // cache invalidation travels with the caller's own error face)
+        *link_slot = None;
+    }
+    outcome
+}
+
+/// One cached template offer (doc-89 §3.1). The key mirrors what the node
+/// folds into the template at fetch time: the height to mine, the tip hash
+/// the draft builds on, and the requested seal candidate list. The rest of
+/// the offer — mempool txs, vouch echo, the checkpoint state root (keyed by
+/// our own miner address in the request) — is either pinned transitively by
+/// that triple or legal to reuse within one tip: acceptance checks the
+/// block body against its own state root, not against the fetch time, so a
+/// same-key cached draft mines an equally valid block.
+struct TplCache {
+    key: (u64, String, String),
+    offer: TemplateOffer,
+    fetched_at: std::time::Instant,
+}
+
+/// The template cache key: (height, tip hash, requested seals), the seals
+/// joined in order (order matters — the node folds them into the state root
+/// in the given order, so a re-ordered list is a different request face).
+fn tpl_cache_key(height: u64, prev_hex: &str, tpl_seals: &[String]) -> (u64, String, String) {
+    (height, prev_hex.to_string(), tpl_seals.join(","))
+}
+
+/// True when the cached offer answers this key (same height, same tip hash,
+/// same requested seals) — the skip-the-request face of doc-89 §3.1. A cold
+/// cache never matches.
+fn tpl_cache_matches(cache: &Option<TplCache>, key: &(u64, String, String)) -> bool {
+    cache.as_ref().map(|c| &c.key == key).unwrap_or(false)
+}
+
+/// Fold a fetch outcome into the cache (doc-89 §3.1 invalidations ② ③ ⑤):
+/// success arms the key, ANY failure — transport, decode, or the node's own
+/// NODE_ERR face — drops a previous entry, so a stale cache never outlives
+/// the error that says the world moved.
+fn tpl_cache_apply_fetch(
+    cache: &mut Option<TplCache>,
+    key: (u64, String, String),
+    fetched: &Result<TemplateOffer, String>,
+) {
+    match fetched {
+        Ok(offer) => {
+            *cache = Some(TplCache {
+                key,
+                offer: offer.clone(),
+                fetched_at: std::time::Instant::now(),
+            });
+        }
+        Err(_) => *cache = None,
+    }
+}
+
+/// The `tip = None` face (doc-89 §3.1 invalidation ④): every forced tip
+/// refresh — a hit commit, an accepted hit answer, any error-driven skip —
+/// also drops the template cache, so the next round re-fetches even when
+/// the chain has not moved yet.
+fn tpl_cache_force_refresh(cache: &mut Option<TplCache>) {
+    *cache = None;
+}
+
 /// The node's acct face for one address: (balance, nonce, registered) —
 /// the fwd liquidity mirror and the tx nonce read from the same face the
 /// pool uses.
@@ -3840,6 +6815,7 @@ mod fwd_tx {
                 amount,
                 ops: vec![BatchOp::Send { to: *to, amount }],
                 gov: None,
+                challenge: None,
                 first_pk: witness,
                 sig: Vec::new(),
             },
@@ -3981,38 +6957,76 @@ fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// per the recorded vouches_echo spec decision: parse the template's vouch echo — wire hex faces to decoded
-/// vouches, paired with their hex (the miner asserts face-for-face on
-/// re-encode). DEFAULT EMPTY: a pre-vouch template carries no field and the
-/// miner mines an empty vouch body, byte-compatible with old nodes in both
-/// directions. Fail-closed: any malformed entry fails the whole round —
-/// never a silently half-populated body.
-fn vouches_of_template(
+/// per the recorded vouches_echo spec decision + the B5 batched-claim
+/// adjudication: parse the template's vouch echo into DUAL-FORM entries —
+/// each wire hex face decodes by the node's own per-entry dispatch
+/// ([`tnet_core::v03::decode_vouch_entry_face`]: 4756 → FULL claim, 97 →
+/// REF pointer to an already-tabled claim), paired with its hex (the miner
+/// asserts face-for-face on re-encode). DEFAULT EMPTY: a pre-vouch template
+/// carries no field and the miner mines an empty vouch body, byte-compatible
+/// with old nodes in both directions. Fail-closed: any malformed entry fails
+/// the whole round — never a silently half-populated body. A REF face is
+/// legal only at a batch-active height (the same gate the body encoder
+/// enforces): there it rides the body face-for-face and is SKIPPED for every
+/// producer decision — the node is telling the miner "this claim is already
+/// tabled", not "your claim was rejected"; the producer never builds or
+/// submits a REF itself (design seam #6). `batch_activation` is the
+/// injectable test seam (the `*_from` convention): the shipped wrapper reads
+/// the protocol constant.
+fn vouches_of_template_from(
     t: &serde_json::Value,
-) -> Result<(Vec<tnet_core::v03::VouchV03>, Vec<String>), String> {
-    let mut vouches = Vec::new();
+    height: u64,
+    batch_activation: Option<u64>,
+) -> Result<(Vec<tnet_core::v03::VouchEntryV03>, Vec<String>), String> {
+    let batch_active = tnet_core::v03::vouch_batch_active_from(batch_activation, height);
+    let mut entries = Vec::new();
     let mut hex = Vec::new();
     if let Some(arr) = t["vouches_echo"].as_array() {
+        if arr.len() > tnet_core::v03::MAX_VOUCHES {
+            return Err(format!(
+                "vouches count {} exceeds MAX_VOUCHES={}",
+                arr.len(),
+                tnet_core::v03::MAX_VOUCHES
+            ));
+        }
         for x in arr {
             let h = x
                 .as_str()
                 .ok_or("vouches_echo entry")?
                 .to_string();
             let b = tnet_core::tx::hex_to_bytes(&h).map_err(|e| format!("vouch hex: {e}"))?;
-            let dec = tnet_core::v03::decode_vouch_v03(&b)?;
+            let dec = tnet_core::v03::decode_vouch_entry_face(&b)?;
+            // a REF echo before the batch activation height is node confusion
+            // (the node's own codec refuses to write one there): typed round
+            // skip, not a body the assembler would refuse
+            if matches!(dec, tnet_core::v03::VouchEntryV03::Ref(_)) && !batch_active {
+                return Err(
+                    "ref-form vouch echo is fail-closed before the batch activation height".into(),
+                );
+            }
             // template-fidelity, typed: the echo must re-encode byte-for-byte
             // (encoder skew = a typed round skip, not a panic later at the
-            // assemble site)
-            let re = tnet_core::v03::encode_vouch_v03(&dec)
+            // assemble site) — both forms, FULL and REF alike
+            let re = tnet_core::v03::vouch_entry_face_bytes(&dec)
                 .map_err(|e| format!("vouch re-encode: {e}"))?;
             if hexs(&re) != h {
                 return Err("vouch echo does not re-encode byte-identically (encoder skew)".into());
             }
-            vouches.push(dec);
+            entries.push(dec);
             hex.push(h);
         }
     }
-    Ok((vouches, hex))
+    Ok((entries, hex))
+}
+
+/// Shipped-gate wrapper: the batch activation is the protocol constant
+/// (`None` today — every height refuses a REF echo, byte-path identical to
+/// the pre-batch miner; the flip is a release constant, not a code change).
+fn vouches_of_template(
+    t: &serde_json::Value,
+    height: u64,
+) -> Result<(Vec<tnet_core::v03::VouchEntryV03>, Vec<String>), String> {
+    vouches_of_template_from(t, height, tnet_core::v03::VOUCH_BATCH_ACTIVATION_HEIGHT)
 }
 
 /// Verify-connection cap bookkeeping: the count is incremented at accept and
@@ -4103,6 +7117,73 @@ fn hit_submit_once(
             continue;
         }
     }
+}
+
+/// N1 (verify_rpc yield): the hit face carries this miner's verify RPC as
+/// the L2 primary-delegation advertisement ONLY while the local verify
+/// queue is EMPTY. A busy queue means the ordering's recompute would land
+/// behind queued committee verdicts on the same GPU — advertising then
+/// would stall both the verdicts (N1's yield must never starve them) and
+/// the hit's own acceptance. Omitting the field is wire-compatible both
+/// ways (old orderings ignore it; a present-or-absent field is the same
+/// optional face) and the ordering falls back to its configured verifier.
+fn hit_req(face_hex: &str, advertise_verify_rpc: bool, listen: &str) -> serde_json::Value {
+    if advertise_verify_rpc {
+        serde_json::json!({"hit": {"face": face_hex, "verify_rpc": listen}})
+    } else {
+        serde_json::json!({"hit": {"face": face_hex}})
+    }
+}
+
+/// The capped same-face background submit (V2-1/V2-2): the ordering answers
+/// hitr only after its GPU recompute — which asks THIS loop to serve a
+/// verify job — so the blocking read rides a background thread and the main
+/// loop keeps draining; a quiet reply re-submits the SAME face (attempts
+/// capped by TN_HIT_SUBMIT_ATTEMPTS, backoff 2/4/8s). The answer is
+/// consumed at the loop top.
+fn spawn_hit_submit(
+    node_rpc: &str,
+    req: serde_json::Value,
+) -> std::sync::mpsc::Receiver<Result<serde_json::Value, String>> {
+    let (hit_tx, hit_rx) = std::sync::mpsc::channel::<Result<serde_json::Value, String>>();
+    {
+        let node_rpc = node_rpc.to_string();
+        std::thread::spawn(move || {
+            let answer = (|| -> Result<serde_json::Value, String> {
+                let attempts: u32 = std::env::var("TN_HIT_SUBMIT_ATTEMPTS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(3)
+                    .clamp(1, 5);
+                let quiet: u64 = std::env::var("TN_HIT_REPLY_QUIET_S")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    // 0 → set_read_timeout(ZERO) is Err(InvalidInput) in
+                    // std, which failed EVERY attempt before the request
+                    // was even written; huge values parked the hit (and
+                    // mining) for that long. Sane window: 1..=600s.
+                    .unwrap_or(12)
+                    .clamp(1, 600);
+                let mut last_err = String::new();
+                for attempt in 1..=attempts {
+                    if attempt > 1 {
+                        let backoff = 2u64.saturating_pow(attempt - 1).min(8);
+                        eprintln!(
+                            "M8NET hit: quiet reply — resubmit attempt {attempt}/{attempts} (same face, nonce unchanged) after {backoff}s"
+                        );
+                        std::thread::sleep(std::time::Duration::from_secs(backoff));
+                    }
+                    match hit_submit_once(&node_rpc, &req, quiet) {
+                        Ok(v) => return Ok(v),
+                        Err(e) => last_err = e,
+                    }
+                }
+                Err(last_err)
+            })();
+            let _ = hit_tx.send(answer);
+        });
+    }
+    hit_rx
 }
 
 /// True when the node's current tip hash equals `hash_hex` (V2-1 recovered-hit
@@ -4808,6 +7889,178 @@ fn hexb_v(s: &str) -> Result<Vec<u8>, String> {
     prev_hex_bytes(s)
 }
 
+/// True when the listen address part of "addr:port" is loopback-only.
+/// IPv6 bracket forms ("[::1]:9121") are handled; bare addresses pass
+/// through for callers that bind without a port.
+fn bind_is_loopback(listen: &str) -> bool {
+    let addr = match listen.rsplit_once(':') {
+        Some((a, p)) => {
+            if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() {
+                a
+            } else {
+                listen
+            }
+        }
+        None => listen,
+    };
+    let addr = addr.trim_start_matches('[').trim_end_matches(']');
+    addr == "localhost" || addr.starts_with("127.") || addr == "::1"
+}
+
+/// Constant-time byte equality: every byte of both inputs is consumed
+/// regardless of where they differ (a length mismatch returns early — the
+/// encoded token length is public on the wire anyway).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// Auth decision for one verify request: Ok(()) passes the gate; Err(text)
+/// is the typed wire refusal the connection handler answers fail-closed.
+/// `auth_field` is the request's top-level "auth" member (hex-encoded).
+fn verify_auth_check(want: Option<&[u8]>, auth_field: Option<&str>) -> Result<(), &'static str> {
+    let Some(want) = want else {
+        return Ok(()); // no token configured - the historical open face
+    };
+    let Some(s) = auth_field else {
+        return Err("verify auth: missing token");
+    };
+    match hexb_v(s) {
+        Ok(got) if ct_eq(&got, want) => Ok(()),
+        Ok(_) => Err("verify auth: token mismatch"),
+        Err(_) => Err("verify auth: bad token hex"),
+    }
+}
+
+/// The verdict-version golden tests: below the pin the helper IS the
+/// shipped v1 call (byte-identity), at/after it the v2 preimage binds the
+/// measured duration.
+#[cfg(test)]
+mod vr_sig_version_tests {
+    use super::*;
+
+    fn pin() -> u64 {
+        tnet_core::v03::VERIFY_COMMITTEE_ACTIVATION_HEIGHT
+            .expect("verify-committee pin must be pinned in this tree")
+    }
+
+    fn fields(height: u64) -> (Vec<u8>, Vec<u8>, tnet_core::keys::VrSignFields<'static>) {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x5Eu8; 32]);
+        let mut miner = [0u8; 33];
+        miner.copy_from_slice(&tnet_core::v03::addr_bytes_of_pk(&pk));
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&hexb_v(&"11".repeat(32)).expect("hex"));
+        let f: tnet_core::keys::VrSignFields<'static> = tnet_core::keys::VrSignFields {
+            seed: Box::leak(Box::new(seed)),
+            nonce: 7,
+            height,
+            miner: Box::leak(Box::new(miner)),
+            ok: true,
+            toks: Box::leak(Box::new(vec![7i64, 100, 200, 151_935])),
+            logits_digest_hex: Box::leak(Box::new("ab".repeat(32))),
+            pow_digest_hex: Box::leak(Box::new("cd".repeat(32))),
+            prompt_sha_hex: Box::leak(Box::new("ef".repeat(32))),
+            extra: Box::leak(Box::new(Vec::new())),
+        };
+        (sk, pk, f)
+    }
+
+    /// The golden: below the pin the helper's bytes are EXACTLY the
+    /// shipped v1 call — deterministic ML-DSA-87 under the same preimage.
+    #[test]
+    fn below_pin_signs_byte_identical_v1() {
+        let (sk, _pk, f) = fields(pin() - 1);
+        let golden = tnet_core::keys::vr_sig_sign(&sk, &f).expect("v1 sign");
+        let got = vr_sig_sign_for_height(&sk, &f, pin() - 1, 123_456).expect("helper sign");
+        assert_eq!(got, golden, "below-pin bytes must equal the shipped v1 call");
+    }
+
+    /// At/after the pin the v2 preimage ([0x02]-prefixed v1 sequence plus
+    /// the u64-LE duration) is used — and it differs from v1 for the same
+    /// fields.
+    #[test]
+    fn at_and_after_pin_signs_v2_with_duration() {
+        let (sk, _pk, f) = fields(pin());
+        let v2 = vr_sig_sign_for_height(&sk, &f, pin(), 123_456).expect("v2 sign");
+        let v2_expected = tnet_core::keys::vr_sig_sign_v2(&sk, &f, 123_456).expect("core v2 sign");
+        assert_eq!(v2, v2_expected, "at-pin bytes must be the core v2 signature");
+        let after = vr_sig_sign_for_height(&sk, &f, pin() + 1, 9).expect("v2 sign");
+        assert_eq!(after, tnet_core::keys::vr_sig_sign_v2(&sk, &f, 9).expect("core v2 sign"));
+        let v1 = tnet_core::keys::vr_sig_sign(&sk, &f).expect("v1 sign");
+        assert_ne!(v2, v1, "the v2 signature binds the duration — it must differ");
+        // the node side must accept exactly this pair through the v2
+        // verifier (duration binds — a different duration fails)
+        assert!(tnet_core::keys::vr_sig_verify_v2(&_pk, &f, 123_456, &v2));
+        assert!(!tnet_core::keys::vr_sig_verify_v2(&_pk, &f, 123_457, &v2));
+    }
+
+    /// The measured duration rides the JSON face only on the v2 face — a
+    /// legacy (below-pin) answer keeps its byte-identical shape.
+    #[test]
+    fn duration_face_only_on_v2() {
+        let mut r = serde_json::json!({"vr": {"ok": true}});
+        attach_duration_face(false, &mut r, 42_000);
+        assert!(r["vr"].get("duration_ms").is_none(), "no duration key below the pin");
+        attach_duration_face(true, &mut r, 42_000);
+        assert_eq!(r["vr"]["duration_ms"].as_u64(), Some(42_000));
+    }
+}
+
+#[cfg(test)]
+mod verify_auth_tests {
+    use super::*;
+
+    #[test]
+    fn ct_eq_matches_only_equal_length_and_content() {
+        assert!(ct_eq(b"abcd", b"abcd"));
+        assert!(!ct_eq(b"abcd", b"abce"));
+        assert!(!ct_eq(b"abcd", b"abc"));
+        assert!(!ct_eq(b"", b"a"));
+        assert!(ct_eq(b"", b""));
+    }
+
+    #[test]
+    fn bind_loopback_covers_the_safe_forms_only() {
+        assert!(bind_is_loopback("127.0.0.1:9121"));
+        assert!(bind_is_loopback("127.9.9.9:9121"));
+        assert!(bind_is_loopback("localhost:9121"));
+        assert!(bind_is_loopback("[::1]:9121"));
+        assert!(!bind_is_loopback("0.0.0.0:9121"));
+        assert!(!bind_is_loopback("192.168.1.40:9121"));
+        assert!(!bind_is_loopback("[fe80::1]:9121"));
+    }
+
+    #[test]
+    fn auth_gate_typing_is_fail_closed() {
+        let want = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let hex = hexs(&want);
+        // unconfigured face: everything passes, the historical behavior
+        assert!(verify_auth_check(None, None).is_ok());
+        assert!(verify_auth_check(None, Some("junk")).is_ok());
+        // configured face: exact match passes
+        assert!(verify_auth_check(Some(&want), Some(&hex)).is_ok());
+        // everything else answers its typed refusal
+        assert_eq!(
+            verify_auth_check(Some(&want), None).unwrap_err(),
+            "verify auth: missing token"
+        );
+        assert_eq!(
+            verify_auth_check(Some(&want), Some("zz")).unwrap_err(),
+            "verify auth: bad token hex"
+        );
+        assert_eq!(
+            verify_auth_check(Some(&want), Some(&hexs(&[9u8; 16]))).unwrap_err(),
+            "verify auth: token mismatch"
+        );
+    }
+}
+
 #[cfg(test)]
 mod seal_memory_tests {
     // Probe for the 2026-11-18 DoubleSeal self-slash fix: chain-known mined
@@ -5316,8 +8569,10 @@ mod mined_log_tests {
 mod vouch_echo_tests {
     use super::*;
 
-    /// the miner's vouches_echo parse — a real signed face round
-    /// trips (decode + hex passthrough), a MISSING field is an empty body
+    /// the miner's vouches_echo parse at the SHIPPED gate — a real signed
+    /// face round trips (decode + hex passthrough, exact FULL equality: the
+    /// byte-identity pin — the fixed-4756 decode path is judgment-for-
+    /// judgment the pre-batch miner's), a MISSING field is an empty body
     /// (byte-compatible with pre-vouch templates), and any malformed entry
     /// fails the round fail-closed.
     #[test]
@@ -5327,6 +8582,11 @@ mod vouch_echo_tests {
         let mut v = tnet_core::v03::VouchV03 {
             signer: tnet_core::v03::addr_bytes_of_pk(&pk),
             block_hash: [7; 32],
+            // the work claim rides the signature, so the round-trip face
+            // carries deterministic zero work fields (this fixture proves
+            // the echo parse, not the work gate)
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: vec![],
         };
         tnet_core::v03::sign_vouch(&sk, &pk, &mut v).expect("vouch sign");
@@ -5334,30 +8594,130 @@ mod vouch_echo_tests {
 
         // one valid entry: decodes, hex passthrough intact
         let t = serde_json::json!({"vouches_echo": [face_hex.as_str()]});
-        let (vouches, hex) = vouches_of_template(&t).expect("parse");
+        let (vouches, hex) = vouches_of_template(&t, 0).expect("parse");
         assert_eq!(vouches.len(), 1);
-        assert_eq!(vouches[0], v, "decoded vouch matches the signed original");
+        assert_eq!(
+            vouches[0],
+            tnet_core::v03::VouchEntryV03::Full(v),
+            "decoded entry matches the signed original, FULL form"
+        );
         assert_eq!(hex, vec![face_hex.clone()]);
 
         // missing field (pre-vouch template): empty, no error
-        let (vouches, hex) = vouches_of_template(&serde_json::json!({})).expect("parse");
+        let (vouches, hex) = vouches_of_template(&serde_json::json!({}), 0).expect("parse");
         assert!(vouches.is_empty() && hex.is_empty(), "missing field == empty body");
 
         // explicit empty array: same
         let (vouches, hex) =
-            vouches_of_template(&serde_json::json!({"vouches_echo": []})).expect("parse");
+            vouches_of_template(&serde_json::json!({"vouches_echo": []}), 0).expect("parse");
         assert!(vouches.is_empty() && hex.is_empty());
 
         // malformed entry (bad hex): fail-closed for the round
-        assert!(vouches_of_template(&serde_json::json!({"vouches_echo": ["zz"]})).is_err());
-        // right length, wrong shape (truncated face): fail-closed
+        assert!(vouches_of_template(&serde_json::json!({"vouches_echo": ["zz"]}), 0).is_err());
+        // right length +1, wrong shape (length outside {97, 4756}): fail-closed
         let short = &face_hex[..face_hex.len() - 2];
         assert!(
-            vouches_of_template(&serde_json::json!({"vouches_echo": [short]})).is_err(),
+            vouches_of_template(&serde_json::json!({"vouches_echo": [short]}), 0).is_err(),
             "a truncated face must fail the round"
         );
         // a non-string entry: fail-closed
-        assert!(vouches_of_template(&serde_json::json!({"vouches_echo": [1]})).is_err());
+        assert!(vouches_of_template(&serde_json::json!({"vouches_echo": [1]}), 0).is_err());
+        // an echo beyond the body's physical ceiling: fail-closed (typed —
+        // never the assembler's expect)
+        let many = serde_json::json!({
+            "vouches_echo": std::iter::repeat(face_hex.as_str())
+                .take(tnet_core::v03::MAX_VOUCHES + 1)
+                .collect::<Vec<_>>()
+        });
+        let err = vouches_of_template(&many, 0).unwrap_err();
+        assert!(
+            err.contains("exceeds MAX_VOUCHES"),
+            "echo ceiling refusal: {err}"
+        );
+    }
+
+    /// the DUAL-FORM echo (B5 FIX-B): at a batch-active height a template
+    /// carrying mixed FULL/REF entries parses both forms (exact fields), a
+    /// refs-only echo yields zero producer-visible FULL claims (the node is
+    /// saying "already tabled" — the producer learns that from its own
+    /// submit bookkeeping, never from the echo), and a REF at a batch-
+    /// inactive height is a typed round skip — the same judgment the body
+    /// encoder makes (so the shipped wrapper, gate None, refuses a REF at
+    /// every height: pinned dormant).
+    #[test]
+    fn vouches_of_template_dual_form_ref_echo() {
+        // a real signed FULL face + the 97B REF the node would echo for an
+        // already-tabled claim (signer(33) || anchor_hash(32) || digest(32))
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x5Bu8; 32]);
+        let mut v = tnet_core::v03::VouchV03 {
+            signer: tnet_core::v03::addr_bytes_of_pk(&pk),
+            block_hash: [9; 32],
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
+            sig: vec![],
+        };
+        tnet_core::v03::sign_vouch(&sk, &pk, &mut v).expect("vouch sign");
+        let full_hex = hexs(&tnet_core::v03::encode_vouch_v03(&v).expect("encode"));
+        let r = tnet_core::v03::VouchRefV03 {
+            signer: v.signer,
+            anchor_hash: v.block_hash,
+            claim_digest: tnet_core::v03::claim_digest_of_full(&v),
+        };
+        let ref_hex = hexs(&tnet_core::v03::vouch_ref_face_bytes(&r));
+        assert_eq!(ref_hex.len(), 97 * 2, "a REF echo face is exactly 97 bytes");
+
+        // mixed Full/Ref at a batch-active height (injected seam): both forms
+        let t = serde_json::json!({"vouches_echo": [full_hex.as_str(), ref_hex.as_str()]});
+        let (entries, hex) = vouches_of_template_from(&t, 2500, Some(2500)).expect("parse");
+        assert_eq!(
+            entries,
+            vec![
+                tnet_core::v03::VouchEntryV03::Full(v.clone()),
+                tnet_core::v03::VouchEntryV03::Ref(r.clone()),
+            ],
+            "mixed echo parses in body order, both forms exact"
+        );
+        assert_eq!(hex, vec![full_hex.clone(), ref_hex.clone()]);
+
+        // refs-only echo: zero producer-visible FULL claims
+        let t = serde_json::json!({"vouches_echo": [ref_hex.as_str()]});
+        let (entries, hex) = vouches_of_template_from(&t, 2500, Some(2500)).expect("parse");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(hex, vec![ref_hex.clone()]);
+        assert!(
+            entries
+                .iter()
+                .all(|e| matches!(e, tnet_core::v03::VouchEntryV03::Ref(_))),
+            "a refs-only echo yields zero producer-visible FULL claims"
+        );
+
+        // a REF echo below the batch activation height: typed round skip —
+        // the injected seam refuses at its own shut height, and the SHIPPED
+        // wrapper (fired at 300) refuses below 300
+        let t = serde_json::json!({"vouches_echo": [ref_hex.as_str()]});
+        let err = vouches_of_template_from(&t, 2499, Some(2500)).unwrap_err();
+        assert!(
+            err.contains("ref-form vouch echo is fail-closed"),
+            "inactive-height ref refusal: {err}"
+        );
+        for h in [0u64, 299] {
+            assert!(
+                vouches_of_template(&t, h).is_err(),
+                "below the fired gate a REF echo is refused at h={h}"
+            );
+        }
+        for h in [300u64, 2500, u64::MAX] {
+            let (entries, hex) =
+                vouches_of_template(&t, h).expect("the fired gate parses a REF echo");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(hex, vec![ref_hex.clone()]);
+        }
+        // a REF inside a MIXED echo fails the round at an inactive height too
+        let t = serde_json::json!({"vouches_echo": [full_hex.as_str(), ref_hex.as_str()]});
+        assert!(
+            vouches_of_template(&t, 0).is_err(),
+            "a mixed echo with a REF is fail-closed below the batch gate"
+        );
     }
 }
 
@@ -5668,5 +9028,1206 @@ mod hitr_gate_tests {
     #[test]
     fn hashless_without_forwarded_is_an_unknown_face_fatal() {
         assert!(hitr_gate("", false, "abcd1234").is_err());
+    }
+}
+
+/// A3 liveness pins for the vouch producer and the vouch-bearing verdict
+/// job: the wedge watchdog is fed at every extra forward and at every
+/// grind forward, the STOP sentinel breaks a long grind with the drain
+/// loop's graceful-exit semantics (nothing submitted, tip unmarked), and
+/// only a node-accepted submit marks a tip vouched.
+#[cfg(test)]
+mod vouch_producer_liveness_tests {
+    use super::*;
+
+    /// A deterministic never-hitting forward output: the fixture is
+    /// verified at test time, so the pins cannot flake on a digest
+    /// accident.
+    fn miss_fixture() -> (Vec<i64>, String) {
+        let toks = vec![1i64];
+        let ld = "00".repeat(32);
+        assert!(!tnet_core::validate::check_target_v2(
+            &tnet_core::validate::pow_digest_of(&toks, &ld),
+            tnet_core::v03::VOUCH_TARGET_BITS,
+        ), "test fixture must be a miss");
+        (toks, ld)
+    }
+
+    // (a) the verdict answer path: one beat per extra forward, strictly
+    // after each forward completes, in request order.
+    #[test]
+    fn beat_fires_after_each_extra_forward_in_order() {
+        let events = std::cell::RefCell::new(Vec::<&'static str>::new());
+        let seeds: Vec<[u8; 32]> = vec![[1u8; 32], [2u8; 32], [3u8; 32]];
+        let out = extra_forward_answers_with_beats(
+            &seeds,
+            |s| {
+                events.borrow_mut().push("fwd");
+                *s
+            },
+            || events.borrow_mut().push("beat"),
+        );
+        assert_eq!(out, seeds, "answers come back per seed, in request order");
+        assert_eq!(
+            events.into_inner(),
+            vec!["fwd", "beat", "fwd", "beat", "fwd", "beat"],
+            "one beat per extra forward, strictly after each forward completes"
+        );
+    }
+
+    // (a) a legacy request (empty extra_seeds) runs no forward and stamps
+    // nothing — the pre-activation byte path stays silent.
+    #[test]
+    fn no_extra_seeds_runs_no_forward_and_no_beat() {
+        let events = std::cell::RefCell::new(Vec::<&'static str>::new());
+        let out = extra_forward_answers_with_beats(
+            &[],
+            |_s| {
+                events.borrow_mut().push("fwd");
+                [0u8; 32]
+            },
+            || events.borrow_mut().push("beat"),
+        );
+        assert!(out.is_empty());
+        assert!(
+            events.into_inner().is_empty(),
+            "a legacy request adds no forward and no stamp"
+        );
+    }
+
+    // (b) the STOP sentinel breaks the grind at an iteration boundary, far
+    // before the 4096 cap, with nothing to submit.
+    #[test]
+    fn stop_sentinel_breaks_the_grind_before_the_cap() {
+        let (miss_toks, miss_ld) = miss_fixture();
+        let forwards = std::cell::Cell::new(0u32);
+        let stop_calls = std::cell::Cell::new(0u32);
+        let (claim, next_nonce) = grind_vouch_work(
+            &[7u8; 32],
+            &[9u8; 33],
+            100,
+            b"",
+            || {
+                let c = stop_calls.get() + 1;
+                stop_calls.set(c);
+                c > 3 // the sentinel appears after three clean iterations
+            },
+            || false,
+            |_ps, _dr, _prompt| {
+                forwards.set(forwards.get() + 1);
+                Ok((miss_toks.clone(), miss_ld.clone()))
+            },
+            || {},
+        );
+        assert_eq!(
+            forwards.get(), 3,
+            "the grind stops at the STOP boundary, far before the 4096 cap"
+        );
+        assert_eq!(
+            stop_calls.get(), 4,
+            "the sentinel is probed at every iteration boundary"
+        );
+        assert!(claim.is_none(), "an interrupted tick claims nothing to submit");
+        assert_eq!(next_nonce, 103, "resume from the nonce after the completed misses");
+    }
+
+    // (b) every grind forward is followed by a wedge beat: a miss streak
+    // chaining 4096 forwards cannot run silent past the watchdog.
+    #[test]
+    fn grind_feeds_the_wedge_beat_after_each_forward() {
+        let (miss_toks, miss_ld) = miss_fixture();
+        let events = std::cell::RefCell::new(Vec::<&'static str>::new());
+        let (claim, next_nonce) = grind_vouch_work(
+            &[7u8; 32],
+            &[9u8; 33],
+            0,
+            b"",
+            || false,
+            || false,
+            |_ps, _dr, _prompt| {
+                events.borrow_mut().push("fwd");
+                Ok((miss_toks.clone(), miss_ld.clone()))
+            },
+            || events.borrow_mut().push("beat"),
+        );
+        let log = events.into_inner();
+        assert_eq!(log.len(), 8192, "one forward and one beat per iteration to the cap");
+        for (i, e) in log.iter().enumerate() {
+            let want = if i % 2 == 0 { "fwd" } else { "beat" };
+            assert_eq!(e, &want, "strict forward-then-beat alternation at {i}");
+        }
+        assert!(claim.is_none(), "a full miss sweep claims nothing");
+        assert_eq!(next_nonce, 4096, "every miss advances the monotonic nonce");
+    }
+
+    // the derived watchdog budget (watchdog repair, design 39 Option C): the
+    // shipped M8NET_WATCHDOG_SECS window IS the per-unit bound — at in-flight
+    // 0 or 1 the budget is byte-identical to the shipped 660s (wedge
+    // detection latency does not move), a stamp-less 1+17 verdict burst
+    // scales the window with the real workload instead of false-killing
+    // healthy committee legs, the env floor holds at every depth, and the
+    // multiply saturates rather than panicking the supervisor thread.
+    #[test]
+    fn watchdog_budget_is_the_unit_bound_scaled_by_in_flight() {
+        assert_eq!(watchdog_budget_secs(660, 0), 660, "idle: the shipped window");
+        assert_eq!(
+            watchdog_budget_secs(660, 1),
+            660,
+            "one live forward: identical to the shipped budget"
+        );
+        assert_eq!(watchdog_budget_secs(60, 1), 60, "the env floor holds at unit depth");
+        assert_eq!(watchdog_budget_secs(60, 0), 60, "the env floor holds when idle");
+        assert_eq!(
+            watchdog_budget_secs(660, 18),
+            11_880,
+            "a 1+17 stamp-less burst rides the real workload, not a false kill"
+        );
+        assert_eq!(
+            watchdog_budget_secs(u64::MAX, 2),
+            u64::MAX,
+            "the multiply saturates instead of panicking the supervisor"
+        );
+    }
+
+    // the in-flight seat is RAII: one seat per live forward, released on
+    // every exit path, never negative (the release saturates at zero so an
+    // unbalanced future edit degrades the budget to the base window — never
+    // wider than the truth, never a panic).
+    #[test]
+    fn forward_guard_takes_and_releases_its_seat() {
+        assert_eq!(
+            FORWARDS_IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "tests enter with no forward seated"
+        );
+        let a = ForwardInFlightGuard::take();
+        let b = ForwardInFlightGuard::take();
+        assert_eq!(
+            FORWARDS_IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "two live forwards hold two seats"
+        );
+        drop(b);
+        assert_eq!(
+            FORWARDS_IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "one completion releases exactly one seat"
+        );
+        drop(a);
+        assert_eq!(
+            FORWARDS_IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the last completion clears the counter"
+        );
+    }
+
+    // the hit face (kept byte-identical): the claim carries the hit
+    // iteration's nonce and the forward's own logits digest, and the nonce
+    // advances past the hit.
+    #[test]
+    fn a_hit_claims_and_advances_past_its_nonce() {
+        let hit_ld = (0u64..1_000_000)
+            .map(|n| format!("{n:064x}"))
+            .find(|ld| tnet_core::validate::check_target_v2(
+                &tnet_core::validate::pow_digest_of(&[], ld),
+                tnet_core::v03::VOUCH_TARGET_BITS,
+            ))
+            .expect("a hitting fixture exists within the sweep");
+        let (claim, next_nonce) = grind_vouch_work(
+            &[7u8; 32],
+            &[9u8; 33],
+            5,
+            b"",
+            || false,
+            || false,
+            |_ps, _dr, _prompt| Ok((Vec::new(), hit_ld.clone())),
+            || {},
+        );
+        let (nonce_bytes, ldb) = claim.expect("a cleared target claims the unit");
+        assert_eq!(
+            &nonce_bytes[16..], &5u128.to_be_bytes(),
+            "the claim carries the hit iteration's nonce"
+        );
+        assert_eq!(next_nonce, 6, "the hit consumes its own nonce");
+        assert_eq!(
+            &ldb[..],
+            hexb_v(&hit_ld).unwrap().as_slice(),
+            "the claim's logits digest is the forward's own"
+        );
+    }
+
+    // the verdict-first face (kept byte-identical): a queued verdict job
+    // outranks the grind before any forward.
+    #[test]
+    fn the_committee_queue_outranks_the_grind() {
+        let (claim, next_nonce) = grind_vouch_work(
+            &[7u8; 32],
+            &[9u8; 33],
+            41,
+            b"",
+            || false,
+            || true, // a verdict job sits in the queue
+            |_ps, _dr, _prompt| panic!("the grind must not forward under a queued verdict"),
+            || {},
+        );
+        assert!(claim.is_none());
+        assert_eq!(next_nonce, 41, "the yield leaves the nonce untouched");
+    }
+
+    // (c) only the node's ok:true answer counts as a submitted vouch.
+    #[test]
+    fn only_an_ok_vouch_answer_counts_as_submitted() {
+        assert!(vouch_submit_accepted(r#"{"vouch":{"ok":true,"buffered":3}}"#));
+        // typed refusals from the node's vouch receive route
+        assert!(!vouch_submit_accepted(
+            r#"{"vouch":{"ok":false,"err":"vouches are not active at this height"}}"#
+        ));
+        assert!(!vouch_submit_accepted(
+            r#"{"vouch":{"ok":false,"err":"bad vouch face: bad hex: zz"}}"#
+        ));
+        // transport junk: empty body, undecodable body, wrong verb shape
+        assert!(!vouch_submit_accepted(""), "an empty body is not a submit");
+        assert!(!vouch_submit_accepted("not json"), "an undecodable body is not a submit");
+        assert!(!vouch_submit_accepted(r#"{"err":"unknown verb"}"#), "a missing vouch key is not a submit");
+    }
+}
+
+/// B5 producer state-machine pins (Phase 3b): the lane predicate, the
+/// anchor-relative window arithmetic, the transition table's poison and
+/// re-point rulings, the slice continuation, and the claim journal.
+#[cfg(test)]
+mod vouch_batch_producer_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn fresh_producer() -> VouchProducer {
+        VouchProducer {
+            journal_path: std::env::temp_dir().join(format!(
+                "m8net-vouch-machine-{}-{:?}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn ground(face: &str, anchor_hash: [u8; 32], anchor_h: u64) -> VouchGroundClaim {
+        VouchGroundClaim {
+            face_hex: face.to_string(),
+            anchor_hash,
+            anchor_h,
+        }
+    }
+
+    fn live(face: &str, anchor_hash: [u8; 32], anchor_h: u64) -> VouchLiveClaim {
+        VouchLiveClaim {
+            face_hex: face.to_string(),
+            anchor_hash,
+            anchor_h,
+            last_submit_tip: anchor_h,
+            reasserts: 0,
+        }
+    }
+
+    /// The tick's injected faces, behavior-configurable per test.
+    struct Io {
+        submit_outcome: VouchSubmitOutcome,
+        submits: RefCell<Vec<String>>,
+        alive_answer: Result<bool, ()>,
+        grinds: RefCell<Vec<(u128, usize, u32)>>,
+        /// the grind stub hits on this call index (0-based); misses otherwise
+        hit_on_call: Option<usize>,
+    }
+
+    impl Io {
+        fn inert() -> Self {
+            Io {
+                submit_outcome: VouchSubmitOutcome::Accepted,
+                submits: RefCell::new(Vec::new()),
+                alive_answer: Ok(true),
+                grinds: RefCell::new(Vec::new()),
+                hit_on_call: None,
+            }
+        }
+    }
+
+    fn tick(p: &mut VouchProducer, tip_h: u64, tip_hash: [u8; 32], io: &Io) {
+        let submit = |face: &str| -> VouchSubmitOutcome {
+            io.submits.borrow_mut().push(face.to_string());
+            io.submit_outcome
+        };
+        let alive = |_hash: &str| -> Result<bool, ()> { io.alive_answer };
+        let grind = |anchor: &[u8; 32],
+                     start_nonce: u128,
+                     bits: usize,
+                     max_forwards: u32|
+         -> (Option<VouchClaim>, u128) {
+            let call = io.grinds.borrow().len() as usize;
+            io.grinds
+                .borrow_mut()
+                .push((start_nonce, bits, max_forwards));
+            let _ = anchor;
+            if Some(call) == io.hit_on_call {
+                let mut nonce_bytes = [0u8; 32];
+                nonce_bytes[16..].copy_from_slice(&start_nonce.to_be_bytes());
+                (Some((nonce_bytes, [0x11u8; 32])), start_nonce + 1)
+            } else {
+                (None, start_nonce + u128::from(max_forwards))
+            }
+        };
+        let sign_encode = |claim: VouchClaim, anchor: [u8; 32]| -> Result<String, String> {
+            Ok(format!("face{}-{}", claim.0[16], hexs(&anchor[..4])))
+        };
+        p.tick(tip_h, tip_hash, 2, grind, submit, alive, sign_encode);
+    }
+
+    // the shipped gates fired at 300: below it every height is the Inert
+    // lane even with TN_VOUCH_DISABLE unset, from 300 the batch lane is
+    // live, and the batch lane outranks the legacy lane when both gates
+    // light.
+    #[test]
+    fn lane_pins_gates_shut_inert_and_batch_outranks_legacy() {
+        for h in [0u64, 1, 249, 250, 299] {
+            assert_eq!(
+                vouch_producer_lane(h),
+                VouchLane::Inert,
+                "below the fired gate the lane must be inert at h={h}"
+            );
+        }
+        for h in [300u64, 2500, u64::MAX - 1] {
+            assert_eq!(
+                vouch_producer_lane(h),
+                VouchLane::BatchPipeline,
+                "the fired batch lane must be live at h={h}"
+            );
+        }
+        // batch beats legacy at the same height (the fire-time flip lights
+        // both; a vouch-only window keeps the legacy per-tip face)
+        assert_eq!(
+            vouch_producer_lane_from(Some(2500), Some(2500), 2500),
+            VouchLane::BatchPipeline
+        );
+        assert_eq!(
+            vouch_producer_lane_from(Some(250), None, 300),
+            VouchLane::LegacyPerTip,
+            "vouch-gate-only heights keep the per-tip lane (the B5 deadlock-window shape)"
+        );
+        assert_eq!(
+            vouch_producer_lane_from(Some(2500), Some(2500), 2499),
+            VouchLane::Inert,
+            "both gates shut below the activation height"
+        );
+    }
+
+    // anchor-relative off-by-one (S3 §1.2/§1.3): carriers [anchor+1,
+    // anchor+K]; tip == anchor+K-1 still submits and still lives; tip ==
+    // anchor+K retires; the guard fails at K.
+    #[test]
+    fn window_off_by_one_pins() {
+        // shipped window (2) face
+        assert!(!vouch_claim_expired_at(10, 10));
+        assert!(!vouch_claim_expired_at(10, 11), "the last carrier is still live");
+        assert!(vouch_claim_expired_at(10, 12), "tip reaching anchor+K retires");
+        assert!(vouch_submit_in_guard(10, 11), "d=1 < K submits");
+        assert!(!vouch_submit_in_guard(10, 12), "d=K cannot cover the next body");
+        assert!(
+            !vouch_submit_in_guard(11, 10),
+            "tip behind the anchor is fail-closed, never submittable"
+        );
+        // batch window (K=8) face through the injectable seams
+        assert!(!vouch_claim_expired_from(100, 107, 8));
+        assert!(vouch_claim_expired_from(100, 108, 8));
+        assert!(vouch_submit_in_guard_from(100, 107, 8));
+        assert!(!vouch_submit_in_guard_from(100, 108, 8));
+    }
+
+    // A3 carried into the machine: a refused submit must NEVER mark the
+    // claim live; a transport failure never poisons the held face.
+    #[test]
+    fn refused_promotion_never_marks_live_and_transport_keeps_the_face() {
+        let mut p = fresh_producer();
+        p.ground = Some(ground("g1", [1u8; 32], 100));
+        let io = Io {
+            submit_outcome: VouchSubmitOutcome::Refused,
+            ..Io::inert()
+        };
+        tick(&mut p, 101, [9u8; 32], &io);
+        assert!(p.live.is_none(), "a refused promotion must not mark live");
+        assert!(p.ground.is_none(), "a typed refusal poisons the claim");
+        assert_eq!(*io.submits.borrow(), vec!["g1".to_string()]);
+
+        let mut p = fresh_producer();
+        p.ground = Some(ground("g2", [1u8; 32], 100));
+        let io = Io {
+            submit_outcome: VouchSubmitOutcome::Transport,
+            ..Io::inert()
+        };
+        tick(&mut p, 101, [9u8; 32], &io);
+        assert!(p.live.is_none(), "a transport failure never marks live");
+        assert!(
+            p.ground.is_some(),
+            "a transport failure keeps the signed face for the next tick"
+        );
+    }
+
+    // the same tick retires an expired live claim and promotes the ground
+    // claim through the guard (S3 §5.3: the promotion rides the death tick).
+    #[test]
+    fn expired_live_promotes_ground_on_the_same_tick() {
+        let mut p = fresh_producer();
+        p.live = Some(live("old", [1u8; 32], 100));
+        p.ground = Some(ground("new", [2u8; 32], 106));
+        let io = Io::inert();
+        // shipped window 2: live expired at tip 102; ground guard: 102-106
+        // is BEHIND its anchor — fail-closed, dropped without a submit
+        tick(&mut p, 102, [9u8; 32], &io);
+        assert!(p.live.is_none(), "the expired live retired");
+        assert!(
+            p.ground.is_none(),
+            "a ground anchored ahead of the tip is fail-closed (never submitted)"
+        );
+        assert_eq!(
+            *io.submits.borrow(),
+            Vec::<String>::new(),
+            "no submit may fire for a claim whose tip is behind its anchor"
+        );
+
+        // the healthy shape: ground anchored BEHIND the tip, inside the guard
+        let mut p = fresh_producer();
+        p.live = Some(live("old", [1u8; 32], 90));
+        p.ground = Some(ground("new", [2u8; 32], 101));
+        let io = Io::inert();
+        tick(&mut p, 102, [9u8; 32], &io);
+        let l = p.live.as_ref().expect("the ground promoted to live");
+        assert_eq!(l.face_hex, "new");
+        assert_eq!(l.last_submit_tip, 102, "the promotion records its submit tip");
+        assert!(p.ground.is_none());
+    }
+
+    // ruled seam #9 (the S3 blocker): a live death with a FOR{GROUND} grind
+    // in flight and no free slot re-points the grind — its product SUBMITS
+    // immediately instead of stalling.
+    #[test]
+    fn live_death_repoints_the_inflight_ground_grind() {
+        let mut p = fresh_producer();
+        p.live = Some(live("old", [1u8; 32], 90));
+        p.grinding = Some(VouchGrindAttempt {
+            anchor: [3u8; 32],
+            anchor_h: 101,
+            purpose: VouchGrindFor::Ground,
+        });
+        let io = Io {
+            hit_on_call: Some(0),
+            ..Io::inert()
+        };
+        // tip 102: the live claim expires (102-90 >= 2); no ground exists, so
+        // the in-flight grind re-points to FOR{LIVE}; the slice hits and the
+        // product submits straight to live
+        tick(&mut p, 102, [3u8; 32], &io);
+        assert!(p.live.is_some(), "the re-pointed grind's product went live");
+        assert_eq!(io.submits.borrow().len(), 1, "exactly one submit fired");
+        assert!(p.grinding.is_none(), "the attempt completed with its hit");
+        assert_eq!(
+            p.next_nonce,
+            2,
+            "the hit consumed its own nonce and the post-claim skip"
+        );
+    }
+
+    // re-assert cadence: due at ceil(K/2) heights past the last submit,
+    // capped at VOUCH_MAX_REASSERTS; a typed refusal poisons the live claim.
+    #[test]
+    fn reassert_fires_on_cadence_and_refusal_poisons() {
+        let mut p = fresh_producer();
+        p.live = Some(live("l1", [1u8; 32], 100));
+        let io = Io::inert();
+        // shipped window 2: reassert every = 1 — due immediately (submit tip
+        // 100, tip 101); the accepted answer advances the cadence marker
+        tick(&mut p, 101, [9u8; 32], &io);
+        assert_eq!(*io.submits.borrow(), vec!["l1".to_string()]);
+        assert_eq!(p.live.as_ref().expect("live held").reasserts, 1);
+
+        // typed refusal at re-assert = a deterministic semantic failure:
+        // the claim dies (poison), nothing stays marked live
+        let mut p = fresh_producer();
+        p.live = Some(live("l2", [1u8; 32], 100));
+        let io = Io {
+            submit_outcome: VouchSubmitOutcome::Refused,
+            ..Io::inert()
+        };
+        tick(&mut p, 101, [9u8; 32], &io);
+        assert!(p.live.is_none(), "a refused re-assert poisons the claim");
+
+        // transport at re-assert keeps the claim and does not poison
+        let mut p = fresh_producer();
+        p.live = Some(live("l3", [1u8; 32], 100));
+        let io = Io {
+            submit_outcome: VouchSubmitOutcome::Transport,
+            ..Io::inert()
+        };
+        tick(&mut p, 101, [9u8; 32], &io);
+        assert!(p.live.is_some(), "a transport failure never poisons");
+    }
+
+    // the reorg probe: a definitive "not held" drops the live claim; a
+    // failed probe (transport) keeps it (fail-safe).
+    #[test]
+    fn reorg_probe_faces() {
+        let mut p = fresh_producer();
+        p.live = Some(live("l1", [1u8; 32], 100));
+        let io = Io {
+            alive_answer: Ok(false),
+            ..Io::inert()
+        };
+        tick(&mut p, 101, [9u8; 32], &io);
+        assert!(p.live.is_none(), "an orphaned anchor drops the claim");
+
+        let mut p = fresh_producer();
+        p.live = Some(live("l2", [1u8; 32], 100));
+        let io = Io {
+            alive_answer: Err(()),
+            ..Io::inert()
+        };
+        tick(&mut p, 101, [9u8; 32], &io);
+        assert!(p.live.is_some(), "a failed probe never kills the claim");
+    }
+
+    // an in-flight grind whose anchor aged past the guard aborts without
+    // burning a slice on the DEAD anchor, and the same tick rebuilds the
+    // attempt re-anchored at the CURRENT tip (S3 §2.2 step 2: abort, then
+    // rebuild per purpose).
+    #[test]
+    fn grind_expiry_aborts_without_a_forward() {
+        let mut p = fresh_producer();
+        p.grinding = Some(VouchGrindAttempt {
+            anchor: [1u8; 32],
+            anchor_h: 100,
+            purpose: VouchGrindFor::Live,
+        });
+        let grinds = RefCell::new(Vec::<(u128, usize, u32)>::new());
+        let submit = |_f: &str| VouchSubmitOutcome::Accepted;
+        let alive = |_h: &str| Ok(true);
+        let grind = |anchor: &[u8; 32], start: u128, bits: usize, max: u32| {
+            grinds
+                .borrow_mut()
+                .push((start, bits, max));
+            let _ = anchor;
+            (None, start + u128::from(max))
+        };
+        let sign = |_c: VouchClaim, _a: [u8; 32]| Ok("face".to_string());
+        p.tick(102, [9u8; 32], 2, grind, submit, alive, sign); // 102-100 >= shipped window 2
+        let calls = grinds.borrow();
+        assert_eq!(calls.len(), 1, "one slice this tick: the REBUILT attempt's");
+        assert_eq!(
+            p.grinding.as_ref().map(|g| (g.anchor, g.anchor_h)),
+            Some(([9u8; 32], 102)),
+            "the fresh attempt re-anchored at the current tip"
+        );
+        assert_eq!(calls[0].0, p.next_nonce - 2, "the rebuilt slice resumed the monotonic nonce");
+    }
+
+    // slice continuation: a miss stores the attempt; the next tick resumes
+    // from the monotonic nonce with the SAME anchor (the anchor never
+    // re-takes the tip mid-attempt — re-anchoring changes the grind target
+    // and every forward already spent is wasted).
+    #[test]
+    fn slice_continuation_keeps_anchor_and_monotonic_nonce() {
+        let mut p = fresh_producer();
+        let anchor = [5u8; 32];
+        tick(&mut p, 200, anchor, &Io::inert()); // opens attempt, misses
+        assert_eq!(p.next_nonce, 2, "the miss slice advanced the monotonic nonce");
+        assert!(
+            p.grinding.is_some(),
+            "the attempt continues across ticks"
+        );
+        let g = p.grinding.clone().expect("attempt held");
+        assert_eq!(g.anchor, anchor, "the anchor never re-takes the tip mid-attempt");
+        assert_eq!(g.anchor_h, 200);
+    }
+
+    // the grind bits ride the single height-derived source at the claim's
+    // FIRST carrying height (anchor+1); the slice budget rides the tick.
+    #[test]
+    fn grind_slice_feeds_height_bits_and_slice_budget() {
+        let mut p = fresh_producer();
+        let grinds = RefCell::new(Vec::<(u128, usize, u32)>::new());
+        let submit = |_f: &str| VouchSubmitOutcome::Accepted;
+        let alive = |_h: &str| Ok(true);
+        let grind = |_a: &[u8; 32], start: u128, bits: usize, max: u32| {
+            grinds.borrow_mut().push((start, bits, max));
+            (None, start + u128::from(max))
+        };
+        let sign = |_c: VouchClaim, _a: [u8; 32]| Ok("face".to_string());
+        p.tick(300, [6u8; 32], 2, grind, submit, alive, sign);
+        let calls = grinds.borrow();
+        assert_eq!(calls.len(), 1, "one slice per tick");
+        assert_eq!(calls[0], (0, tnet_core::v03::vouch_target_bits_at(301), 2));
+    }
+
+    // journal round-trip: a live+ground state persists and restores with the
+    // anchor hashes re-derived from the faces; a foreign-signer line drops.
+    #[test]
+    fn journal_round_trip_restores_live_and_ground() {
+        let path = std::env::temp_dir().join(format!(
+            "m8net-vouch-journal-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        // build two real signed faces with a throwaway keypair
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x5Au8; 32]);
+        let signer = tnet_core::v03::addr_bytes_of_pk(&pk);
+        let face = |anchor: [u8; 32]| -> String {
+            let mut v = tnet_core::v03::VouchV03 {
+                signer,
+                block_hash: anchor,
+                work_nonce: [7u8; 32],
+                work_logits: [8u8; 32],
+                sig: Vec::new(),
+            };
+            tnet_core::v03::sign_vouch(&sk, &pk, &mut v).expect("sign");
+            hexs(&tnet_core::v03::encode_vouch_v03(&v).expect("encode"))
+        };
+        let lh = face([1u8; 32]);
+        let gh = face([2u8; 32]);
+        let mut p = VouchProducer {
+            journal_path: path.clone(),
+            ..Default::default()
+        };
+        p.live = Some(live(&lh, [1u8; 32], 400));
+        p.ground = Some(ground(&gh, [2u8; 32], 401));
+        p.journal();
+        // a second write with identical state must not rewrite (no-op gate)
+        let before = std::fs::read_to_string(&path).expect("journal exists");
+        p.journal();
+        let after = std::fs::read_to_string(&path).expect("journal exists");
+        assert_eq!(before, after, "an unchanged state rewrites nothing");
+
+        let r = VouchProducer::restore(path.clone(), &signer);
+        let l = r.live.as_ref().expect("live restored");
+        assert_eq!(l.face_hex, lh);
+        assert_eq!(l.anchor_hash, [1u8; 32], "the anchor hash rides the face");
+        assert_eq!(l.anchor_h, 400);
+        assert_eq!(l.reasserts, 0, "a restored claim starts its cadence fresh");
+        let g = r.ground.as_ref().expect("ground restored");
+        assert_eq!(g.face_hex, gh);
+        assert_eq!(g.anchor_h, 401);
+
+        // a foreign-signer journal restores nothing (fail-closed)
+        let (sk2, pk2) = tnet_core::keys::keypair_from_seed(&[0xA5u8; 32]);
+        let foreign = tnet_core::v03::addr_bytes_of_pk(&pk2);
+        let fh = {
+            let mut v = tnet_core::v03::VouchV03 {
+                signer: foreign,
+                block_hash: [3u8; 32],
+                work_nonce: [7u8; 32],
+                work_logits: [8u8; 32],
+                sig: Vec::new(),
+            };
+            tnet_core::v03::sign_vouch(&sk2, &pk2, &mut v).expect("sign");
+            hexs(&tnet_core::v03::encode_vouch_v03(&v).expect("encode"))
+        };
+        std::fs::write(&path, format!("L {fh} 500\n")).expect("write journal");
+        let r = VouchProducer::restore(path, &signer);
+        assert!(
+            r.live.is_none() && r.ground.is_none(),
+            "a foreign identity's claim must not resurrect"
+        );
+    }
+}
+
+#[cfg(test)]
+mod verify_rpc_cache_cancel_fastpath_tests {
+    use super::*;
+
+    fn mk_seed(n: u32) -> [u8; 32] {
+        let mut s = [0u8; 32];
+        s[..4].copy_from_slice(&n.to_le_bytes());
+        s
+    }
+
+    fn mk_entry(n: u32) -> SeedCacheEntry {
+        SeedCacheEntry {
+            toks: vec![n, n + 1, n + 2, n + 3],
+            logits_digest: mk_seed(n.wrapping_mul(17).wrapping_add(1)),
+            pow_digest: mk_seed(n.wrapping_mul(31).wrapping_add(2)),
+        }
+    }
+
+    #[test]
+    fn seed_lru_cache_hits_evicts_lru_and_enforces_256_cap() {
+        let mut cache = SeedLruCache::new(SEED_CACHE_CAP);
+        assert_eq!(SEED_CACHE_CAP, 256);
+
+        // Fill to exact capacity 256.
+        for i in 0..256u32 {
+            cache.insert(mk_seed(i), mk_entry(i));
+        }
+        assert_eq!(cache.len(), 256);
+
+        // Touch seed 0 so it becomes MRU (seed 1 is now the LRU entry).
+        assert_eq!(cache.get(&mk_seed(0)), Some(mk_entry(0)));
+
+        // Insert 256 -> must evict seed 1 (LRU), keeping seed 0 (promoted MRU).
+        cache.insert(mk_seed(256), mk_entry(256));
+        assert_eq!(cache.len(), 256);
+        assert!(cache.contains_key(&mk_seed(0)), "MRU-promoted seed 0 must survive");
+        assert!(!cache.contains_key(&mk_seed(1)), "LRU seed 1 must be evicted");
+        assert!(cache.contains_key(&mk_seed(256)));
+
+        // Overwriting an existing key updates its value and promotes it without
+        // growing past capacity.
+        let updated = mk_entry(9999);
+        cache.insert(mk_seed(2), updated.clone());
+        assert_eq!(cache.len(), 256);
+        assert_eq!(cache.get(&mk_seed(2)), Some(updated));
+
+        // Flood 44 more unique seeds (total 300 inserted); cap stays 256.
+        for i in 257..301u32 {
+            cache.insert(mk_seed(i), mk_entry(i));
+        }
+        assert_eq!(cache.len(), 256);
+        assert!(cache.contains_key(&mk_seed(0)), "seed 0 still within 256 MRU window");
+        assert!(cache.contains_key(&mk_seed(2)), "seed 2 still within 256 MRU window");
+        assert!(!cache.contains_key(&mk_seed(3)), "untouched early seed 3 evicted");
+        assert!(cache.contains_key(&mk_seed(300)));
+
+        // Round-trip make_seed_cache_entry matches compute_pow_digest_hex.
+        let toks = vec![42i64, 151_935, 0, 777];
+        let ld = "ab".repeat(32);
+        let pd = compute_pow_digest_hex(&toks, &ld);
+        assert_eq!(pd, tnet_core::validate::pow_digest_of(&toks, &ld));
+        let entry = make_seed_cache_entry(&toks, &ld, &pd).expect("valid cache entry");
+        assert_eq!(
+            entry.toks.iter().map(|&t| t as i64).collect::<Vec<i64>>(),
+            toks
+        );
+        assert_eq!(hexs(&entry.logits_digest), ld);
+        assert_eq!(hexs(&entry.pow_digest), pd);
+    }
+
+    #[test]
+    fn cancel_guard_and_extra_forward_answers_abort_immediately_on_disconnect() {
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let _guard = CancelGuard(std::sync::Arc::clone(&cancelled));
+            assert!(!cancelled.load(std::sync::atomic::Ordering::Acquire));
+        }
+        assert!(
+            cancelled.load(std::sync::atomic::Ordering::Acquire),
+            "RAII CancelGuard must mark cancelled on drop"
+        );
+
+        // Pre-cancelled job runs zero extra forwards and zero beats.
+        let seeds: Vec<[u8; 32]> = (0..5u32).map(mk_seed).collect();
+        let mut ran = 0usize;
+        let mut beats = 0usize;
+        let out = extra_forward_answers_cancellable(
+            &seeds,
+            &cancelled,
+            |_| {
+                ran += 1;
+                Some(1u8)
+            },
+            || beats += 1,
+        );
+        assert!(out.is_none());
+        assert_eq!(ran, 0);
+        assert_eq!(beats, 0);
+
+        // Mid-flight cancellation after seed #1 aborts before seeds #2..#4 run.
+        let live_cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut visited: Vec<[u8; 32]> = Vec::new();
+        let mut live_beats = 0usize;
+        let aborted = extra_forward_answers_cancellable(
+            &seeds,
+            &live_cancel,
+            |s| {
+                visited.push(*s);
+                if visited.len() == 2 {
+                    live_cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Some(*s)
+            },
+            || live_beats += 1,
+        );
+        assert!(aborted.is_none(), "aborted job must return None");
+        assert_eq!(
+            visited,
+            vec![seeds[0], seeds[1]],
+            "remaining seeds #2..#4 must never execute after disconnect"
+        );
+        assert_eq!(live_beats, 2);
+
+        // Uncancelled path runs all seeds in exact order with one beat each.
+        let ok_cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut ok_beats = 0usize;
+        let ok_out = extra_forward_answers_cancellable(
+            &seeds,
+            &ok_cancel,
+            |s| Some(*s),
+            || ok_beats += 1,
+        );
+        assert_eq!(ok_out, Some(seeds));
+        assert_eq!(ok_beats, 5);
+    }
+
+    #[test]
+    fn verify_job_timeout_scales_with_extra_seeds_and_caps_safely() {
+        assert_eq!(verify_job_timeout_secs(0, None), 590);
+        assert_eq!(verify_job_timeout_secs(1, None), 1180);
+        assert_eq!(verify_job_timeout_secs(8, None), 5310);
+        assert_eq!(verify_job_timeout_secs(16, None), 10_030);
+        assert_eq!(
+            verify_job_timeout_secs(100, None),
+            MAX_VERIFY_JOB_TIMEOUT_SECS,
+            "large extra_seeds count must be capped safely"
+        );
+        assert_eq!(verify_job_timeout_secs(3, Some("120")), 480);
+        assert_eq!(
+            verify_job_timeout_secs(2, Some("invalid")),
+            590 * 3,
+            "invalid env override falls back to default base"
+        );
+        assert_eq!(
+            verify_job_timeout_secs(0, Some("3")),
+            590,
+            "sub-minimum env override falls back to default base"
+        );
+    }
+
+    #[test]
+    fn top_k_desc_tie_matches_full_sort_byte_for_byte() {
+        // Deterministic xorshift64 PRNG (zero extra dependencies).
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        // 1. Random vectors across multiple sizes and k values.
+        for &(len, k) in &[
+            (1usize, 1usize),
+            (16, 1),
+            (16, 5),
+            (16, 15),
+            (16, 16),
+            (16, 32),
+            (1_024, 50),
+            (4_096, 64),
+        ] {
+            let v: Vec<i64> = (0..len).map(|_| next_u64() as i64).collect();
+            let full = order_desc_tie(&v);
+            let fast = top_k_desc_tie(&v, k);
+            assert_eq!(
+                fast,
+                full[..k.min(len)],
+                "random vector mismatch for len={len}, k={k}"
+            );
+        }
+
+        // 2. Heavy tie-breaking: 10,000 elements taking only 5 distinct values,
+        //    plus i64::MIN / i64::MAX boundary values.
+        let palette = [i64::MIN, -7i64, 0, 7, i64::MAX];
+        let heavy_ties: Vec<i64> = (0..10_000)
+            .map(|_| palette[(next_u64() as usize) % palette.len()])
+            .collect();
+        for &k in &[1usize, 10, 50, 200, 5_000] {
+            assert_eq!(
+                top_k_desc_tie(&heavy_ties, k),
+                order_desc_tie(&heavy_ties)[..k],
+                "heavy tie-breaking mismatch for k={k}"
+            );
+        }
+
+        // 3. All-equal vector (pure index tie-break -> 0..k).
+        let all_eq = vec![42i64; 512];
+        assert_eq!(top_k_desc_tie(&all_eq, 50), (0..50).collect::<Vec<usize>>());
+
+        // 4. Full Qwen3 vocab size (V = 151,936, k = 50) with mixed ties.
+        let full_vocab: Vec<i64> = (0..151_936)
+            .map(|i| ((next_u64() % 2048) as i64) - 1024 + ((i & 7) as i64))
+            .collect();
+        assert_eq!(
+            top_k_desc_tie(&full_vocab, 50),
+            order_desc_tie(&full_vocab)[..50],
+            "full vocab (151,936) top-50 mismatch"
+        );
+
+        // 5. End-to-end sampler() bit-exactness against reference full-sort
+        //    implementation on heavy-tie logits across multiple draws.
+        let chain = sqrt_chain_host();
+        let log2e = vidi_kernels_ref::tables::LOG2E;
+        let q = 12;
+        let big_q = 30;
+        let mu = 5120i64;
+        let sh = 12i32;
+        let ref_sampler = |logits: &[i64], draw: u64, k: usize| -> usize {
+            let mut v: Vec<i64> = logits.iter().map(|&x| smp1_rne_shift(x * mu, sh)).collect();
+            let order = order_desc_tie(&v);
+            let keep = &order[..k];
+            v = keep.iter().map(|&i| v[i]).collect();
+            let p = softmax_fx(&v, q, big_q, log2e, &chain);
+            consume(&p, keep, draw, q)
+        };
+        let logits: Vec<i64> = (0..4_096)
+            .map(|_| ((next_u64() % 64) as i64 - 32) * 1024)
+            .collect();
+        for draw in [0u64, 1, 2047, 2048, 4095, 0xDEAD_BEEF_CAFE_BABE] {
+            for k in [1usize, 16, 50, 256] {
+                let got = sampler(
+                    &logits,
+                    draw,
+                    Some(mu),
+                    Some(sh),
+                    Some(k),
+                    None,
+                    q,
+                    big_q,
+                    log2e,
+                    &chain,
+                );
+                let want = ref_sampler(&logits, draw, k);
+                assert_eq!(got, want, "sampler mismatch for draw={draw:#x}, k={k}");
+            }
+        }
+    }
+
+    #[test]
+    fn verify_only_wait_wakes_immediately_on_queued_job() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u64>(16);
+        let tx_send = tx.clone();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            tx_send.send(0xCAFE).expect("send verify job");
+        });
+        let t0 = std::time::Instant::now();
+        let got = verify_only_wait_job(&rx, VERIFY_ONLY_POLL_INTERVAL);
+        let elapsed = t0.elapsed();
+        producer.join().expect("join producer");
+        assert_eq!(got, Some(0xCAFE));
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "verify-only idle wait must wake immediately on queued job (<100ms), took {elapsed:?}"
+        );
+
+        // Empty open queue blocks for the bounded poll interval and returns None.
+        let t1 = std::time::Instant::now();
+        let empty = verify_only_wait_job(&rx, std::time::Duration::from_millis(25));
+        assert!(empty.is_none());
+        assert!(
+            t1.elapsed() >= std::time::Duration::from_millis(20),
+            "open idle queue should wait for poll interval before returning None"
+        );
+        drop(tx);
+        assert!(verify_only_wait_job(&rx, VERIFY_ONLY_POLL_INTERVAL).is_none());
+    }
+}
+
+#[cfg(test)]
+mod tpl_cache_matrix {
+    // doc-89 §3.1 acceptance: the cache hit/miss matrix — tip same/changed,
+    // seals same/changed, err invalidation, tip=None forced refresh.
+    use super::*;
+
+    fn offer(h: u64, prev: &str) -> TemplateOffer {
+        (
+            h,
+            prev.to_string(),
+            4u8,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(0u64),
+            Some(0u64),
+        )
+    }
+
+    fn key(h: u64, prev: &str, seals: &[&str]) -> (u64, String, String) {
+        let owned: Vec<String> = seals.iter().map(|s| s.to_string()).collect();
+        tpl_cache_key(h, prev, &owned)
+    }
+
+    /// Same height + same tip hash + same requested seals -> the cache
+    /// serves the offer and no request is implied.
+    #[test]
+    fn cache_hits_when_tip_and_seals_hold() {
+        let mut cache: Option<TplCache> = None;
+        let k = key(2211, "aa55", &[]);
+        tpl_cache_apply_fetch(&mut cache, k.clone(), &Ok(offer(2211, "aa55")));
+        assert!(tpl_cache_matches(&cache, &k));
+        let c = cache.as_ref().expect("armed");
+        assert_eq!(c.offer.0, 2211);
+        assert_eq!(c.offer.1, "aa55");
+        assert!(c.fetched_at.elapsed().as_secs() < 5);
+    }
+
+    /// Tip height moved (a block landed) -> miss, re-fetch.
+    #[test]
+    fn cache_misses_when_tip_height_changes() {
+        let mut cache: Option<TplCache> = None;
+        tpl_cache_apply_fetch(&mut cache, key(2211, "aa55", &[]), &Ok(offer(2211, "aa55")));
+        assert!(tpl_cache_matches(&cache, &key(2211, "aa55", &[])));
+        assert!(!tpl_cache_matches(&cache, &key(2212, "aa55", &[])));
+    }
+
+    /// Tip hash moved at the same height (reroll/reorg face) -> miss.
+    #[test]
+    fn cache_misses_when_tip_hash_changes() {
+        let mut cache: Option<TplCache> = None;
+        tpl_cache_apply_fetch(&mut cache, key(2211, "aa55", &[]), &Ok(offer(2211, "aa55")));
+        assert!(!tpl_cache_matches(&cache, &key(2211, "bb66", &[])));
+    }
+
+    /// Requested seals changed (a seal candidate entered or the queue
+    /// bisected) -> miss, even at the same height and tip.
+    #[test]
+    fn cache_misses_when_requested_seals_change() {
+        let mut cache: Option<TplCache> = None;
+        tpl_cache_apply_fetch(&mut cache, key(2211, "aa55", &[]), &Ok(offer(2211, "aa55")));
+        assert!(!tpl_cache_matches(&cache, &key(2211, "aa55", &["cc77"])));
+        assert!(!tpl_cache_matches(&cache, &key(2211, "aa55", &["cc77", "dd88"])));
+    }
+
+    /// The seals face is order-sensitive: the node folds seals into the
+    /// state root in the given order, so a re-ordered list is a different
+    /// request face and must not hit.
+    #[test]
+    fn seals_key_is_order_sensitive() {
+        assert_ne!(
+            tpl_cache_key(2211, "aa55", &["cc77".to_string(), "dd88".to_string()]),
+            tpl_cache_key(2211, "aa55", &["dd88".to_string(), "cc77".to_string()])
+        );
+    }
+
+    /// A fetch error (node-origin NODE_ERR included) drops the cache — a
+    /// stale cache never outlives the error that says the world moved.
+    #[test]
+    fn fetch_error_invalidates_the_cache() {
+        let mut cache: Option<TplCache> = None;
+        tpl_cache_apply_fetch(&mut cache, key(2211, "aa55", &[]), &Ok(offer(2211, "aa55")));
+        assert!(tpl_cache_matches(&cache, &key(2211, "aa55", &[])));
+        tpl_cache_apply_fetch(
+            &mut cache,
+            key(2211, "aa55", &[]),
+            &Err(format!("{NODE_ERR}seal refused")),
+        );
+        assert!(cache.is_none());
+        assert!(!tpl_cache_matches(&cache, &key(2211, "aa55", &[])));
+    }
+
+    /// A local (transport/decode) fetch error invalidates the same way.
+    #[test]
+    fn transport_error_invalidates_the_cache() {
+        let mut cache: Option<TplCache> = None;
+        tpl_cache_apply_fetch(&mut cache, key(2211, "aa55", &[]), &Ok(offer(2211, "aa55")));
+        tpl_cache_apply_fetch(
+            &mut cache,
+            key(2211, "aa55", &[]),
+            &Err("read: timed out".to_string()),
+        );
+        assert!(cache.is_none());
+    }
+
+    /// `tip = None` (hit commit / any forced refresh) drops the cache: the
+    /// next round re-fetches even though the key would still match.
+    #[test]
+    fn forced_refresh_drops_the_cache() {
+        let mut cache: Option<TplCache> = None;
+        tpl_cache_apply_fetch(&mut cache, key(2211, "aa55", &[]), &Ok(offer(2211, "aa55")));
+        assert!(tpl_cache_matches(&cache, &key(2211, "aa55", &[])));
+        // the loop's hit-commit face (`tip = None`) rides with the cache drop:
+        tpl_cache_force_refresh(&mut cache);
+        assert!(cache.is_none());
+        assert!(!tpl_cache_matches(&cache, &key(2211, "aa55", &[])));
+    }
+
+    /// A cold cache never matches — the first round always fetches.
+    #[test]
+    fn cold_cache_never_matches() {
+        let cache: Option<TplCache> = None;
+        assert!(!tpl_cache_matches(&cache, &key(2211, "aa55", &[])));
+    }
+
+    /// A fresh fetch re-arms the cache after an invalidation (the 30s
+    /// template-unavailable pause must not leave the cache dead forever).
+    #[test]
+    fn fetch_after_invalidation_rearms() {
+        let mut cache: Option<TplCache> = None;
+        tpl_cache_apply_fetch(&mut cache, key(2211, "aa55", &[]), &Ok(offer(2211, "aa55")));
+        tpl_cache_force_refresh(&mut cache);
+        assert!(cache.is_none());
+        tpl_cache_apply_fetch(&mut cache, key(2212, "bb66", &[]), &Ok(offer(2212, "bb66")));
+        assert!(tpl_cache_matches(&cache, &key(2212, "bb66", &[])));
+        assert_eq!(cache.as_ref().expect("armed").offer.0, 2212);
+    }
+
+    /// The parse face a cache hit serves is the same face a fresh fetch
+    /// returns: a full template reply decodes into the offer tuple with
+    /// height/prev/bits carried through (doc-89 keeps the two faces
+    /// indistinguishable downstream).
+    #[test]
+    fn parse_template_offer_carries_the_binding_face() {
+        let v = serde_json::json!({
+            "template": {
+                "height": 2211u64,
+                "prev": "aa55",
+                "bits": 4u64,
+                "state_root": "",
+                "txs": [],
+                "seals_echo": [],
+                "vouches_echo": [],
+                "miner": "aa",
+                "base_fee": 0u64,
+                "fee_burned": 0u64,
+            }
+        });
+        let got = parse_template_offer(&v, "aa").expect("parses");
+        assert_eq!(got.0, 2211);
+        assert_eq!(got.1, "aa55");
+        assert_eq!(got.2, 4);
+        assert!(got.3.is_none());
+        assert!(got.4.is_empty() && got.5.is_empty() && got.7.is_empty());
+        assert_eq!(got.9, Some(0));
+        assert_eq!(got.10, Some(0));
+    }
+
+    /// A node-origin error keeps the NODE_ERR prefix through the parse face
+    /// (downstream seal-bisect classification depends on the split).
+    #[test]
+    fn parse_template_offer_prefixes_node_errors() {
+        let v = serde_json::json!({"err": "seal check failed"});
+        let got = parse_template_offer(&v, "aa").unwrap_err();
+        assert!(got.starts_with(NODE_ERR));
+        assert!(got.contains("seal"));
+    }
+
+    /// A foreign miner in the template is refused (the escrow leaf is keyed
+    /// by (address, height) — a root computed for another miner is unusable).
+    #[test]
+    fn parse_template_offer_refuses_a_foreign_miner() {
+        let v = serde_json::json!({
+            "template": {
+                "height": 2211u64,
+                "prev": "aa55",
+                "bits": 4u64,
+                "txs": [],
+                "seals_echo": [],
+                "miner": "bb",
+            }
+        });
+        let got = parse_template_offer(&v, "aa").unwrap_err();
+        assert!(!got.starts_with(NODE_ERR));
+        assert!(got.contains("not us"));
     }
 }

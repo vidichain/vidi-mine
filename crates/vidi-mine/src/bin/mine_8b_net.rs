@@ -2830,6 +2830,23 @@ fn main() {
     }
     let mut prefetched_verify_job: Option<VerifyJob> = None;
 
+    // doc-89 §3.2: the reused node link — one long-lived TCP(+TLS) connection
+    // the in-loop faces take turns on (tip poll, vouch tick's tip face, the
+    // template fetch). A fresh dial per request paid a full TCP+TLS handshake
+    // every unit (measured 224ms per handshake on a ~227ms-RTT box, 2-3
+    // requests per unit); the slot resets on any transport error and the next
+    // request re-dials. Per-request read timeouts stay, and the wire face is
+    // unchanged: one JSON request line in, one JSON reply line out. The hit
+    // submits keep their own dials (background threads and the retry loop own
+    // their connections; the reuse lane stays strictly sequential).
+    let mut node_link: Option<NodeLink> = None;
+    // doc-89 §3.1: the template cache — one offer keyed by
+    // (height, tip hash, requested seals). A hit skips the {"template"}
+    // roundtrip while the key holds (same tip, same seal request = the node
+    // would fold the same chain face into a fresh draft); a key change, a
+    // fetch error, or any `tip = None` forced refresh drops it.
+    let mut tpl_cache: Option<TplCache> = None;
+
     loop {
         // Persist forwarder state at the loop top (batched: rewrite only when
         // the serialized face changed). A crash between a push and this point
@@ -3016,11 +3033,13 @@ fn main() {
                     }
                     pending_hit = None;
                     tip = None; // force a tip refresh
+                    tpl_cache_force_refresh(&mut tpl_cache);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     pending_hit = None;
                     tip = None;
+                    tpl_cache_force_refresh(&mut tpl_cache);
                 }
             }
         }
@@ -3701,6 +3720,7 @@ fn main() {
                     }
                 }
                 tip = None; // force a tip refresh
+                tpl_cache_force_refresh(&mut tpl_cache);
             }
         }
         // (a3) pool spotchecks (S2-b §3): the same GPU idle window, the same
@@ -3792,8 +3812,10 @@ fn main() {
         // immediate in-place retry absorbs the single-RTO shape (its
         // retransmission already burned the second), and the budgets
         // widen above the measured p99.
-        let poll_once = || {
-            let mut line = String::new();
+        let mut poll_once = || {
+            // declared before the macro (macro_rules! binds local identifiers
+            // at the definition site's scope); filled by the roundtrip below
+            let line;
             macro_rules! poll_step {
                 ($step:expr, $opt:expr) => {
                     match $opt {
@@ -3805,19 +3827,23 @@ fn main() {
                     }
                 };
             }
-            // bound the connect — an OS-default SYN timeout (up to ~2min
-            // on Linux) would hold the loop past the stop-file probe in the
-            // unreachable branch below and stall the control plane exactly when
-            // the node is restarting (2026-11-30 stall family). Resolution
-            // failure shares the silent node-down semantics.
-            let Ok(mut link) = dial_node(&node_rpc, Some(std::time::Duration::from_secs(5)))
-            else {
-                return None; // node down/loading: the normal case, silent
+            // The reused link (doc-89 §3.2) skips the dial entirely while it
+            // lives; a cold dial stays bounded to the shared 3s in-loop
+            // connect budget (an OS-default SYN timeout would hold the loop
+            // past the stop-file probe exactly when the node is restarting —
+            // the 2026-11-30 stall family). Transport failure keeps the
+            // silent node-down semantics (the slot resets inside
+            // node_roundtrip and the retry below dials fresh).
+            let raw = match node_roundtrip(
+                &node_rpc,
+                &mut node_link,
+                "{\"tip\":null}",
+                std::time::Duration::from_secs(8),
+            ) {
+                Ok(s) => s,
+                Err(_) => return None, // node down/loading: the normal case, silent
             };
-            poll_step!("set_read_timeout", link.set_read_timeout(Some(std::time::Duration::from_secs(8))).ok());
-            poll_step!("send", link.write_all(b"{\"tip\":null}\n").ok());
-            let mut r = std::io::BufReader::new(link);
-            poll_step!("read", read_line_capped(&mut r, &mut line).ok());
+            line = raw;
             let v: serde_json::Value = poll_step!("json", serde_json::from_str(line.trim()).ok());
             let t = poll_step!("tip key", v.get("tip"));
             let height = poll_step!("height u64", t["height"].as_u64());
@@ -3901,6 +3927,7 @@ fn main() {
                 }
                 ready_hit = None;
                 tip = None; // force a tip refresh
+                tpl_cache_force_refresh(&mut tpl_cache);
                 continue;
             }
         }
@@ -4029,6 +4056,7 @@ fn main() {
                             pool = Some(l);
                             ping_gate.reset(); // fresh session, fresh probe cycle
                             tip = None; // the hello named a pool-side tip; refresh ours
+                            tpl_cache_force_refresh(&mut tpl_cache);
                         }
                         Err(e) => {
                             pool_fail_streak += 1;
@@ -4390,17 +4418,16 @@ fn main() {
             vouch_last_poll = std::time::Instant::now();
             let tip_req = serde_json::json!({"tip": {}});
             let got_tip: Result<(u64, [u8; 32]), String> = (|| {
-                let mut link =
-                    dial_node(&node_rpc, None).map_err(|e| format!("connect: {e}"))?;
-                link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .map_err(|e| format!("set_read_timeout: {e}"))?;
-                link.write_all(format!("{tip_req}\n").as_bytes())
-                    .map_err(|e| format!("send: {e}"))?;
-                let mut r = std::io::BufReader::new(link);
-                let mut line = String::new();
-                read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
-                let v: serde_json::Value = serde_json::from_str(line.trim())
-                    .map_err(|e| format!("decode: {e} (raw={line:?})"))?;
+                // reused link (doc-89 §3.2): this tick face fires every 3s,
+                // so a fresh dial here used to add a full handshake per tick
+                let raw = node_roundtrip(
+                    &node_rpc,
+                    &mut node_link,
+                    &format!("{tip_req}"),
+                    std::time::Duration::from_secs(5),
+                )?;
+                let v: serde_json::Value = serde_json::from_str(raw.trim())
+                    .map_err(|e| format!("decode: {e} (raw={raw:?})"))?;
                 let t = v.get("tip").ok_or("missing tip key")?;
                 let th = t["height"].as_u64().ok_or("tip height")?;
                 let hs = t["hash"].as_str().ok_or("tip hash")?;
@@ -4630,101 +4657,42 @@ fn main() {
         }
         let tpl_req = serde_json::json!({"template": {"miner": hexs(&miner_addr),
             "seals": tpl_seals}});
-        let got_tpl: Result<TemplateOffer, String> = (|| {
-            let mut link =
-                dial_node(&node_rpc, None).map_err(|e| format!("connect: {e}"))?;
-            link.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                .map_err(|e| format!("set_read_timeout: {e}"))?;
-            link.write_all(format!("{tpl_req}\n").as_bytes())
-                .map_err(|e| format!("send: {e}"))?;
-            let mut r = std::io::BufReader::new(link);
-            let mut line = String::new();
-            read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
-            let v: serde_json::Value =
-                serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e} (raw={line:?})"))?;
-            if let Some(err) = v.get("err").and_then(|e| e.as_str()) {
-                // node-origin errors are prefixed so downstream classification
-                // can tell a node refusal from a LOCAL template-parse error —
-                // both used to collide on the bare substring "seal", and a
-                // parse failure then mutated the seal memory (dropping real
-                // escrow) with no chain disagreement anywhere
-                return Err(format!("{NODE_ERR}{err}"));
-            }
-            let t = v.get("template").ok_or("missing template key")?;
-            let height = t["height"].as_u64().ok_or("template height")?;
-            let prev = t["prev"].as_str().ok_or("template prev")?.to_string();
-            let bits = u8::try_from(t["bits"].as_u64().ok_or("template bits")?)
-                .map_err(|e| format!("bits: {e}"))?;
-            // S2-a pin 1 (bits three-site fix): impossible difficulty is node
-            // confusion, not a slow day — refuse the template for the round
-            // (the fail-closed fallback below owns the loud pause). The
-            // domain is [1, BITS_MAX], deliberately NOT ">= START_BITS": the
-            // retarget legitimately walks below the genesis 4 (v1 clamps at
-            // BITS_MIN=2, v2 at 1 — bits_for_height), and mining at
-            // retargeted-low bits is the chain working as designed.
-            if bits == 0 || bits as u32 > tnet_core::BITS_MAX {
-                return Err(format!(
-                    "template bits {bits} outside the protocol domain [1, {}]",
-                    tnet_core::BITS_MAX
-                ));
-            }
-            let sr = match t["state_root"].as_str() {
-                Some(x) if !x.is_empty() => {
-                    let b = tnet_core::tx::hex_to_bytes(x).map_err(|e| format!("state_root hex: {e}"))?;
-                    Some(<[u8; 32]>::try_from(b).map_err(|_| "state_root not 32B")?)
-                }
-                _ => None,
+        // doc-89 §3.1: serve the draft from the cache while the key holds —
+        // same height, same tip hash, same requested seals means the node
+        // would fold the same chain face into a fresh template (later mempool
+        // or vouch-echo drift only ADDS to a newer draft; a block carrying
+        // the cached older sets still validates against its own state root
+        // at acceptance), so the ~96KB roundtrip is skipped instead of
+        // re-paid every unit.
+        let cache_key = tpl_cache_key(h, &prev_hex, &tpl_seals);
+        let got_tpl: Result<TemplateOffer, String> =
+            if tpl_cache_matches(&tpl_cache, &cache_key) {
+                let cached = tpl_cache.as_ref().expect("cache match checked");
+                println!(
+                    "M8NET tpl cache hit h={h} (age {}s)",
+                    cached.fetched_at.elapsed().as_secs()
+                );
+                Ok(cached.offer.clone())
+            } else {
+                let fetched: Result<TemplateOffer, String> = (|| {
+                    let raw = node_roundtrip(
+                        &node_rpc,
+                        &mut node_link,
+                        &format!("{tpl_req}"),
+                        std::time::Duration::from_secs(10),
+                    )?;
+                    let v: serde_json::Value = serde_json::from_str(raw.trim())
+                        .map_err(|e| format!("decode: {e} (raw={raw:?})"))?;
+                    parse_template_offer(&v, &hexs(&miner_addr))
+                })();
+                // success arms the key; ANY failure (transport, decode, or
+                // the node's own NODE_ERR face) drops the cache — a stale
+                // cache must never outlive the error that says the world
+                // moved (the reused link already reset its slot on transport
+                // error; the cache travels with it here)
+                tpl_cache_apply_fetch(&mut tpl_cache, cache_key, &fetched);
+                fetched
             };
-            let mut txs = Vec::new();
-            for x in t["txs"].as_array().ok_or("missing template txs")? {
-                let b = tnet_core::tx::hex_to_bytes(x.as_str().ok_or("tx hex")?)
-                    .map_err(|e| format!("tx hex: {e}"))?;
-                txs.push(tnet_core::v03::decode_tx_v03(&b)?);
-            }
-            // seals_echo: the wire hex of the seals that entered the state
-            // root — the block must carry exactly these, byte for byte
-            let mut seals = Vec::new();
-            let mut seals_hex = Vec::new();
-            for x in t["seals_echo"].as_array().ok_or("missing seals_echo")? {
-                let hex = x.as_str().ok_or("seals_echo entry")?.to_string();
-                let b = tnet_core::tx::hex_to_bytes(&hex).map_err(|e| format!("seal hex: {e}"))?;
-                let dec = tnet_core::v03::decode_seal_v03(&b)?;
-                // template-fidelity, typed: the echo must re-encode
-                // byte-for-byte to what the node used for the state root
-                // (this check used to live behind loop-side asserts that
-                // panicked on encoder skew — a crash-restart loop instead
-                // of a typed round skip)
-                let re = tnet_core::v03::encode_seal_v03(&dec)
-                    .map_err(|e| format!("seal re-encode: {e}"))?;
-                if hexs(&re) != hex {
-                    return Err(
-                        "seal echo does not re-encode byte-identically (encoder skew)".into(),
-                    );
-                }
-                seals.push(dec);
-                seals_hex.push(hex);
-            }
-            // vouches_echo: the verified vouch ENTRIES riding this
-            // draft — see vouches_of_template (DEFAULT EMPTY: a pre-vouch
-            // template carries no field, byte-compatible both ways; the
-            // height gates the dual-form REF echo at the batch activation)
-            let (vouches, vouches_hex) = vouches_of_template(t, height)?;
-            // the escrow leaf is keyed by (address, height): a root computed
-            // for another miner can never match ours — assert the echo
-            if t["miner"].as_str().ok_or("template miner")? != hexs(&miner_addr) {
-                return Err("template miner is not us".into());
-            }
-            // the fee face: the schedule demand and the
-            // fee_burned claim for THIS tx set, priced under the same lock.
-            // Options: absent on pre-fee-face nodes (the poll fallback
-            // covers those).
-            let tf_base = t["base_fee"].as_u64();
-            let tf_burned = t["fee_burned"].as_u64();
-            Ok((
-                height, prev, bits, sr, txs, seals, seals_hex, vouches, vouches_hex, tf_base,
-                tf_burned,
-            ))
-        })();
         let got_tpl = match got_tpl {
             Ok(t) => Some(t),
             // a seal refusal FROM THE NODE means the node's block_root
@@ -4862,6 +4830,7 @@ fn main() {
                             );
                             std::thread::sleep(std::time::Duration::from_secs(2));
                             tip = None; // force a refresh; the chain may have moved
+                            tpl_cache_force_refresh(&mut tpl_cache);
                             continue;
                         }
                     },
@@ -4874,6 +4843,7 @@ fn main() {
                         eprintln!("M8NET template prev hash malformed ({e}); skipping this round");
                         std::thread::sleep(std::time::Duration::from_secs(2));
                         tip = None; // force a refresh
+                        tpl_cache_force_refresh(&mut tpl_cache);
                         continue;
                     }
                 };
@@ -4915,6 +4885,7 @@ fn main() {
                     }
                     std::thread::sleep(std::time::Duration::from_secs(30));
                     tip = None; // force a refresh; the chain may have moved past it
+                    tpl_cache_force_refresh(&mut tpl_cache);
                     continue;
                 }
                 // the interim path has no template face, so
@@ -4928,6 +4899,7 @@ fn main() {
                         );
                         std::thread::sleep(std::time::Duration::from_secs(2));
                         tip = None; // force a refresh; the chain may have moved
+                        tpl_cache_force_refresh(&mut tpl_cache);
                         continue;
                     }
                 };
@@ -5004,6 +4976,7 @@ fn main() {
                         eprintln!("M8NET interim prev hash malformed ({e}); skipping this round");
                         std::thread::sleep(std::time::Duration::from_secs(2));
                         tip = None;
+                        tpl_cache_force_refresh(&mut tpl_cache);
                         continue;
                     }
                 };
@@ -5194,6 +5167,7 @@ fn main() {
                 face_hex: hexs(&face),
             });
             tip = None; // force a tip refresh
+            tpl_cache_force_refresh(&mut tpl_cache);
             nonce = nonce.wrapping_add(1);
             continue;
         }
@@ -5213,6 +5187,7 @@ fn main() {
             .to_string();
             if pool_write_line(pl, &hit_line) {
                 tip = None; // force a tip refresh
+                tpl_cache_force_refresh(&mut tpl_cache);
                 nonce = nonce.wrapping_add(1);
                 pending_hit_pool = Some((
                     h,
@@ -5247,6 +5222,7 @@ fn main() {
         // served; the block is already submitted, so nothing may be mined for
         // this height again
         tip = None; // force a tip refresh
+        tpl_cache_force_refresh(&mut tpl_cache);
         nonce = nonce.wrapping_add(1);
         pending_hit = Some((h, bh, nonce - 1, unit_ms, toks.clone(), hexs(&face), hit_rx));
         continue;
@@ -7731,6 +7707,89 @@ type TemplateOffer = (
     Option<u64>,
 );
 
+/// Parse one `{"template"}` reply into the offer tuple (doc-89 §3.1: the
+/// same face a cache hit serves, so a cached draft and a fresh fetch are
+/// indistinguishable downstream). Node-origin errors carry the NODE_ERR
+/// prefix so downstream classification can tell a node refusal from a LOCAL
+/// parse error — both used to collide on the bare substring "seal", and a
+/// parse failure then mutated the seal memory (dropping real escrow) with
+/// no chain disagreement anywhere.
+fn parse_template_offer(v: &serde_json::Value, miner_hex: &str) -> Result<TemplateOffer, String> {
+    if let Some(err) = v.get("err").and_then(|e| e.as_str()) {
+        return Err(format!("{NODE_ERR}{err}"));
+    }
+    let t = v.get("template").ok_or("missing template key")?;
+    let height = t["height"].as_u64().ok_or("template height")?;
+    let prev = t["prev"].as_str().ok_or("template prev")?.to_string();
+    let bits =
+        u8::try_from(t["bits"].as_u64().ok_or("template bits")?).map_err(|e| format!("bits: {e}"))?;
+    // S2-a pin 1 (bits three-site fix): impossible difficulty is node
+    // confusion, not a slow day — refuse the template for the round
+    // (the fail-closed fallback below owns the loud pause). The
+    // domain is [1, BITS_MAX], deliberately NOT ">= START_BITS": the
+    // retarget legitimately walks below the genesis 4 (v1 clamps at
+    // BITS_MIN=2, v2 at 1 — bits_for_height), and mining at
+    // retargeted-low bits is the chain working as designed.
+    if bits == 0 || bits as u32 > tnet_core::BITS_MAX {
+        return Err(format!(
+            "template bits {bits} outside the protocol domain [1, {}]",
+            tnet_core::BITS_MAX
+        ));
+    }
+    let sr = match t["state_root"].as_str() {
+        Some(x) if !x.is_empty() => {
+            let b = tnet_core::tx::hex_to_bytes(x).map_err(|e| format!("state_root hex: {e}"))?;
+            Some(<[u8; 32]>::try_from(b).map_err(|_| "state_root not 32B")?)
+        }
+        _ => None,
+    };
+    let mut txs = Vec::new();
+    for x in t["txs"].as_array().ok_or("missing template txs")? {
+        let b = tnet_core::tx::hex_to_bytes(x.as_str().ok_or("tx hex")?)
+            .map_err(|e| format!("tx hex: {e}"))?;
+        txs.push(tnet_core::v03::decode_tx_v03(&b)?);
+    }
+    // seals_echo: the wire hex of the seals that entered the state
+    // root — the block must carry exactly these, byte for byte
+    let mut seals = Vec::new();
+    let mut seals_hex = Vec::new();
+    for x in t["seals_echo"].as_array().ok_or("missing seals_echo")? {
+        let hex = x.as_str().ok_or("seals_echo entry")?.to_string();
+        let b = tnet_core::tx::hex_to_bytes(&hex).map_err(|e| format!("seal hex: {e}"))?;
+        let dec = tnet_core::v03::decode_seal_v03(&b)?;
+        // template-fidelity, typed: the echo must re-encode
+        // byte-for-byte to what the node used for the state root
+        // (this check used to live behind loop-side asserts that
+        // panicked on encoder skew — a crash-restart loop instead
+        // of a typed round skip)
+        let re = tnet_core::v03::encode_seal_v03(&dec).map_err(|e| format!("seal re-encode: {e}"))?;
+        if hexs(&re) != hex {
+            return Err("seal echo does not re-encode byte-identically (encoder skew)".into());
+        }
+        seals.push(dec);
+        seals_hex.push(hex);
+    }
+    // vouches_echo: the verified vouch ENTRIES riding this
+    // draft — see vouches_of_template (DEFAULT EMPTY: a pre-vouch
+    // template carries no field, byte-compatible both ways; the
+    // height gates the dual-form REF echo at the batch activation)
+    let (vouches, vouches_hex) = vouches_of_template(t, height)?;
+    // the escrow leaf is keyed by (address, height): a root computed
+    // for another miner can never match ours — assert the echo
+    if t["miner"].as_str().ok_or("template miner")? != miner_hex {
+        return Err("template miner is not us".into());
+    }
+    // the fee face: the schedule demand and the
+    // fee_burned claim for THIS tx set, priced under the same lock.
+    // Options: absent on pre-fee-face nodes (the poll fallback
+    // covers those).
+    let tf_base = t["base_fee"].as_u64();
+    let tf_burned = t["fee_burned"].as_u64();
+    Ok((
+        height, prev, bits, sr, txs, seals, seals_hex, vouches, vouches_hex, tf_base, tf_burned,
+    ))
+}
+
 /// Epoch-1 interim window (S2-a pin 8, bits three-site fix ②): with no
 /// template, mining on the genesis START_BITS floor is only allowed while
 /// the tip is strictly inside the first retarget horizon (h < EPOCH2_BLOCKS)
@@ -8222,6 +8281,102 @@ impl std::io::Write for NodeLink {
             NodeLink::Tls(s) => std::io::Write::flush(s),
         }
     }
+}
+
+/// One request/response line over the REUSED node link (doc-89 §3.2). The
+/// slot holds the long-lived connection between the sequential in-loop
+/// faces (tip poll, vouch tick's tip face, template fetch): a miss dials
+/// once, every later request rides the warm link, and any transport error
+/// resets the slot so the next request dials fresh. The per-request read
+/// timeout stays (set before every write — the historical semantics), and
+/// the wire shape is unchanged: one JSON request line in, one JSON reply
+/// line out (the node RPC answers strictly one line per request, so the
+/// temporary BufReader cannot swallow a pipelined reply).
+fn node_roundtrip(
+    node_rpc: &str,
+    link_slot: &mut Option<NodeLink>,
+    req_line: &str,
+    read_timeout: std::time::Duration,
+) -> Result<String, String> {
+    use std::io::Write as _;
+    if link_slot.is_none() {
+        *link_slot = Some(dial_node(node_rpc, None)?);
+    }
+    let outcome = (|| -> Result<String, String> {
+        let link = link_slot.as_mut().expect("link dialed above");
+        link.set_read_timeout(Some(read_timeout))
+            .map_err(|e| format!("set_read_timeout: {e}"))?;
+        link.write_all(format!("{req_line}\n").as_bytes())
+            .map_err(|e| format!("send: {e}"))?;
+        let mut r = std::io::BufReader::new(&mut *link);
+        let mut line = String::new();
+        read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
+        Ok(line.trim().to_string())
+    })();
+    if outcome.is_err() {
+        // a broken or half-open link poisons every later request on it:
+        // drop it here so the next roundtrip dials fresh (the template
+        // cache invalidation travels with the caller's own error face)
+        *link_slot = None;
+    }
+    outcome
+}
+
+/// One cached template offer (doc-89 §3.1). The key mirrors what the node
+/// folds into the template at fetch time: the height to mine, the tip hash
+/// the draft builds on, and the requested seal candidate list. The rest of
+/// the offer — mempool txs, vouch echo, the checkpoint state root (keyed by
+/// our own miner address in the request) — is either pinned transitively by
+/// that triple or legal to reuse within one tip: acceptance checks the
+/// block body against its own state root, not against the fetch time, so a
+/// same-key cached draft mines an equally valid block.
+struct TplCache {
+    key: (u64, String, String),
+    offer: TemplateOffer,
+    fetched_at: std::time::Instant,
+}
+
+/// The template cache key: (height, tip hash, requested seals), the seals
+/// joined in order (order matters — the node folds them into the state root
+/// in the given order, so a re-ordered list is a different request face).
+fn tpl_cache_key(height: u64, prev_hex: &str, tpl_seals: &[String]) -> (u64, String, String) {
+    (height, prev_hex.to_string(), tpl_seals.join(","))
+}
+
+/// True when the cached offer answers this key (same height, same tip hash,
+/// same requested seals) — the skip-the-request face of doc-89 §3.1. A cold
+/// cache never matches.
+fn tpl_cache_matches(cache: &Option<TplCache>, key: &(u64, String, String)) -> bool {
+    cache.as_ref().map(|c| &c.key == key).unwrap_or(false)
+}
+
+/// Fold a fetch outcome into the cache (doc-89 §3.1 invalidations ② ③ ⑤):
+/// success arms the key, ANY failure — transport, decode, or the node's own
+/// NODE_ERR face — drops a previous entry, so a stale cache never outlives
+/// the error that says the world moved.
+fn tpl_cache_apply_fetch(
+    cache: &mut Option<TplCache>,
+    key: (u64, String, String),
+    fetched: &Result<TemplateOffer, String>,
+) {
+    match fetched {
+        Ok(offer) => {
+            *cache = Some(TplCache {
+                key,
+                offer: offer.clone(),
+                fetched_at: std::time::Instant::now(),
+            });
+        }
+        Err(_) => *cache = None,
+    }
+}
+
+/// The `tip = None` face (doc-89 §3.1 invalidation ④): every forced tip
+/// refresh — a hit commit, an accepted hit answer, any error-driven skip —
+/// also drops the template cache, so the next round re-fetches even when
+/// the chain has not moved yet.
+fn tpl_cache_force_refresh(cache: &mut Option<TplCache>) {
+    *cache = None;
 }
 
 /// The node's acct face for one address: (balance, nonce, registered) —
@@ -11539,5 +11694,206 @@ mod verify_rpc_cache_cancel_fastpath_tests {
         );
         drop(tx);
         assert!(verify_only_wait_job(&rx, VERIFY_ONLY_POLL_INTERVAL).is_none());
+    }
+}
+
+#[cfg(test)]
+mod tpl_cache_matrix {
+    // doc-89 §3.1 acceptance: the cache hit/miss matrix — tip same/changed,
+    // seals same/changed, err invalidation, tip=None forced refresh.
+    use super::*;
+
+    fn offer(h: u64, prev: &str) -> TemplateOffer {
+        (
+            h,
+            prev.to_string(),
+            4u8,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(0u64),
+            Some(0u64),
+        )
+    }
+
+    fn key(h: u64, prev: &str, seals: &[&str]) -> (u64, String, String) {
+        let owned: Vec<String> = seals.iter().map(|s| s.to_string()).collect();
+        tpl_cache_key(h, prev, &owned)
+    }
+
+    /// Same height + same tip hash + same requested seals -> the cache
+    /// serves the offer and no request is implied.
+    #[test]
+    fn cache_hits_when_tip_and_seals_hold() {
+        let mut cache: Option<TplCache> = None;
+        let k = key(2211, "aa55", &[]);
+        tpl_cache_apply_fetch(&mut cache, k.clone(), &Ok(offer(2211, "aa55")));
+        assert!(tpl_cache_matches(&cache, &k));
+        let c = cache.as_ref().expect("armed");
+        assert_eq!(c.offer.0, 2211);
+        assert_eq!(c.offer.1, "aa55");
+        assert!(c.fetched_at.elapsed().as_secs() < 5);
+    }
+
+    /// Tip height moved (a block landed) -> miss, re-fetch.
+    #[test]
+    fn cache_misses_when_tip_height_changes() {
+        let mut cache: Option<TplCache> = None;
+        tpl_cache_apply_fetch(&mut cache, key(2211, "aa55", &[]), &Ok(offer(2211, "aa55")));
+        assert!(tpl_cache_matches(&cache, &key(2211, "aa55", &[])));
+        assert!(!tpl_cache_matches(&cache, &key(2212, "aa55", &[])));
+    }
+
+    /// Tip hash moved at the same height (reroll/reorg face) -> miss.
+    #[test]
+    fn cache_misses_when_tip_hash_changes() {
+        let mut cache: Option<TplCache> = None;
+        tpl_cache_apply_fetch(&mut cache, key(2211, "aa55", &[]), &Ok(offer(2211, "aa55")));
+        assert!(!tpl_cache_matches(&cache, &key(2211, "bb66", &[])));
+    }
+
+    /// Requested seals changed (a seal candidate entered or the queue
+    /// bisected) -> miss, even at the same height and tip.
+    #[test]
+    fn cache_misses_when_requested_seals_change() {
+        let mut cache: Option<TplCache> = None;
+        tpl_cache_apply_fetch(&mut cache, key(2211, "aa55", &[]), &Ok(offer(2211, "aa55")));
+        assert!(!tpl_cache_matches(&cache, &key(2211, "aa55", &["cc77"])));
+        assert!(!tpl_cache_matches(&cache, &key(2211, "aa55", &["cc77", "dd88"])));
+    }
+
+    /// The seals face is order-sensitive: the node folds seals into the
+    /// state root in the given order, so a re-ordered list is a different
+    /// request face and must not hit.
+    #[test]
+    fn seals_key_is_order_sensitive() {
+        assert_ne!(
+            tpl_cache_key(2211, "aa55", &["cc77".to_string(), "dd88".to_string()]),
+            tpl_cache_key(2211, "aa55", &["dd88".to_string(), "cc77".to_string()])
+        );
+    }
+
+    /// A fetch error (node-origin NODE_ERR included) drops the cache — a
+    /// stale cache never outlives the error that says the world moved.
+    #[test]
+    fn fetch_error_invalidates_the_cache() {
+        let mut cache: Option<TplCache> = None;
+        tpl_cache_apply_fetch(&mut cache, key(2211, "aa55", &[]), &Ok(offer(2211, "aa55")));
+        assert!(tpl_cache_matches(&cache, &key(2211, "aa55", &[])));
+        tpl_cache_apply_fetch(
+            &mut cache,
+            key(2211, "aa55", &[]),
+            &Err(format!("{NODE_ERR}seal refused")),
+        );
+        assert!(cache.is_none());
+        assert!(!tpl_cache_matches(&cache, &key(2211, "aa55", &[])));
+    }
+
+    /// A local (transport/decode) fetch error invalidates the same way.
+    #[test]
+    fn transport_error_invalidates_the_cache() {
+        let mut cache: Option<TplCache> = None;
+        tpl_cache_apply_fetch(&mut cache, key(2211, "aa55", &[]), &Ok(offer(2211, "aa55")));
+        tpl_cache_apply_fetch(
+            &mut cache,
+            key(2211, "aa55", &[]),
+            &Err("read: timed out".to_string()),
+        );
+        assert!(cache.is_none());
+    }
+
+    /// `tip = None` (hit commit / any forced refresh) drops the cache: the
+    /// next round re-fetches even though the key would still match.
+    #[test]
+    fn forced_refresh_drops_the_cache() {
+        let mut cache: Option<TplCache> = None;
+        tpl_cache_apply_fetch(&mut cache, key(2211, "aa55", &[]), &Ok(offer(2211, "aa55")));
+        assert!(tpl_cache_matches(&cache, &key(2211, "aa55", &[])));
+        // the loop's hit-commit face (`tip = None`) rides with the cache drop:
+        tpl_cache_force_refresh(&mut cache);
+        assert!(cache.is_none());
+        assert!(!tpl_cache_matches(&cache, &key(2211, "aa55", &[])));
+    }
+
+    /// A cold cache never matches — the first round always fetches.
+    #[test]
+    fn cold_cache_never_matches() {
+        let cache: Option<TplCache> = None;
+        assert!(!tpl_cache_matches(&cache, &key(2211, "aa55", &[])));
+    }
+
+    /// A fresh fetch re-arms the cache after an invalidation (the 30s
+    /// template-unavailable pause must not leave the cache dead forever).
+    #[test]
+    fn fetch_after_invalidation_rearms() {
+        let mut cache: Option<TplCache> = None;
+        tpl_cache_apply_fetch(&mut cache, key(2211, "aa55", &[]), &Ok(offer(2211, "aa55")));
+        tpl_cache_force_refresh(&mut cache);
+        assert!(cache.is_none());
+        tpl_cache_apply_fetch(&mut cache, key(2212, "bb66", &[]), &Ok(offer(2212, "bb66")));
+        assert!(tpl_cache_matches(&cache, &key(2212, "bb66", &[])));
+        assert_eq!(cache.as_ref().expect("armed").offer.0, 2212);
+    }
+
+    /// The parse face a cache hit serves is the same face a fresh fetch
+    /// returns: a full template reply decodes into the offer tuple with
+    /// height/prev/bits carried through (doc-89 keeps the two faces
+    /// indistinguishable downstream).
+    #[test]
+    fn parse_template_offer_carries_the_binding_face() {
+        let v = serde_json::json!({
+            "template": {
+                "height": 2211u64,
+                "prev": "aa55",
+                "bits": 4u64,
+                "state_root": "",
+                "txs": [],
+                "seals_echo": [],
+                "vouches_echo": [],
+                "miner": "aa",
+                "base_fee": 0u64,
+                "fee_burned": 0u64,
+            }
+        });
+        let got = parse_template_offer(&v, "aa").expect("parses");
+        assert_eq!(got.0, 2211);
+        assert_eq!(got.1, "aa55");
+        assert_eq!(got.2, 4);
+        assert!(got.3.is_none());
+        assert!(got.4.is_empty() && got.5.is_empty() && got.7.is_empty());
+        assert_eq!(got.9, Some(0));
+        assert_eq!(got.10, Some(0));
+    }
+
+    /// A node-origin error keeps the NODE_ERR prefix through the parse face
+    /// (downstream seal-bisect classification depends on the split).
+    #[test]
+    fn parse_template_offer_prefixes_node_errors() {
+        let v = serde_json::json!({"err": "seal check failed"});
+        let got = parse_template_offer(&v, "aa").unwrap_err();
+        assert!(got.starts_with(NODE_ERR));
+        assert!(got.contains("seal"));
+    }
+
+    /// A foreign miner in the template is refused (the escrow leaf is keyed
+    /// by (address, height) — a root computed for another miner is unusable).
+    #[test]
+    fn parse_template_offer_refuses_a_foreign_miner() {
+        let v = serde_json::json!({
+            "template": {
+                "height": 2211u64,
+                "prev": "aa55",
+                "bits": 4u64,
+                "txs": [],
+                "seals_echo": [],
+                "miner": "bb",
+            }
+        });
+        let got = parse_template_offer(&v, "aa").unwrap_err();
+        assert!(!got.starts_with(NODE_ERR));
+        assert!(got.contains("not us"));
     }
 }
