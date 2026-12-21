@@ -191,8 +191,11 @@ fingerprint on its startup line.
 
 ### 4.2 Pool or solo
 
-- **Solo:** leave `TN_POOL_ADDR` unset. Every hit pays the miner wallet
-  directly; the loop is byte-identical to the pre-pool behavior.
+- **Solo:** leave `TN_POOL_ADDR` unset. Every accepted hit credits the
+  coinbase to your miner key in the node's escrow; it must be sealed or
+  claimed within `ESCROW_WINDOW` (64 blocks) — see
+  [Claiming your reward](#43-claiming-your-reward). The loop is otherwise
+  byte-identical to the pre-pool behavior.
 - **Pool:** set `TN_POOL_ADDR=pool.vidichain.com:9131`. The official pool
   has zero pool fee and pro-rata settlement: units that clear the pool's
   share target are reported as shares, and a hit opens a settlement
@@ -208,6 +211,33 @@ fingerprint on its startup line.
   the official pool it is required.
 
 Pool accounting lives on [pool-net.vidichain.com](https://pool-net.vidichain.com/).
+
+### 4.3 Claiming your reward
+
+A block's coinbase is paid to the miner key's node escrow, not directly to
+a wallet balance. The escrow entry must be sealed or claimed inside
+`ESCROW_WINDOW` (64 blocks) of the block height; an entry left unclaimed
+past the window is swept to `escrow_burned` and cannot be recovered.
+
+- **Automatic:** the miner auto-seals every `TN_SEAL_TRIGGER` won blocks
+  (default `16`, environment-overridable, floor `1`; one seal covers at
+  most `32` entries and spans at most `64` blocks). A miner that wins 16
+  blocks within the window seals its own escrow automatically.
+- **Manual:** a miner that does not reach `TN_SEAL_TRIGGER` within the
+  window must claim manually:
+
+  ```
+  vidi-wallet claim <key-file> <node>
+  ```
+
+  `claim` is free (seals carry no fee and spend no nonce) and needs a
+  node with the claim transport (node v0.4.0+). Set
+  `TN_WALLET_CLAIM_DRY=1` for a dry run that prints every seal face and
+  submits nothing. Low win-rate miners must run this themselves — the
+  miner emits no warning before an entry burns.
+- **Solo / pool:** on the chain the coinbase is paid to the miner key and
+  the escrow belongs to that key. Third-party pools follow their own
+  escrow and claim rules (untested here).
 
 ## 5. Run it
 
