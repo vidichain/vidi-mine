@@ -9,8 +9,8 @@ of hidden.
 
 ## 0. Status before you start
 
-- **Genesis: 2026-12-17 12:00 UTC.** The network you can join today is the
-  testnet; the mainnet opens at genesis.
+- **Mainnet is live — genesis 2026-12-17 12:00 UTC.** The network you can
+  join today is mainnet.
 - **The weight pack is not in git and is not in the installer.** It is a
   release artifact of tens of gigabytes: the 60 volume files (55 weight
   volumes plus 5 expected-tape shards) live on the
@@ -23,10 +23,12 @@ of hidden.
   run `sha256sum -c SHA256SUMS.volumes.txt` and every volume must report
   OK. The on-chain anchor for the `SHA256SUMS` digest ships with the
   launch announcement. Do not trust a pack from anywhere else.
-- **Release v0.2.1 of this miner is published** with a Windows MSI, a
-  Debian package, `SHA256SUMS.txt` and a detached GPG signature. The site's
-  hash ledger at [vidichain.com/downloads.html](https://vidichain.com/downloads.html)
-  is the independent check for the launch artifacts.
+- **Release v0.3.2 of this miner is published** with a Windows MSI
+  (`vidi-mine-0.3.2-x64.msi`), a Debian package
+  (`vidi-mine_0.3.2-1_amd64.deb`), `mine-SHA256SUMS.txt` and a detached GPG
+  signature (`mine-SHA256SUMS.txt.sig`). The live mining page at
+  [vidichain.com/mine](https://vidichain.com/mine) carries the current
+  downloads, checksums and release signing key fingerprint.
 
 ## 1. What you need
 
@@ -35,7 +37,7 @@ of hidden.
 | GPU | An NVIDIA GPU (Turing or newer) for the CUDA backend; any Vulkan-capable adapter for the WGSL reference backend — no NVIDIA driver needed for that path |
 | VRAM | 12 GB-class for the reference path; 8 GB and 4 GB cards work with the streaming knobs in §2.4 |
 | Disk | Tens of gigabytes for the pack; an SSD, because the first run reads the whole pack |
-| OS | Windows 10/11 x64; Linux amd64 with glibc >= 2.43 (the deb declares this floor — Ubuntu 26.10 or newer ships it; check yours with `ldd --version`) and `libvulkan1`; an NVIDIA driver is required only when you select the CUDA backend — the driver API is resolved at runtime, so driverless machines run the WGSL path and every non-CUDA face |
+| OS | Windows 10/11 x64; Linux amd64 with glibc >= 2.34 (the deb declares this floor — Ubuntu 22.04 or newer ships it; check yours with `ldd --version`) and `libvulkan1`; an NVIDIA driver is required only when you select the CUDA backend — the driver API is resolved at runtime, so driverless machines run the WGSL path and every non-CUDA face |
 | Network | Outbound access to a node RPC; a pool is optional |
 | Toolchain | Only for the source build: Rust, Python 3, and `nvcc` for the CUDA feature |
 
@@ -57,19 +59,20 @@ backend is the reference implementation and has no streaming — it is the
 
 ### 2.1 Option A — the release package (recommended)
 
-Download the package, `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` from the
-release page, then verify before installing:
+Download the package, `mine-SHA256SUMS.txt` and `mine-SHA256SUMS.txt.sig`
+from the release page, then verify before installing:
 
 ```sh
-sha256sum -c SHA256SUMS.txt        # every file must report OK
-gpg --verify SHA256SUMS.txt.sig SHA256SUMS.txt
+sha256sum -c mine-SHA256SUMS.txt        # every file must report OK
+gpg --verify mine-SHA256SUMS.txt.sig mine-SHA256SUMS.txt
 ```
 
-- **Windows:** run the MSI. It installs per-machine (administrator
-  approval prompt) to `C:\Program Files\vidi-mine\mine_8b_net.exe`.
-- **Linux:** `sudo dpkg -i vidi-mine_0.2.1-1_amd64.deb`, then
+- **Windows:** run the MSI (`vidi-mine-0.3.2-x64.msi`). It installs
+  per-machine (administrator approval prompt) to
+  `C:\Program Files\vidi-mine\mine_8b_net.exe`.
+- **Linux:** `sudo dpkg -i vidi-mine_0.3.2-1_amd64.deb`, then
   `mine_8b_net` is on `PATH`. The package declares its floor
-  (`libc6 >= 2.43`, `libvulkan1`) and the package manager refuses older
+  (`libc6 >= 2.34`, `libvulkan1`) and the package manager refuses older
   distributions instead of letting them crash later. The CUDA driver API is
   resolved at runtime (dlopen), so the binary starts on machines without an
   NVIDIA driver; only `--backend cuda` needs one, and its absence fails as
@@ -99,13 +102,14 @@ freshness test turns red when the artifact drifts from the generator.
 ### 2.3 Verify you got what was signed
 
 A release you cannot check is a release you should not run. The verification
-above is the whole point of the `SHA256SUMS.txt.sig` asset: `sha256sum -c`
+above is the whole point of the `mine-SHA256SUMS.txt.sig` asset: `sha256sum -c`
 proves transport integrity, `gpg --verify` proves the list is the one that
 was released. The release signing key's public half ships in this
 repository at [`docs/release-key.asc`](release-key.asc) (ed25519,
-fingerprint `1659F64EDC803F84960E191CEE0E807E385F62FD`); import it, confirm
-the fingerprint against a second channel, and trust the signature only on
-a match.
+fingerprint `1659F64EDC803F84960E191CEE0E807E385F62FD`) and at
+[vidichain.com/release-key.asc](https://www.vidichain.com/release-key.asc);
+import it, confirm the fingerprint against a second channel, and trust the
+signature only on a match.
 
 ### 2.4 VRAM knobs
 
@@ -184,10 +188,10 @@ The mainnet RPC is TLS-only and pinned. Set `TN_NODE_TLS=1` and
 TLS on and no pin, every certificate is rejected at the handshake and the
 miner just reports the node as unreachable — the pin is what makes the
 dial succeed, on any network. Any other `TN_NODE_TLS` value exits 2 after
-the pack read and GPU init. The public pin value is published on the
-site's hash ledger ([downloads.html](https://vidichain.com/downloads.html),
-section "Mainnet identity"); a node you run yourself prints its own
-fingerprint on its startup line.
+the pack read and GPU init. The public pin value is published in the
+site's mining guide ([vidichain.com/mine](https://vidichain.com/mine),
+section "Mainnet identity"), together with the current entry endpoints; a
+node you run yourself prints its own fingerprint on its startup line.
 
 Template cache and connection reuse: the miner caches the node's template for the current tip height, tip hash and requested seal set, and reuses one node connection per round. It refetches only when the cache key changes, a fetch or transport error clears the cache, or the link reconnects. Measured on the 200 ms latency proxy: 0.1205–0.1478 u/s (v0.3.2) → 0.3391–0.4602 u/s (this build), median 2.6× / peak 3.1×; direct-connection runs measured 0.53–0.57 u/s.
 
@@ -198,19 +202,21 @@ Template cache and connection reuse: the miner caches the node's template for th
   claimed within `ESCROW_WINDOW` (64 blocks) — see
   [Claiming your reward](#43-claiming-your-reward). The loop is otherwise
   byte-identical to the pre-pool behavior.
-- **Pool:** set `TN_POOL_ADDR=pool.vidichain.com:9131`. The official pool
-  has zero pool fee and pro-rata settlement: units that clear the pool's
-  share target are reported as shares, and a hit opens a settlement
-  obligation the miner forwards to the pool wallet, one funding payment at
-  a time. Send `TN_POOL_WALLET` — the pool's own settlement wallet, the
-  value shown in the mining-page command at
-  [vidichain.com/start.html](https://vidichain.com/start.html), not your
-  miner address — to carry a signed forwarding commitment in the hello; if
-  the pool refuses it, the miner retries without it and stays on solo
-  accounting, loudly. Without `TN_POOL_WALLET` set at all, the hello
-  carries no forwarding commitment and the forwarder stays idle for the
-  session — no funding payment is ever attempted, so nothing strikes; on
-  the official pool it is required.
+- **Pool:** set `TN_POOL_ADDR=<host:port>` to a pool endpoint that speaks
+  the miner's pool protocol (the current pool list and each pool's
+  endpoint are on the mining page at
+  [vidichain.com/mine](https://vidichain.com/mine) §05; pools on another
+  protocol, such as stratum, need a different miner — check the pool's own
+  page). Units that clear the pool's share target are reported as shares,
+  and a hit opens a settlement obligation the miner forwards to the pool
+  wallet, one funding payment at a time. Send `TN_POOL_WALLET` — the
+  pool's own settlement wallet, not your miner address — to carry a signed
+  forwarding commitment in the hello; if the pool refuses it, the miner
+  retries without it and stays on solo accounting, loudly. Without
+  `TN_POOL_WALLET` set at all, the hello carries no forwarding commitment
+  and the forwarder stays idle for the session — no funding payment is
+  ever attempted, so nothing strikes; a pool that requires the commitment
+  will reject the hello without it.
 
 Pool accounting lives on [pool-net.vidichain.com](https://pool-net.vidichain.com/).
 
@@ -253,7 +259,7 @@ export TN_U4DIR=/data/vidi/u4-mining
 export TN_NODE_RPC=relay.vidichain.com:9211
 export TN_NODE_TLS=1
 export TN_NODE_PIN=7160bc1e0de91079
-export TN_POOL_ADDR=pool.vidichain.com:9131      # omit for solo
+# pool mode: also export TN_POOL_ADDR and TN_POOL_WALLET from your pool's page
 ./mine_8b_net --backend cuda
 ```
 
@@ -264,7 +270,7 @@ $env:TN_U4DIR    = "D:\vidi\u4-mining"
 $env:TN_NODE_RPC = "relay.vidichain.com:9211"
 $env:TN_NODE_TLS = "1"
 $env:TN_NODE_PIN = "7160bc1e0de91079"
-$env:TN_POOL_ADDR = "pool.vidichain.com:9131"   # omit for solo
+# pool mode: also set $env:TN_POOL_ADDR and $env:TN_POOL_WALLET from your pool's page
 & "C:\Program Files\vidi-mine\mine_8b_net.exe" --backend cuda
 ```
 
@@ -363,9 +369,9 @@ Exit codes are the fastest diagnosis:
 | `CUDA startup KAT failed` | driver/toolkit mismatch, or a capability outside sm_86/89/120 | `--backend wgsl`, or fix the driver |
 | CUDA out of memory | card below the tier | `VRAM_LAYER_STREAM=1`, then `VRAM_LAYER_HOST=pread` |
 | connect refused / timeout at startup | node RPC default mismatch | set `TN_NODE_RPC` explicitly |
-| `node unreachable, retrying in 3s` forever | node down, or a TLS-only node dialed with `TN_NODE_TLS` unset, or TLS on with the pin missing or wrong | set `TN_NODE_TLS=1` and `TN_NODE_PIN` together (public values on downloads.html); the miner retries by design — fix the env, then stop and restart |
+| `node unreachable, retrying in 3s` forever | node down, or a TLS-only node dialed with `TN_NODE_TLS` unset, or TLS on with the pin missing or wrong | set `TN_NODE_TLS=1` and `TN_NODE_PIN` together (public values on vidichain.com/mine); the miner retries by design — fix the env, then stop and restart |
 | process exits 4 on first run | key file ACL / permissions, or `--print-pk` on a machine with no key yet | run with a writable working directory; never copy a key across users; the key is born at the first full boot |
-| installer refused by dpkg (dependency error) | glibc < 2.43 (Linux) | upgrade the distribution or build from source |
+| installer refused by dpkg (dependency error) | glibc < 2.34 (Linux) | upgrade the distribution or build from source |
 | cuda backend exits 3 naming the driver | no NVIDIA driver installed | install a driver, or run the WGSL backend (`--backend auto` falls back on its own) |
 | pack verify fails `UNLISTED file` | stale files in the target directory | fetch into a fresh, empty directory |
 | `UNANCHORED` from verify | no external anchor supplied | get the anchor from the release note or chain status |
@@ -388,7 +394,7 @@ Exit codes are the fastest diagnosis:
   payment.
 - Verify before you run: `sha256sum -c` and `gpg --verify` on the release,
   `vidi-models verify --anchor` on the pack, and compare against
-  [downloads.html](https://vidichain.com/downloads.html).
+  [vidichain.com/mine](https://vidichain.com/mine).
 
 ## 11. Where to look
 
@@ -398,7 +404,6 @@ Exit codes are the fastest diagnosis:
 | kernels and conformance vectors | [github.com/vidichain/vidi-kernels](https://github.com/vidichain/vidi-kernels) |
 | node and chain rules | [github.com/vidichain/vidi-node](https://github.com/vidichain/vidi-node) |
 | pack distribution and hashing tool | [github.com/vidichain/vidi-models](https://github.com/vidichain/vidi-models) |
-| quick start on the site | [vidichain.com/start.html](https://vidichain.com/start.html) |
-| hash ledger | [vidichain.com/downloads.html](https://vidichain.com/downloads.html) |
+| quick start, downloads and checksums | [vidichain.com/mine](https://vidichain.com/mine) |
 | explorer | [network.vidichain.com](https://network.vidichain.com/) |
 | pool accounting | [pool-net.vidichain.com](https://pool-net.vidichain.com/) |

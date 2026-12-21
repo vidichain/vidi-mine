@@ -214,9 +214,14 @@ domains: the verdict itself, a running-pack claim, and a re-execution
 receipt that carries the whole input so a third party can re-run and
 compare). Malformed requests get a typed refusal — they never kill the
 miner. The job queue is bounded (16; beyond it: a busy reply), connections
-are capped, and lines are capped at 1 MiB. The listener authenticates
-nothing: keep `TN_MINER_RPC` on loopback (`127.0.0.1`) — an exposed
-listener lets anyone queue recompute jobs and collect signed verdicts.
+are capped, and lines are capped at 1 MiB. Callers are authenticated with a
+shared token (`TN_VERIFY_TOKEN`, hex, at least 32 hex chars / 16 bytes): a
+configured face refuses every request that does not carry the matching
+top-level `auth` field, and the binary refuses to start when `TN_MINER_RPC`
+binds a non-loopback address with no token set. Set the same
+`TN_VERIFY_TOKEN` on the ordering node that consults this face, and keep
+the value out of command lines. On loopback the token may stay unset (the
+historical open face); prefer loopback either way.
 
 ## Running reference
 
@@ -225,15 +230,16 @@ listener lets anyone queue recompute jobs and collect signed verdicts.
 | `TN_PACK_DIR` | int8 weight pack directory (release artifact, not in git) |
 | `TN_U4DIR` | mining fixtures directory (release artifact, not in git) |
 | `TN_NODE_RPC` | node RPC endpoint (default `127.0.0.1:9111`; the node's own default `--rpc` is `9211`, so set this explicitly) |
-| `TN_MINER_RPC` | verify-RPC listen address (default `127.0.0.1:9121`; keep it loopback — the face authenticates nothing) |
+| `TN_MINER_RPC` | verify-RPC listen address (default `127.0.0.1:9121`; keep it loopback — a non-loopback bind requires `TN_VERIFY_TOKEN`) |
 | `TN_MINER_ID` | miner label (defaults to hostname) |
 | `TN_KEY` | miner key file (4896-byte ML-DSA-87 secret; auto-generated; never commit — `*.key` is git-ignored) |
 | `TN_STOP_FILE` | graceful-stop sentinel file (loop top + every queued-job boundary) |
 | `TN_POOL_ADDR` | pool endpoint `host:port` — unset = solo |
 | `TN_POOL_WALLET` | pool wallet your settled coinbases auto-forward to (signed commitment rides the hello) |
 | `TN_NODE_TLS` | `1`/`true` dials the node through the node's own TLS transport; unset = plaintext; any other value exits 2 |
-| `TN_NODE_PIN` | comma-separated cert fingerprints (SHA256, hex) required by that TLS face; with TLS on and no pin every certificate is rejected at the handshake and the node reads as unreachable — the public pin is on the site's downloads page |
+| `TN_NODE_PIN` | comma-separated cert fingerprints (SHA256, hex) required by that TLS face; with TLS on and no pin every certificate is rejected at the handshake and the node reads as unreachable — the public pin is on the mining page ([vidichain.com/mine](https://vidichain.com/mine)) |
 | `TN_VERIFY_HEARTBEAT` | stream `{"vrb"}` progress frames during verify recompute — **on by default**; the node re-arms its quiet window on each frame (a slow GPU otherwise loses its vote at the 90s silent window). Set `0`/`false` only for a pre-line-loop node that cannot skip progress lines |
+| `TN_VERIFY_TOKEN` | shared verify-face token (hex, at least 32 hex chars / 16 bytes): a configured face requires the matching top-level `auth` field on every verify request; a non-loopback `TN_MINER_RPC` bind refuses to start without one; set the same token on the ordering node that consults this face |
 | `M8NET_ALIVE_SECS` | liveness-heartbeat interval (default `300`): `M8NET alive tip=<h> hits=<n>` prints at the loop top **and inside the verify/spotcheck drains**, so the log mtime reflects liveness even while the node is down or a hit is in flight |
 | `M8NET_WATCHDOG_SECS` | wedge-watchdog window (default `660`, floor `60`): if the main-thread heartbeat goes silent this long the process exits `8` instead of hanging on a wedged GPU |
 | `TN_BACKEND` | `wgsl` (default) / `cuda` / `auto` — see Backends above |
@@ -332,6 +338,16 @@ sm_86 / sm_89 / sm_120 (RTX 30 / 40 / 50 series); anything else fails closed
 at startup rather than guessing, and the WGSL reference backend remains the
 portable fallback.
 
+The current release is **v0.3.2**: `vidi-mine-0.3.2-x64.msi`,
+`vidi-mine_0.3.2-1_amd64.deb`, `mine-SHA256SUMS.txt` and its detached
+`mine-SHA256SUMS.txt.sig`. The Linux package requires glibc >= 2.34 and
+`libvulkan1` (Ubuntu 22.04 or newer). Downloads, checksums and the release
+signing key fingerprint are published at
+[vidichain.com/mine](https://vidichain.com/mine); the signing key's public
+half also ships in this repository at
+[`docs/release-key.asc`](docs/release-key.asc) (ed25519, fingerprint
+`1659F64EDC803F84960E191CEE0E807E385F62FD`).
+
 ## Built in the open
 
 Development of VIDI is heavily AI-assisted and human-directed. Every commit is
@@ -354,9 +370,3 @@ generator-frozen inputs are covered by the bundled
 VIDI in your product UI or marketing; the obligation attaches to the
 distributed code. You may not use the VIDI name or logo as if your product
 were official.
-
----
-
-> Translation note: each [`README.<lang>.md`](README.md) in this directory is
-> synced to this English text (dated 2026-12-13). The English text is
-> canonical; translations follow it.
