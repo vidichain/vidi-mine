@@ -67,7 +67,7 @@
     /// fee fields; the template face is the primary source (same-lock, no
     /// tip race).
     fn status_base_fee_next(node_rpc: &str) -> Option<u64> {
-        let mut link = dial_node(node_rpc, None).ok()?;
+        let mut link = dial_node_sel(node_rpc, None).ok()?;
         link.set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .ok()?;
         link.write_all(b"{\"status\": null}\n").ok()?;
@@ -222,11 +222,23 @@
         a
     };
 
-    let node_rpc = std::env::var("TN_NODE_RPC").unwrap_or_else(|_| "127.0.0.1:9111".into());
+    // S5: TN_NODE_RPC is an ORDERED comma-separated endpoint list (first =
+    // the primary; a single value keeps the historical shape). The failover
+    // ledger parses/trims/dedups it once here and the loud boot line names
+    // the order, the strike limit and the probe period.
+    let _node_failover = node_failover();
     // E6 RPC TLS: warm the node-RPC TLS face at boot — a misconfigured
     // TN_NODE_TLS/TN_NODE_PIN exits in milliseconds, not mid-round. dial_node
     // consults the same face per connection (TLS off = historical plaintext).
+    // S5: the face is a boot-time OnceLock — TN_NODE_PIN must cover EVERY
+    // candidate endpoint at boot; a pin missing mid-run is the permanent-
+    // removal face (the Q9 lane), never a re-read.
     node_tls_face();
+    // S5 health probe: samples every candidate with the tip poll's exact
+    // wire face so a failover target is picked tip-first (a stale endpoint
+    // is left before it can feed stale templates) and probe failures never
+    // surprise the miner mid-round.
+    spawn_node_probe();
     let miner_rpc_listen =
         std::env::var("TN_MINER_RPC").unwrap_or_else(|_| "127.0.0.1:9121".into());
     // A6 close: the verify face authenticates callers with a shared token.
@@ -257,7 +269,8 @@
         std::process::exit(2);
     }
     let miner_hex: String = miner_hex32.clone();
-    println!("M8NET miner={miner_hex}(v1:{_addr_v1}) node={node_rpc} host={}", host_name());
+    let node = node_rpc_current();
+    println!("M8NET miner={miner_hex}(v1:{_addr_v1}) node={node} host={}", host_name());
 
     // untied lm weight-name resolution, fail-closed (mine_8b.rs:2287 semantics; tied -> embed / untied -> lm_head.weight)
     let lm_wname: &'static str = if man["tied"].as_bool().unwrap_or(false) {
@@ -1070,7 +1083,7 @@
         .unwrap_or(1)
         != 0
     {
-        match rebuild_mined_from_chain(&node_rpc, &miner_addr, &mut mined) {
+        match rebuild_mined_from_chain(&node_rpc_current(), &miner_addr, &mut mined) {
             Ok((known_missing, corrected, pruned, collapsed)) => {
                 if known_missing + corrected + pruned + collapsed > 0 {
                     println!(
@@ -1174,6 +1187,10 @@
     // submits keep their own dials (background threads and the retry loop own
     // their connections; the reuse lane stays strictly sequential).
     let mut node_link: Option<NodeLink> = None;
+    // S5: the endpoint the warm link / tip / template state was built on —
+    // the loop top drops all of it the moment the selector moves elsewhere
+    // (failover pickup below).
+    let mut s5_seen_endpoint: String = node_rpc_current();
     // doc-89 §3.1: the template cache — one offer keyed by
     // (height, tip hash, requested seals). A hit skips the {"template"}
     // roundtrip while the key holds (same tip, same seal request = the node
@@ -1232,6 +1249,22 @@
             );
             let _ = std::io::stdout().flush();
             t_alive = std::time::Instant::now();
+        }
+        // S5 failover pickup: if the selector moved to a different endpoint
+        // (dial-strike trip or probe-driven switch), rebuild the node view
+        // from the NEW endpoint — drop the warm link (it is endpoint-bound),
+        // force the tip re-poll and the template refetch: a block must be
+        // rebuilt from the new endpoint's template verbatim, never carried
+        // over from the old endpoint's draft.
+        let s5_now = node_rpc_current();
+        if s5_now != s5_seen_endpoint {
+            eprintln!(
+                "M8NET node endpoint now {s5_now} — link dropped, tip+template refresh forced (failover pickup)"
+            );
+            node_link = None;
+            tpl_cache_force_refresh(&mut tpl_cache);
+            tip = None;
+            s5_seen_endpoint = s5_now;
         }
         // consume a hit answer if the background submitter finished one
         if let Some((ph, pbh, pnonce, punit_ms, ptoks, pface, rx)) = &mut pending_hit {
@@ -1314,7 +1347,7 @@
                             .unwrap_or("")
                             .to_string();
                         let stale_class = hit_stale_class(&err_text);
-                        let landed = stale_class && tip_hash_is(&node_rpc, pbh);
+                        let landed = stale_class && tip_hash_is(&node_rpc_current(), pbh);
                         if landed {
                             if ready_hit.as_ref().map(|r| r.height) == Some(*ph) {
                                 println!("M8NET ready hit h={ph} discarded (the height just landed)");
@@ -1926,7 +1959,7 @@
                     .as_ref()
                     .map(|a| a["ok"].as_bool().unwrap_or(false))
                     .unwrap_or(false);
-                let tip_landed = !ok && tip_hash_is(&node_rpc, &pbh2);
+                let tip_landed = !ok && tip_hash_is(&node_rpc_current(), &pbh2);
                 if ok || tip_landed {
                     if ready_hit.as_ref().map(|r| r.height) == Some(ph2) {
                         println!("M8NET ready hit h={ph2} discarded (the height just landed)");
@@ -1967,7 +2000,7 @@
                         pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) == 0,
                         &miner_rpc_listen,
                     );
-                    match hit_submit_once(&node_rpc, &req2, 12) {
+                    match hit_submit_once(&node_rpc_current(), &req2, 12) {
                         Ok(v) => {
                             let ok2 = v
                                 .get("hitr")
@@ -2169,7 +2202,7 @@
             // silent node-down semantics (the slot resets inside
             // node_roundtrip and the retry below dials fresh).
             let raw = match node_roundtrip(
-                &node_rpc,
+                &node_rpc_current(),
                 &mut node_link,
                 "{\"tip\":null}",
                 std::time::Duration::from_secs(8),
@@ -2248,7 +2281,7 @@
                 }
                 if !dispatched {
                     let req = hit_req(&r.face_hex, advertise, &miner_rpc_listen);
-                    let rx = spawn_hit_submit(&node_rpc, req);
+                    let rx = spawn_hit_submit(req);
                     pending_hit = Some((
                         r.height,
                         r.hash_hex.clone(),
@@ -2521,7 +2554,7 @@
                         .unwrap_or(false);
                     if !paced_out {
                     let coin_m = tnet_core::v03::coinbase_for(fwd_h).0;
-                    match node_acct_face(&node_rpc, &miner_addr_hex66) {
+                    match node_acct_face(&node_rpc_current(), &miner_addr_hex66) {
                         Some((balance, acct_nonce, registered)) => {
                             // the tx debits amount + fee == coin exactly, so
                             // the gate must test the FULL debit: the old
@@ -2560,7 +2593,7 @@
                                     txs.len() as u64
                                 };
                                 match fwd_build_and_submit(
-                                    &node_rpc,
+                                    &node_rpc_current(),
                                     &miner_sk,
                                     &miner_pk_bytes,
                                     coin_m,
@@ -2684,7 +2717,7 @@
                     // point, a push here would be the DoubleSeal hazard
                     // re-opened behind a log line.
                     let queue = match seal_precise(
-                        &node_rpc,
+                        &node_rpc_current(),
                         &miner_addr,
                         &miner_sk,
                         &miner_pk_bytes,
@@ -2755,7 +2788,7 @@
                 // reused link (doc-89 §3.2): this tick face fires every 3s,
                 // so a fresh dial here used to add a full handshake per tick
                 let raw = node_roundtrip(
-                    &node_rpc,
+                    &node_rpc_current(),
                     &mut node_link,
                     &format!("{tip_req}"),
                     std::time::Duration::from_secs(5),
@@ -2809,7 +2842,7 @@
                                         let req = serde_json::json!({"vouch": {"face": hexs(&face)}});
                                         let sent: Result<String, String> = (|| {
                                             let mut link =
-                                                dial_node(&node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+                                                dial_node_sel(&node_rpc_current(), None).map_err(|e| format!("connect: {e}"))?;
                                             link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
                                                 .map_err(|e| format!("set_read_timeout: {e}"))?;
                                             link.write_all(format!("{req}\n").as_bytes())
@@ -2855,7 +2888,7 @@
                         let submit = |face_hex: &str| -> VouchSubmitOutcome {
                             let req = serde_json::json!({"vouch": {"face": face_hex}});
                             (|| -> Result<String, String> {
-                                let mut link = dial_node(&node_rpc, None)
+                                let mut link = dial_node_sel(&node_rpc_current(), None)
                                     .map_err(|e| format!("connect: {e}"))?;
                                 link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
                                     .map_err(|e| format!("set_read_timeout: {e}"))?;
@@ -2879,7 +2912,7 @@
                         let anchor_alive = |hash_hex: &str| -> Result<bool, ()> {
                             let req = serde_json::json!({"block": {"hash": hash_hex}});
                             let ans = (|| -> Result<String, String> {
-                                let mut link = dial_node(&node_rpc, None)
+                                let mut link = dial_node_sel(&node_rpc_current(), None)
                                     .map_err(|e| format!("connect: {e}"))?;
                                 link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
                                     .map_err(|e| format!("set_read_timeout: {e}"))?;
@@ -3010,7 +3043,7 @@
             } else {
                 let fetched: Result<TemplateOffer, String> = (|| {
                     let raw = node_roundtrip(
-                        &node_rpc,
+                        &node_rpc_current(),
                         &mut node_link,
                         &format!("{tpl_req}"),
                         std::time::Duration::from_secs(10),
@@ -3151,7 +3184,7 @@
                 // paying chain.
                 let (fee_base, fee_burned) = match (tf_base, tf_burned) {
                     (Some(b), Some(bn)) => (b, bn),
-                    _ => match status_base_fee_next(&node_rpc) {
+                    _ => match status_base_fee_next(&node_rpc_current()) {
                         Some(b) => {
                             eprintln!(
                                 "M8NET template carries no fee face (pre-fee node); status poll base_fee_next={b}"
@@ -3225,7 +3258,7 @@
                 // the interim path has no template face, so
                 // the status poll is the only source — and a failed poll
                 // skips the round (never mine base_fee 0 on a paying chain)
-                let interim_base = match status_base_fee_next(&node_rpc) {
+                let interim_base = match status_base_fee_next(&node_rpc_current()) {
                     Some(b) => b,
                     None => {
                         eprintln!(
@@ -3256,7 +3289,7 @@
                             }
                         };
                     }
-                    let Ok(mut link) = dial_node(&node_rpc, None) else {
+                    let Ok(mut link) = dial_node_sel(&node_rpc_current(), None) else {
                         return None; // node down/loading: normal, silent
                     };
                     pool_step!("set_read_timeout", link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok());
@@ -3446,10 +3479,13 @@
             let secs = t_win.elapsed().as_secs_f64();
             let ups = n_win as f64 / secs;
             println!(
-                "M8NET stats: {n_win} units/{:.0}s ({:.4} u/s, {:.1} u/h) nonce={nonce} hits={n_hit}",
+                "M8NET stats: {n_win} units/{:.0}s ({:.4} u/s, {:.1} u/h) nonce={nonce} hits={n_hit} {}",
                 secs,
                 ups,
-                ups * 3600.0
+                ups * 3600.0,
+                // S5: the current endpoint + the failover count ride the
+                // periodic face ("captured in stats")
+                stats_failover_suffix()
             );
             // explicit flush on the periodic face (std's Stdout is
             // already line-buffered even under redirection, so this is a
@@ -3551,7 +3587,7 @@
             pending_verify_jobs.load(std::sync::atomic::Ordering::Relaxed) == 0,
             &miner_rpc_listen,
         );
-        let hit_rx = spawn_hit_submit(&node_rpc, req);
+        let hit_rx = spawn_hit_submit(req);
         // the answer is consumed at the loop top while verify jobs keep being
         // served; the block is already submitted, so nothing may be mined for
         // this height again
@@ -6537,6 +6573,596 @@ fn node_tls_face() -> &'static Option<std::sync::Arc<rustls::ClientConfig>> {
     })
 }
 
+// ---- S5: multi-endpoint failover over TN_NODE_RPC --------------------------
+// TN_NODE_RPC carries an ORDERED comma-separated endpoint list (first entry
+// = the primary; a single value keeps the historical shape). The selector
+// below is the single failover convergence point: every node dial rides
+// dial_node_sel, which counts consecutive connect-level failures per
+// endpoint (strikes, POOL_DEGRADE_AFTER semantics) and advances to the next
+// candidate in order once the limit trips — immediately, with no backoff
+// (the backoff only ever delays a re-PROBE of the same endpoint). Failover
+// is STICKY: the primary is never auto-re-rung on recovery; a healthy
+// endpoint wins current only through the probe's tip rule. A background
+// probe samples every candidate with the tip poll's exact wire face
+// ({"tip":null}) so a failover target is picked tip-height first, latency
+// second, and a stale endpoint is left before it feeds stale templates (the
+// node's S4 gate would refuse them anyway).
+
+/// The historical default endpoint, used when TN_NODE_RPC is unset or
+/// trims/dedups down to nothing (the pre-S5 unwrap_or_else default).
+const S5_DEFAULT_NODE_RPC: &str = "127.0.0.1:9111";
+
+/// Parse the TN_NODE_RPC env face into the ordered candidate list: split on
+/// ',', trim, drop empties, dedup preserving order (the TN_NODE_PIN parsing
+/// habit). One flat sequence — endpoint-internal address iteration lives in
+/// dial_node, not here.
+fn parse_node_rpc_list(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if !part.is_empty() && !out.iter().any(|e| e == part) {
+            out.push(part.to_string());
+        }
+    }
+    out
+}
+
+/// The probe request: byte-identical to the tip poll's request line (the
+/// wire gate — the probe introduces no new RPC face).
+const S5_PROBE_REQ: &str = "{\"tip\":null}";
+
+/// Same-endpoint re-probe backoff bounds in millis: base 2s, x2, cap 8s
+/// (the hit resubmit precedent), +/-20% jitter. Returns (min, max).
+/// strike 1 = the first failure -> 2s, 2 -> 4s, 3+ -> the 8s cap.
+fn failover_backoff_bounds(strike: u32) -> (u64, u64) {
+    let base = 2u64.saturating_pow(strike).min(8) * 1000;
+    (base * 8 / 10, base * 12 / 10)
+}
+
+/// Draw the actual backoff inside the bounds (cheap non-crypto entropy —
+/// this only paces probes, never guards anything).
+fn failover_backoff_millis(strike: u32) -> u64 {
+    let (lo, hi) = failover_backoff_bounds(strike);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let mix = t.subsec_nanos() as u64 ^ t.as_secs().wrapping_mul(2654435761);
+    lo + mix % (hi - lo + 1)
+}
+
+/// Consecutive connect failures before the switch (the pool's
+/// POOL_DEGRADE_AFTER=3 ruling; env-tunable for the failover drill).
+const S5_FAILOVER_STRIKES_DEFAULT: u32 = 3;
+fn s5_failover_strike_limit() -> u32 {
+    std::env::var("TN_NODE_FAILOVER_STRIKES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(S5_FAILOVER_STRIKES_DEFAULT)
+        .clamp(1, 10)
+}
+
+/// Probe period seconds (env TN_NODE_PROBE_SECS; the drill shortens it).
+const S5_PROBE_PERIOD_DEFAULT: u64 = 30;
+fn s5_probe_period() -> u64 {
+    std::env::var("TN_NODE_PROBE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(S5_PROBE_PERIOD_DEFAULT)
+        .clamp(5, 600)
+}
+
+/// Per-candidate probe health (the probe thread's view).
+#[derive(Clone, Default)]
+struct ProbeState {
+    // last healthy sample: (tip height, rtt micros)
+    ok: Option<(u64, u64)>,
+    // consecutive probe failures (drives the re-probe backoff and the
+    // probe-side switch)
+    strikes: u32,
+    // earliest instant this endpoint should be probed again
+    next_at: Option<std::time::Instant>,
+}
+
+/// The failover ledger: the ordered candidates plus who is current, who is
+/// removed, who is on a failure streak, and what the probe last saw.
+struct NodeFailover {
+    candidates: Vec<String>,
+    // permanently removed endpoints (Q9: a TLS pin rejection is a CONFIG
+    // error — the pin list is a boot-time OnceLock — never a backoff face)
+    dead: Vec<bool>,
+    current: usize,
+    // consecutive connect-level failures per candidate (dial-site lane)
+    strikes: Vec<u32>,
+    failovers: u64,
+    probe: Vec<ProbeState>,
+}
+
+impl NodeFailover {
+    /// Parse the TN_NODE_RPC env face; an explicitly empty value falls back
+    /// to the historical default (env unset never reaches here — the caller
+    /// supplies the same default first).
+    fn parse(raw: &str) -> Self {
+        let mut candidates = parse_node_rpc_list(raw);
+        if candidates.is_empty() {
+            candidates.push(S5_DEFAULT_NODE_RPC.to_string());
+        }
+        let n = candidates.len();
+        NodeFailover {
+            dead: vec![false; n],
+            current: 0,
+            strikes: vec![0; n],
+            failovers: 0,
+            probe: vec![ProbeState::default(); n],
+            candidates,
+        }
+    }
+
+    /// Next candidate in the configured order, cyclically, skipping removed
+    /// endpoints. None = every other candidate is gone (or this is the only
+    /// one): keep ringing current, the historical face.
+    fn next_candidate(&self, from: usize) -> Option<usize> {
+        (1..=self.candidates.len())
+            .map(|k| (from + k) % self.candidates.len())
+            .find(|&j| !self.dead[j] && j != from)
+    }
+
+    /// Perform the switch and build the loud line (the pool-face form).
+    fn switch_to(&mut self, next: usize, cause: &str) -> String {
+        let old = self.candidates[self.current].clone();
+        let new = self.candidates[next].clone();
+        self.current = next;
+        self.strikes[next] = 0;
+        self.failovers += 1;
+        format!("M8NET node {old} {cause} — FAILOVER to {new} (loud); sticky (no auto-return to the primary)")
+    }
+
+    /// Feed one dial-site outcome for `endpoint`. Returns the loud line when
+    /// this call tripped a state change worth shouting about (a switch, a
+    /// removal, or a strike on an endpoint with nowhere to go).
+    fn note_dial_failure(&mut self, endpoint: &str, err: &str, strike_limit: u32) -> Option<String> {
+        let idx = self.candidates.iter().position(|c| c == endpoint)?;
+        if self.dead[idx] {
+            // already removed: the selector refuses before dialing, so a
+            // dial outcome for a dead endpoint cannot happen — nothing to count
+            return None;
+        }
+        // Q9: a TLS pin rejection is config-level — remove outright, no
+        // backoff loop (the marker text comes from the transport module's
+        // pin verifier, the same frozen face on both ends).
+        if err.contains("not in the pin list") {
+            self.dead[idx] = true;
+            let ep = self.candidates[idx].clone();
+            return Some(if idx == self.current {
+                match self.next_candidate(self.current) {
+                    Some(next) => {
+                        let line = self.switch_to(next, "TLS pin rejection — endpoint REMOVED");
+                        format!("{line}; fix TN_NODE_PIN and restart")
+                    }
+                    None => format!(
+                        "M8NET node {ep} TLS pin rejection — REMOVED from the candidate order (loud); no other candidate left, fix TN_NODE_PIN and restart"
+                    ),
+                }
+            } else {
+                format!("M8NET node {ep} TLS pin rejection — REMOVED from the candidate order (loud); fix TN_NODE_PIN and restart")
+            });
+        }
+        self.strikes[idx] += 1;
+        if idx != self.current {
+            return None;
+        }
+        if self.strikes[idx] >= strike_limit {
+            let n = self.strikes[idx];
+            let old = self.candidates[idx].clone();
+            return Some(match self.next_candidate(idx) {
+                Some(next) => self.switch_to(next, &format!("unreachable x{n} ({err})")),
+                None => format!(
+                    "M8NET node {old} unreachable x{n} ({err}) — no other candidate in TN_NODE_RPC (loud)"
+                ),
+            });
+        }
+        None
+    }
+
+    fn note_dial_success(&mut self, endpoint: &str) {
+        if let Some(idx) = self.candidates.iter().position(|c| c == endpoint) {
+            self.strikes[idx] = 0;
+        }
+    }
+
+    /// Feed one probe outcome for candidate `idx` and re-arm its schedule:
+    /// healthy → next full period; failed → re-probe the SAME endpoint after
+    /// the backoff (2/4/8s x2 cap, +/-20% jitter — the backoff only ever
+    /// delays a re-probe, never the switch itself).
+    fn probe_report(&mut self, idx: usize, result: Result<(u64, u64), String>) {
+        if idx >= self.candidates.len() {
+            return;
+        }
+        let period = std::time::Duration::from_secs(s5_probe_period());
+        match result {
+            Ok((h, lat)) => {
+                self.probe[idx] = ProbeState {
+                    ok: Some((h, lat)),
+                    strikes: 0,
+                    next_at: Some(std::time::Instant::now() + period),
+                };
+            }
+            Err(_) => {
+                let strikes = self.probe[idx].strikes + 1;
+                let wait = std::time::Duration::from_millis(failover_backoff_millis(strikes));
+                self.probe[idx].strikes = strikes;
+                self.probe[idx].next_at = Some(std::time::Instant::now() + wait);
+            }
+        }
+    }
+
+    /// The probe-side switch (tip-first per the ruling): a current endpoint
+    /// beyond the probe strike limit hands over to the healthiest candidate
+    /// (highest tip, then lowest latency); a healthy current stays unless a
+    /// candidate reports a STRICTLY higher tip (stale avoidance — the node's
+    /// own S4 gate would refuse what a stale endpoint feeds). STICKY: a
+    /// recovered primary with an equal tip is never re-rung — only the tip
+    /// rule moves current off a healthy endpoint.
+    fn probe_decide(&mut self, strike_limit: u32) -> Option<String> {
+        let cur = self.current;
+        if self.dead[cur] {
+            return None; // the dial lane owns dead-endpoint switches
+        }
+        // best healthy non-current candidate: tip height first, latency second
+        let mut best: Option<(usize, u64, u64)> = None; // (idx, height, rtt)
+        for j in 0..self.candidates.len() {
+            if j == cur || self.dead[j] {
+                continue;
+            }
+            if let Some((h, lat)) = self.probe[j].ok {
+                let better = match best {
+                    None => true,
+                    Some((_, bh, blat)) => h > bh || (h == bh && lat < blat),
+                };
+                if better {
+                    best = Some((j, h, lat));
+                }
+            }
+        }
+        if self.probe[cur].strikes >= strike_limit {
+            return best.map(|(j, _, _)| {
+                self.switch_to(
+                    j,
+                    &format!(
+                        "unreachable x{} (probe) — probe lane",
+                        self.probe[cur].strikes
+                    ),
+                )
+            });
+        }
+        if let (Some((cur_h, _)), Some((j, j_h, _))) = (self.probe[cur].ok, best) {
+            if j_h > cur_h {
+                return Some(self.switch_to(j, &format!("tip behind: {j_h} vs {cur_h} (tip-first)")));
+            }
+        }
+        None
+    }
+}
+
+/// The failover ledger (S5), parsed once at boot from TN_NODE_RPC and shared
+/// by the dial sites (strike lane), the hit threads and the probe thread.
+fn node_failover() -> &'static std::sync::Mutex<NodeFailover> {
+    static S5: std::sync::OnceLock<std::sync::Mutex<NodeFailover>> = std::sync::OnceLock::new();
+    S5.get_or_init(|| {
+        let raw = std::env::var("TN_NODE_RPC").unwrap_or_else(|_| S5_DEFAULT_NODE_RPC.into());
+        let fo = NodeFailover::parse(&raw);
+        println!(
+            "M8NET node endpoints={} strikes={} probe={}s sticky (TN_NODE_RPC ordered; first is the primary)",
+            fo.candidates.join(","),
+            s5_failover_strike_limit(),
+            s5_probe_period()
+        );
+        std::sync::Mutex::new(fo)
+    })
+}
+
+/// The endpoint the miner should talk to right now. Resolved PER CALL —
+/// never cached in a local (a failover must be visible to every caller that
+/// captured the old value; the one legitimate cache is the main loop's warm
+/// link, which the failover pickup drops on a switch).
+fn node_rpc_current() -> String {
+    let fo = node_failover().lock().expect("node failover lock");
+    fo.candidates[fo.current].clone()
+}
+
+/// S5 selector wrapper — the single failover convergence point. dial_node's
+/// signature is untouched; every production node dial rides THIS wrapper, so
+/// connect-level failures strike (the limit trips the sticky switch to the
+/// next candidate, immediately, no backoff) and a TLS pin rejection removes
+/// the endpoint outright (Q9). A removed endpoint is refused here without a
+/// dial — the loud line named it once at removal.
+fn dial_node_sel(
+    node_rpc: &str,
+    connect_timeout: Option<std::time::Duration>,
+) -> Result<NodeLink, String> {
+    {
+        let fo = node_failover().lock().expect("node failover lock");
+        if let Some(idx) = fo.candidates.iter().position(|c| c == node_rpc) {
+            if fo.dead[idx] {
+                return Err(format!(
+                    "endpoint {node_rpc} removed (TLS pin rejection) — update TN_NODE_PIN and restart"
+                ));
+            }
+        }
+    }
+    let r = dial_node(node_rpc, connect_timeout);
+    let loud = {
+        let mut fo = node_failover().lock().expect("node failover lock");
+        match &r {
+            Ok(_) => {
+                fo.note_dial_success(node_rpc);
+                None
+            }
+            Err(e) => fo.note_dial_failure(node_rpc, e, s5_failover_strike_limit()),
+        }
+    };
+    if let Some(line) = loud {
+        eprintln!("{line}");
+    }
+    r
+}
+
+/// One probe sample: dial 3s + read 5s (the probe precedents) with the tip
+/// poll's exact wire face, returning (tip height, rtt micros). Rides
+/// dial_node DIRECTLY — probe failures are tracked in the probe table only,
+/// never double-counted into the dial-strike lane.
+fn probe_once(endpoint: &str) -> Result<(u64, u64), String> {
+    use std::io::Write as _;
+    let t0 = std::time::Instant::now();
+    let mut link = dial_node(endpoint, Some(std::time::Duration::from_secs(3)))?;
+    link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    link.write_all(format!("{S5_PROBE_REQ}\n").as_bytes())
+        .map_err(|e| format!("send: {e}"))?;
+    let mut r = std::io::BufReader::new(link);
+    let mut line = String::new();
+    read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e}"))?;
+    let h = v["tip"]["height"]
+        .as_u64()
+        .ok_or_else(|| "no tip height in the probe answer".to_string())?;
+    Ok((h, t0.elapsed().as_micros() as u64))
+}
+
+/// S5 health probe (background): samples every live candidate with the tip
+/// poll's exact wire face. Drives (a) the tip-first failover target choice
+/// and (b) the stale-endpoint switch. Probe traffic is one tiny RPC per
+/// candidate per period (default 30s) — negligible against the node's RPC
+/// caps (per-IP 512 / total 1024).
+fn spawn_node_probe() {
+    std::thread::Builder::new()
+        .name("s5-node-probe".into())
+        .spawn(|| loop {
+            // collect the due candidates under the lock, probe WITHOUT it (a
+            // probe can burn its full 8s budget — never hold the ledger)
+            let due: Vec<(usize, String)> = {
+                let fo = node_failover().lock().expect("node failover lock");
+                let now = std::time::Instant::now();
+                fo.candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| {
+                        !fo.dead[*i] && fo.probe[*i].next_at.map(|t| t <= now).unwrap_or(true)
+                    })
+                    .map(|(i, c)| (i, c.clone()))
+                    .collect()
+            };
+            let limit = s5_failover_strike_limit();
+            for (i, ep) in due {
+                let res = probe_once(&ep);
+                let loud = {
+                    let mut fo = node_failover().lock().expect("node failover lock");
+                    fo.probe_report(i, res);
+                    fo.probe_decide(limit)
+                };
+                if let Some(line) = loud {
+                    eprintln!("{line}");
+                }
+            }
+            // sleep until the earliest due probe, capped at the period
+            let period = std::time::Duration::from_secs(s5_probe_period());
+            let nap = {
+                let fo = node_failover().lock().expect("node failover lock");
+                let now = std::time::Instant::now();
+                fo.probe
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !fo.dead[*i])
+                    .filter_map(|(_, p)| p.next_at.map(|t| t.saturating_duration_since(now)))
+                    .min()
+                    .unwrap_or(period)
+                    .min(period)
+            };
+            std::thread::sleep(nap.max(std::time::Duration::from_millis(200)));
+        })
+        .expect("spawn the S5 node probe thread");
+}
+
+/// S5 stats face: the current endpoint + the failover count ride the 60s
+/// stats line (the plan's "captured in stats" criterion).
+fn stats_failover_suffix() -> String {
+    let fo = node_failover().lock().expect("node failover lock");
+    format!("node={} failovers={}", fo.candidates[fo.current], fo.failovers)
+}
+
+#[cfg(test)]
+mod s5_failover_tests {
+    use super::*;
+
+    // #1 single value keeps the historical shape
+    #[test]
+    fn s5_single_value_is_a_one_entry_list() {
+        assert_eq!(
+            parse_node_rpc_list("127.0.0.1:9111"),
+            vec!["127.0.0.1:9111".to_string()]
+        );
+        assert_eq!(
+            parse_node_rpc_list("  seed0.vidichain.com:9211  "),
+            vec!["seed0.vidichain.com:9211".to_string()]
+        );
+    }
+
+    // #2/#6 parse: trim, drop empties, dedup preserving order — one flat
+    // sequence, no endpoint-vs-address tiering
+    #[test]
+    fn s5_parse_trims_drops_empty_and_dedups() {
+        assert_eq!(
+            parse_node_rpc_list(" a.example:1 , b.example:2 ,, b.example:2 ,a.example:1,"),
+            vec!["a.example:1".to_string(), "b.example:2".to_string()]
+        );
+        assert!(parse_node_rpc_list(",,").is_empty());
+        assert_eq!(
+            NodeFailover::parse(",,").candidates,
+            vec!["127.0.0.1:9111".to_string()]
+        );
+    }
+
+    // #3 three consecutive connect failures trip the switch, in candidate
+    // order, immediately (no backoff before the switch)
+    #[test]
+    fn s5_three_strikes_fail_over_in_order() {
+        let mut fo = NodeFailover::parse("a:1,b:2,c:3");
+        assert!(fo
+            .note_dial_failure("a:1", "connection refused", 3)
+            .is_none());
+        assert!(fo
+            .note_dial_failure("a:1", "connection refused", 3)
+            .is_none());
+        let loud = fo.note_dial_failure("a:1", "connection refused", 3);
+        assert!(loud.is_some(), "the third strike shouts");
+        assert!(loud.expect("loud").contains("FAILOVER to b:2"));
+        assert_eq!(fo.current, 1);
+        assert_eq!(fo.failovers, 1);
+        // success on the new endpoint clears its streak
+        fo.note_dial_success("b:2");
+        assert_eq!(fo.strikes[1], 0);
+        // a fourth failure of the OLD endpoint (a caller still holding its
+        // string) does not move current again
+        assert!(fo
+            .note_dial_failure("a:1", "connection refused", 3)
+            .is_none());
+        assert_eq!(fo.current, 1);
+    }
+
+    // #4 backoff bounds: 2s / 4s / 8s cap, +/-20% jitter window
+    #[test]
+    fn s5_backoff_bounds_two_four_eight_with_jitter() {
+        assert_eq!(failover_backoff_bounds(1), (1600, 2400));
+        assert_eq!(failover_backoff_bounds(2), (3200, 4800));
+        assert_eq!(failover_backoff_bounds(3), (6400, 9600));
+        assert_eq!(failover_backoff_bounds(9), (6400, 9600));
+        let m = failover_backoff_millis(1);
+        assert!(
+            (1600..=2400).contains(&m),
+            "the draw stays inside the +/-20% window: {m}"
+        );
+    }
+
+    // #5 probe selection: tip height first, latency second
+    #[test]
+    fn s5_probe_picks_tip_height_first_latency_second() {
+        // current = the fast-but-STALE endpoint: latency never wins over tip
+        let mut fo = NodeFailover::parse("fast-stale:1,slow-latest:2");
+        fo.probe_report(0, Ok((100, 1_000)));
+        fo.probe_report(1, Ok((101, 900_000)));
+        let loud = fo.probe_decide(3);
+        assert!(loud.is_some(), "the strictly higher tip wins");
+        assert_eq!(fo.current, 1);
+        // a replacement is chosen by tip first, latency second
+        let mut fo = NodeFailover::parse("a:1,b:2,c:3");
+        fo.probe_report(0, Ok((100, 1_000)));
+        fo.probe[0].strikes = 3; // current beyond the probe limit
+        fo.probe_report(1, Ok((101, 50_000)));
+        fo.probe_report(2, Ok((101, 5_000)));
+        let loud = fo.probe_decide(3);
+        assert!(loud.is_some());
+        assert_eq!(fo.current, 2, "equal tip -> the lower latency wins");
+    }
+
+    // #7 pin miss = permanent removal + loud, skipped by the switch order
+    #[test]
+    fn s5_pin_miss_removed_permanently() {
+        let mut fo = NodeFailover::parse("a:1,b:2");
+        let err = "tls handshake: tls: peer cert fingerprint deadbeef not in the pin list (2 pins configured) — refusing";
+        let loud = fo.note_dial_failure("a:1", err, 3);
+        assert!(fo.dead[0], "the endpoint is condemned outright");
+        assert!(loud.expect("loud").contains("REMOVED"));
+        assert_eq!(fo.current, 1, "the switch off a removed endpoint is immediate");
+        // the removal survives: the switch order never lands back on a:1
+        assert_eq!(fo.next_candidate(1), None);
+        // and no backoff-loop strikes accumulate for it
+        assert!(fo.note_dial_failure("a:1", "connection refused", 3).is_none());
+        assert_eq!(fo.strikes[0], 0);
+    }
+
+    // #8 sticky: no auto-return to the recovered primary
+    #[test]
+    fn s5_primary_recovery_sticky() {
+        let mut fo = NodeFailover::parse("a:1,b:2");
+        for _ in 0..3 {
+            fo.note_dial_failure("a:1", "connection refused", 3);
+        }
+        assert_eq!(fo.current, 1);
+        // primary recovers with the SAME tip as the backup: current stays
+        fo.probe_report(0, Ok((42, 1_000)));
+        fo.probe_report(1, Ok((42, 50_000)));
+        assert!(fo.probe_decide(3).is_none());
+        assert_eq!(fo.current, 1);
+        // a strictly higher tip elsewhere still wins (correctness > sticky)
+        fo.probe_report(0, Ok((43, 1_000)));
+        assert!(fo.probe_decide(3).is_some());
+        assert_eq!(fo.current, 0);
+        assert_eq!(fo.failovers, 2);
+    }
+
+    // #9 stats suffix carries the current endpoint and the failover count
+    #[test]
+    fn s5_stats_suffix_names_node_and_failovers() {
+        let s = stats_failover_suffix();
+        assert!(s.starts_with("node="), "{s}");
+        assert!(s.contains(" failovers="), "{s}");
+    }
+
+    // #12 protocol face zero change: the probe request bytes and the hit
+    // wire shape are pinned
+    #[test]
+    fn s5_wire_faces_unchanged() {
+        assert_eq!(S5_PROBE_REQ, "{\"tip\":null}");
+        assert_eq!(
+            hit_req("ab", false, "9121").to_string(),
+            "{\"hit\":{\"face\":\"ab\"}}"
+        );
+        assert_eq!(
+            hit_req("ab", true, "9121").to_string(),
+            "{\"hit\":{\"face\":\"ab\",\"verify_rpc\":\"9121\"}}"
+        );
+    }
+
+    // Q6 flat sequence: a refused first address falls through to the next
+    // resolved address within ONE dial (plain face — the TLS face is
+    // consulted only in dial_node, keeping this test off the process-global
+    // face latch)
+    #[test]
+    fn s5_dial_iterates_resolved_addresses() {
+        let live = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let live_addr = live.local_addr().expect("addr");
+        let dead = std::net::SocketAddr::from(([127, 0, 0, 1], 1)); // port 1: refused
+        let link = dial_addrs_plain(&[dead, live_addr], std::time::Duration::from_secs(2));
+        assert!(
+            link.is_ok(),
+            "the live address answers after the refused one: {:?}",
+            link.err()
+        );
+        let err = dial_addrs_plain(&[dead], std::time::Duration::from_secs(2));
+        assert!(err.is_err(), "a lone refused address stays an error");
+    }
+}
+
+
 /// One node-RPC connection: plain TCP with TLS off, pinned TLS 1.3 with the
 /// face on (handshake refusal = a typed Err, never a plaintext fallback).
 /// `connect_timeout = Some(t)` bounds DNS+SYN the way the tip poll's
@@ -6545,30 +7171,71 @@ fn node_tls_face() -> &'static Option<std::sync::Arc<rustls::ClientConfig>> {
 /// ~21s on Windows (minutes on Linux) per dial, which starves the stop-file
 /// probe, the verify queue and the heartbeat (the 2026-11-30 stall family;
 /// only the tip poll used to be bounded — now every dial site is).
+/// S5 (the Q6 flat sequence): EVERY resolved address of the endpoint is
+/// tried in order within this one dial — a refused A record falls through
+/// to the next one (mine.vidichain.com's three A records are three units of
+/// the same flat sequence; stats still report at config level). A cap of 4
+/// keeps the worst-case dial bounded (~4x the per-address budget in an
+/// all-blackhole scenario) so the loop-top stop-file probe never starves.
 fn dial_node(
     node_rpc: &str,
     connect_timeout: Option<std::time::Duration>,
 ) -> Result<NodeLink, String> {
-    let connect_timeout = connect_timeout.or(Some(std::time::Duration::from_secs(3)));
-    let sock = match connect_timeout {
-        None => std::net::TcpStream::connect(node_rpc),
-        Some(t) => {
-            let addr = std::net::ToSocketAddrs::to_socket_addrs(node_rpc)
-                .map_err(|e| format!("resolve: {e}"))
-                .and_then(|mut i| {
-                    i.next()
-                        .ok_or_else(|| "resolve: no address".to_string())
-                })?;
-            std::net::TcpStream::connect_timeout(&addr, t)
+    let connect_timeout = connect_timeout.unwrap_or(std::time::Duration::from_secs(3));
+    let addrs: Vec<std::net::SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(node_rpc)
+        .map_err(|e| format!("resolve: {e}"))?
+        .take(4)
+        .collect();
+    if addrs.is_empty() {
+        return Err("resolve: no address".to_string());
+    }
+    match node_tls_face() {
+        Some(cfg) => dial_addrs_tls(&addrs, connect_timeout, cfg),
+        None => dial_addrs_plain(&addrs, connect_timeout),
+    }
+}
+
+/// Plain (TLS-off) dial across the resolved addresses in order: the first
+/// successful connect wins; every failure rides along so the final Err
+/// names the whole flat attempt.
+fn dial_addrs_plain(
+    addrs: &[std::net::SocketAddr],
+    connect_timeout: std::time::Duration,
+) -> Result<NodeLink, String> {
+    let mut last: Option<String> = None;
+    for a in addrs {
+        match std::net::TcpStream::connect_timeout(a, connect_timeout) {
+            Ok(s) => return Ok(NodeLink::Plain(s)),
+            Err(e) => last = Some(format!("{a}: {e}")),
         }
     }
-    .map_err(|e| e.to_string())?;
-    match node_tls_face() {
-        Some(cfg) => tls::client_handshake(sock, cfg)
+    Err(last.unwrap_or_else(|| "resolve: no address".to_string()))
+}
+
+/// Pinned-TLS dial across the resolved addresses in order. A CONNECT failure
+/// falls through to the next address; a HANDSHAKE failure is config-level
+/// (the pin list either covers the cert or it does not — a sibling address
+/// of the same service carries the same cert), so it aborts the iteration
+/// with the typed Err the Q9 removal lane keys on.
+fn dial_addrs_tls(
+    addrs: &[std::net::SocketAddr],
+    connect_timeout: std::time::Duration,
+    cfg: &std::sync::Arc<rustls::ClientConfig>,
+) -> Result<NodeLink, String> {
+    let mut last: Option<String> = None;
+    for a in addrs {
+        let sock = match std::net::TcpStream::connect_timeout(a, connect_timeout) {
+            Ok(s) => s,
+            Err(e) => {
+                last = Some(format!("{a}: {e}"));
+                continue;
+            }
+        };
+        return tls::client_handshake(sock, cfg)
             .map(NodeLink::Tls)
-            .map_err(|e| format!("tls handshake: {e}")),
-        None => Ok(NodeLink::Plain(sock)),
+            .map_err(|e| format!("tls handshake: {e}"));
     }
+    Err(last.unwrap_or_else(|| "resolve: no address".to_string()))
 }
 
 /// The reader/writer half of one node-RPC connection. `Read`/`Write` are
@@ -6634,7 +7301,7 @@ fn node_roundtrip(
 ) -> Result<String, String> {
     use std::io::Write as _;
     if link_slot.is_none() {
-        *link_slot = Some(dial_node(node_rpc, None)?);
+        *link_slot = Some(dial_node_sel(node_rpc, None)?);
     }
     let outcome = (|| -> Result<String, String> {
         let link = link_slot.as_mut().expect("link dialed above");
@@ -6718,7 +7385,7 @@ fn tpl_cache_force_refresh(cache: &mut Option<TplCache>) {
 /// pool uses.
 fn node_acct_face(node_rpc: &str, addr_hex66: &str) -> Option<(u64, u64, bool)> {
     use std::io::Write as _;
-    let mut link = dial_node(node_rpc, None).ok()?;
+    let mut link = dial_node_sel(node_rpc, None).ok()?;
     link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
     link.write_all(format!("{{\"acct\":{{\"a\":\"{addr_hex66}\"}}}}\n").as_bytes())
         .ok()?;
@@ -6862,7 +7529,7 @@ mod fwd_tx {
 
 fn node_status_face(node_rpc: &str) -> Option<serde_json::Value> {
     use std::io::Write as _;
-    let mut link = dial_node(node_rpc, None).ok()?;
+    let mut link = dial_node_sel(node_rpc, None).ok()?;
     link.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
     link.write_all(b"{\"status\":null}\n").ok()?;
     let mut r = std::io::BufReader::new(link);
@@ -6923,7 +7590,7 @@ fn fwd_build_and_submit(
     let face = tnet_core::v03::encode_tx_v03(&tx).map_err(|e| e.to_string())?;
     // submit (the pool's submit_payout face: a duplicate ack is success —
     // the tx is already on chain, which is all the forward needs)
-    let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+    let mut link = dial_node_sel(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
     link.set_read_timeout(Some(std::time::Duration::from_secs(15)))
         .map_err(|e| format!("timeout: {e}"))?;
     link.write_all(format!("{{\"submit\":{{\"tx\":\"{}\"}}}}\n", hexs(&face)).as_bytes())
@@ -7071,7 +7738,7 @@ fn hit_submit_once(
     quiet_secs: u64,
 ) -> Result<serde_json::Value, String> {
     use std::io::Write as _;
-    let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+    let mut link = dial_node_sel(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
     link.set_read_timeout(Some(std::time::Duration::from_secs(quiet_secs)))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
     link.write_all(format!("{req}\n").as_bytes())
@@ -7141,14 +7808,16 @@ fn hit_req(face_hex: &str, advertise_verify_rpc: bool, listen: &str) -> serde_js
 /// loop keeps draining; a quiet reply re-submits the SAME face (attempts
 /// capped by TN_HIT_SUBMIT_ATTEMPTS, backoff 2/4/8s). The answer is
 /// consumed at the loop top.
+/// S5: each attempt resolves the CURRENT endpoint at attempt start — an
+/// in-flight attempt drains on its own endpoint up to the quiet window
+/// (the clamp is unchanged), and only a timed-out/failed re-report follows
+/// the candidate order. A same-nonce cross-endpoint resubmit is safe: the
+/// server's duplicate-in-flight adjudication is honest on both endpoints.
 fn spawn_hit_submit(
-    node_rpc: &str,
     req: serde_json::Value,
 ) -> std::sync::mpsc::Receiver<Result<serde_json::Value, String>> {
     let (hit_tx, hit_rx) = std::sync::mpsc::channel::<Result<serde_json::Value, String>>();
-    {
-        let node_rpc = node_rpc.to_string();
-        std::thread::spawn(move || {
+    std::thread::spawn(move || {
             let answer = (|| -> Result<serde_json::Value, String> {
                 let attempts: u32 = std::env::var("TN_HIT_SUBMIT_ATTEMPTS")
                     .ok()
@@ -7173,7 +7842,10 @@ fn spawn_hit_submit(
                         );
                         std::thread::sleep(std::time::Duration::from_secs(backoff));
                     }
-                    match hit_submit_once(&node_rpc, &req, quiet) {
+                    // S5: resolve the endpoint per attempt — the in-flight
+                    // attempt drains on its own endpoint up to the quiet
+                    // window; a re-report follows the candidate order
+                    match hit_submit_once(&node_rpc_current(), &req, quiet) {
                         Ok(v) => return Ok(v),
                         Err(e) => last_err = e,
                     }
@@ -7182,7 +7854,6 @@ fn spawn_hit_submit(
             })();
             let _ = hit_tx.send(answer);
         });
-    }
     hit_rx
 }
 
@@ -7191,7 +7862,7 @@ fn spawn_hit_submit(
 fn tip_hash_is(node_rpc: &str, hash_hex: &str) -> bool {
     (|| -> Result<bool, String> {
         use std::io::Write as _;
-        let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+        let mut link = dial_node_sel(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
         link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .map_err(|e| e.to_string())?;
         link.write_all(b"{\"tip\":null}\n").map_err(|e| e.to_string())?;
@@ -7398,7 +8069,7 @@ fn chain_own_mined_face(
     to: u64,
 ) -> Result<MinedFace, String> {
     use std::io::Write as _;
-    let mut link = dial_node(node_rpc, Some(std::time::Duration::from_secs(3)))
+    let mut link = dial_node_sel(node_rpc, Some(std::time::Duration::from_secs(3)))
         .map_err(|e| format!("connect: {e}"))?;
     link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
@@ -7755,7 +8426,7 @@ fn rebuild_mined_from_chain(
 ) -> Result<(usize, usize, usize, usize), String> {
     let q = |msg: &str| -> Result<serde_json::Value, String> {
         use std::io::Write as _;
-        let mut link = dial_node(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
+        let mut link = dial_node_sel(node_rpc, None).map_err(|e| format!("connect: {e}"))?;
         link.set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .map_err(|e| format!("set_read_timeout: {e}"))?;
         link.write_all(format!("{msg}\n").as_bytes())
