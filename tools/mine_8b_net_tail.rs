@@ -948,6 +948,7 @@
                     {
                         return Err(VERIFY_CANCELLED_ERR.to_string());
                     }
+                    let _up_step = unit_prof_step_guard(step);
                     f.set_ids(&seq).map_err(|e| format!("cuda set_ids: {e}"))?;
                     if step == 0 && b2c_trace {
                         // one taped forward = same compute + per-layer x hashes
@@ -999,7 +1000,10 @@
             return Ok((toks, hexs(&hit.logits_digest), hexs(&hit.pow_digest), true));
         }
         let (toks, ld) = forward_unit_raw(seed, dr, prompt, cancelled)?;
-        let pd = compute_pow_digest_hex(&toks, &ld);
+        let pd = {
+            let _up = unit_prof_guard(&UNIT_PROF.digest);
+            compute_pow_digest_hex(&toks, &ld)
+        };
         if let Some(entry) = make_seed_cache_entry(&toks, &ld, &pd) {
             seed_cache.insert(*seed, entry);
         }
@@ -3483,18 +3487,33 @@
         // (zeroed unit) before the forward runs — no circularity; the node
         // recomputes the same seed from the submitted header via pow_seed_v03
         // (envelope binding, acceptance cheap layer).
-        let seed = tnet_core::v03::pow_seed_v03(&block.header, nonce)
-            .expect("seed derives from the envelope");
+        let up_t0 = if unit_prof_enabled() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let seed = {
+            let _up = unit_prof_guard(&UNIT_PROF.seed);
+            tnet_core::v03::pow_seed_v03(&block.header, nonce)
+                .expect("seed derives from the envelope")
+        };
         block.header.unit.seed = seed;
-        let prompt = pow2_pcg64::prompt_from_seed(&seed, 151936, 384);
+        let prompt = {
+            let _up = unit_prof_guard(&UNIT_PROF.prompt);
+            pow2_pcg64::prompt_from_seed(&seed, 151936, 384)
+        };
         let psha: [u8; 32] = {
+            let _up = unit_prof_guard(&UNIT_PROF.prompt);
             let mut hh = Sha256::new();
             for t in &prompt {
                 hh.update(t.to_le_bytes());
             }
             hh.finalize().into()
         };
-        let dr = draws_bytes(&seed, 4, dom_draws);
+        let dr = {
+            let _up = unit_prof_guard(&UNIT_PROF.prompt);
+            draws_bytes(&seed, 4, dom_draws)
+        };
         let u_t0 = std::time::Instant::now();
         // the busy flag tells the pool reader to answer spotchecks inline
         // (busy — counted, never punished) while this unit owns the GPU
@@ -3511,6 +3530,7 @@
                 continue;
             }
         };
+        unit_prof_emit(up_t0, unit_ms);
         let ld_bytes: [u8; 32] = {
             let mut a = [0u8; 32];
             for i in 0..32 {
@@ -3995,6 +4015,90 @@ impl SeedLruCache {
     fn contains_key(&self, seed: &[u8; 32]) -> bool {
         self.entries.iter().any(|(k, _)| k == seed)
     }
+}
+
+// ---- E1 unit-stage profiler (M8NET_UNIT_PROFILE=1) -----------------------
+// Five wall-clock segments per mining attempt — seed (header->seed hash),
+// prompt (prompt build + its sha + draws bytes), prefill (forward step 0,
+// the 384-token prompt ingest), decode5 (forward steps 1-4, one token each),
+// digest (pow digest over toks+logits) — one stderr line per unit. Default
+// off: the flag is read exactly once, every Instant is gated on it, and no
+// judge-loop value is touched (the bit-exact faces are byte-identical with
+// and without the flag). Forward slots are shared atomics: a spotcheck or
+// verify forward that interleaves between units can land in the next
+// unit's snapshot — a profiling-window attribution artifact only.
+struct UnitProfSlots {
+    seed: std::sync::atomic::AtomicU64,
+    prompt: std::sync::atomic::AtomicU64,
+    prefill: std::sync::atomic::AtomicU64,
+    decode5: std::sync::atomic::AtomicU64,
+    digest: std::sync::atomic::AtomicU64,
+}
+static UNIT_PROF: UnitProfSlots = UnitProfSlots {
+    seed: std::sync::atomic::AtomicU64::new(0),
+    prompt: std::sync::atomic::AtomicU64::new(0),
+    prefill: std::sync::atomic::AtomicU64::new(0),
+    decode5: std::sync::atomic::AtomicU64::new(0),
+    digest: std::sync::atomic::AtomicU64::new(0),
+};
+fn unit_prof_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M8NET_UNIT_PROFILE").as_deref() == Ok("1"))
+}
+// scoped guards: Drop fires at scope or iteration end (early `?` returns
+// included), so timing wraps the existing bodies without restructuring them
+struct UnitProfGuard {
+    slot: &'static std::sync::atomic::AtomicU64,
+    t0: Option<std::time::Instant>,
+}
+impl Drop for UnitProfGuard {
+    fn drop(&mut self) {
+        if let Some(t0) = self.t0 {
+            self.slot.fetch_add(
+                t0.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+}
+fn unit_prof_guard(slot: &'static std::sync::atomic::AtomicU64) -> UnitProfGuard {
+    UnitProfGuard {
+        slot,
+        t0: if unit_prof_enabled() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        },
+    }
+}
+fn unit_prof_step_guard(step: usize) -> UnitProfGuard {
+    if step == 0 {
+        unit_prof_guard(&UNIT_PROF.prefill)
+    } else {
+        unit_prof_guard(&UNIT_PROF.decode5)
+    }
+}
+// emit: swap the slots out and print one stderr line; `other` = the
+// unattributed remainder (cache lookup, hex parses, loop bookkeeping)
+fn unit_prof_emit(up_t0: Option<std::time::Instant>, unit_ms: f64) {
+    if !unit_prof_enabled() {
+        return;
+    }
+    let swap = |s: &std::sync::atomic::AtomicU64| {
+        s.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
+    };
+    let seed = swap(&UNIT_PROF.seed);
+    let prompt = swap(&UNIT_PROF.prompt);
+    let prefill = swap(&UNIT_PROF.prefill);
+    let decode5 = swap(&UNIT_PROF.decode5);
+    let digest = swap(&UNIT_PROF.digest);
+    let total = up_t0
+        .map(|t| t.elapsed().as_secs_f64() * 1e3)
+        .unwrap_or(unit_ms);
+    let other = (total - (seed + prompt + prefill + decode5 + digest)).max(0.0);
+    eprintln!(
+        "M8NET UNIT_PROFILE: total={total:.1}ms seed={seed:.1} prompt={prompt:.1} prefill={prefill:.1} decode5={decode5:.1} digest={digest:.1} other={other:.1} unit_ms={unit_ms:.1}"
+    );
 }
 
 fn compute_pow_digest_hex(toks: &[i64], logits_digest_hex: &str) -> String {
@@ -4897,6 +5001,7 @@ fn build_wgsl_forward(cfg: &WgslConfig<'_>) -> WgslForwardFn {
                 {
                     return Err(VERIFY_CANCELLED_ERR.to_string());
                 }
+                let _up_step = unit_prof_step_guard(step);
                 let n = seq.len();
                 queue.write_buffer(&err_b, 0, &[0u8; 4]);
                 embed_x0(&seq, &mut x0_bytes);
