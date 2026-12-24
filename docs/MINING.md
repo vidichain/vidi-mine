@@ -231,8 +231,28 @@ past the window is swept to `escrow_burned` and cannot be recovered.
   (default `16`, environment-overridable, floor `1`; one seal covers at
   most `32` entries and spans at most `64` blocks). A miner that wins 16
   blocks within the window seals its own escrow automatically.
-- **Manual:** a miner that does not reach `TN_SEAL_TRIGGER` within the
-  window must claim manually:
+- **Warned:** set `TN_AUTO_CLAIM=1` (the default is off — unset changes
+  nothing) and the miner prints the burn deadline at every accepted hit
+  (`M8NET claim-by: this block's escrow entry expires at block height
+  <h+64> ...`) plus the node's outstanding count with its own deadline
+  (`M8NET AUTO_CLAIM: N escrow entries pending; claim-by block <h+64>
+  ...`, one acct-face probe per accepted block). The claim-by line stays
+  silent when `TN_SEAL_TRIGGER` auto-sealing already covers the entry;
+  on a node without the per-entry escrow face the deadline prints as
+  unknown instead of being guessed.
+- **Claimed:** set `TN_AUTO_CLAIM=2` and the miner runs the wallet claim
+  path itself: after every accepted block (and once at startup) the
+  outstanding escrow is read from the node's acct face, partitioned
+  against the tip, checked against the chain's sealed-range wall, and
+  submitted through the node's `{"seal"}` verb — the same free,
+  nonce-less transport `vidi-wallet claim` uses. This supersedes
+  `TN_SEAL_TRIGGER` (the template-ride path is disarmed in this mode:
+  two active seal paths over overlapping ranges are a DoubleSeal
+  hazard). Any probe or submit miss degrades to the next block; mining
+  is never disturbed. An entry the sealed wall already covers is refused
+  loudly, never re-sealed.
+- **Manual:** a miner that runs none of the above and does not reach
+  `TN_SEAL_TRIGGER` within the window must claim manually:
 
   ```
   vidi-wallet claim <key-file> <node>
@@ -241,8 +261,10 @@ past the window is swept to `escrow_burned` and cannot be recovered.
   `claim` is free (seals carry no fee and spend no nonce) and needs a
   node with the claim transport (node v0.4.0+). Set
   `TN_WALLET_CLAIM_DRY=1` for a dry run that prints every seal face and
-  submits nothing. Low win-rate miners must run this themselves — the
-  miner emits no warning before an entry burns.
+  submits nothing. A cron job running `vidi-wallet claim` every 20
+  minutes is sufficient for low-hashrate miners — a ready-made
+  `crontab` template (mainnet TLS pin and relay variants included)
+  ships as `docs/claim-crontab.txt`.
 - **Solo / pool:** on the chain the coinbase is paid to the miner key and
   the escrow belongs to that key. Third-party pools follow their own
   escrow and claim rules (untested here).

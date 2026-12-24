@@ -183,7 +183,10 @@ NVIDIA Turing-class GPU or newer. The WGSL face has no streaming — it is the
 ## Mining solo vs mining into a pool
 
 Solo: unset `TN_POOL_ADDR` and every found block pays the miner wallet
-directly — the loop is byte-identical with the pre-pool behavior.
+directly — the loop is byte-identical with the pre-pool behavior. A cron
+job running `vidi-wallet claim` every 20 minutes is sufficient for
+low-hashrate miners (a ready-made `crontab` template ships as
+`docs/claim-crontab.txt`).
 
 Pool: set `TN_POOL_ADDR` (a `host:port`) and the miner handles shares,
 hit relay, spot-check answers and settlement forwarding. The mechanics:
@@ -244,6 +247,7 @@ historical open face); prefer loopback either way.
 | `M8NET_WATCHDOG_SECS` | wedge-watchdog window (default `660`, floor `60`): if the main-thread heartbeat goes silent this long the process exits `8` instead of hanging on a wedged GPU |
 | `TN_BACKEND` | `wgsl` (default) / `cuda` / `auto` — see Backends above |
 | `TN_SEAL_TRIGGER` | build a seal every N won blocks (default `16`, floor `1`) |
+| `TN_AUTO_CLAIM` | opt-in escrow auto-claim face: unset/`0` = off (default; no behavior change); `1` = warn — prints the `M8NET claim-by` burn-deadline line at every accepted hit and `M8NET AUTO_CLAIM: N escrow entries pending; claim-by block <h>` from one acct-face probe per accept; `2` = warn + claim — the wallet claim path invoked internally, the outstanding escrow sealed through the node's `{"seal"}` verb after every accepted block and at startup (`TN_SEAL_TRIGGER` is disarmed in this mode — two active seal paths over overlapping ranges are a DoubleSeal hazard); any other value exits 2 |
 | `TN_SEAL_REBUILD` | `0` disables the startup chain-authoritative fixture rebuild |
 | `TN_HIT_SUBMIT_ATTEMPTS` | hit-submit retry budget per hit, 1..=5 (default `3`; backoff 2/4/8s) |
 | `TN_HIT_REPLY_QUIET_S` | seconds a hit reply may stay quiet before the attempt counts as dead (default `12`, clamped 1..=600) |

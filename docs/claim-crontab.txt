@@ -1,0 +1,28 @@
+# Mining escrow claim — free, no nonce spent, safe to re-run
+# Run every 20 minutes (well inside the 64-block ESCROW_WINDOW ≈ 45-75 min at 42-70s/block)
+#
+# Placeholders — edit before installing:
+#   /path/to/miner.key : the miner key file your miner was started with
+#                        (keep it private: readable only by your user)
+#   /path/to/claim.log : where claim output accumulates (check it after
+#                        the first runs; claim is free, so a no-op run is harmless)
+#
+# MAINNET — TLS pin variant (REQUIRED on mainnet): the wallet refuses to
+# dial a mainnet node unpinned (fail-closed: "network vidi/mainnet is
+# TLS-only and TN_NODE_PIN is empty — refusing to dial the node unpinned").
+# Set TN_NODE_TLS=1 and TN_NODE_PIN together; the pin values are published
+# on vidichain.com/mine (the 16-hex prefix below is the value the official
+# page publishes and is accepted as a prefix pin — re-verify against the
+# page at install time):
+*/20 * * * * TN_NODE_TLS=1 TN_NODE_PIN=7160bc1e0de91079 vidi-wallet claim /path/to/miner.key seed0-direct.vidichain.com:9211 >> /path/to/claim.log 2>&1
+# Same over the TLS relay front:
+*/20 * * * * TN_NODE_TLS=1 TN_NODE_PIN=7160bc1e0de91079 vidi-wallet claim /path/to/miner.key relay.vidichain.com:9211 >> /path/to/claim.log 2>&1
+
+# Plaintext variant — works only against a non-TLS (testnet-style) node.
+# On mainnet this line is REFUSED by the wallet before any dial:
+*/20 * * * * vidi-wallet claim /path/to/miner.key seed0-direct.vidichain.com:9211 >> /path/to/claim.log 2>&1
+
+# Install (Linux/macOS): append the chosen line to your crontab —
+#   crontab -e
+# Verify it is registered:
+#   crontab -l

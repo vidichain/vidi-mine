@@ -1068,6 +1068,24 @@
         .filter(|v| *v >= 1) // 0 fires the trigger with an empty workset —
         // the seal builder refuses ("no mined blocks") and the face exits 7
         .unwrap_or(16);
+    // L-01 batch B: the opt-in escrow auto-claim mode (default OFF — unset
+    // changes nothing). The mode and the session claim key live beside the
+    // trigger state; CLAIM mode (=2) disarms the template-ride trigger
+    // block below (two active seal paths over overlapping ranges with
+    // different roots is the same-block DoubleSeal confiscation hazard).
+    let auto_claim_mode: u8 = match auto_claim_mode_parse(std::env::var("TN_AUTO_CLAIM").ok()) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("M8NET FATAL: {e}");
+            std::process::exit(2);
+        }
+    };
+    let mut auto_claim_last: Option<Vec<(u64, u64, usize)>> = None;
+    if auto_claim_mode >= 2 {
+        eprintln!(
+            "M8NET auto-claim: TN_SEAL_TRIGGER template-ride sealing is disarmed; TN_AUTO_CLAIM=2 claims through the node's {{\"seal\"}} verb per accepted block"
+        );
+    }
     // C4: startup rebuild — the chain is authoritative for what is KNOWN to
     // be mined by us; the jsonl cache is corrected/normalized against it.
     // Entries the cache does NOT track are sealed history (we have no record
@@ -1102,6 +1120,20 @@
                 eprintln!("M8NET seal memory rebuild skipped: {e} (cache stands alone)");
             }
         }
+    }
+    // L-01 batch B: the startup escrow pass — a restart may hold unsealed
+    // entries from the previous run, and the accept-time hook only fires
+    // on the next win. One probe covers the restart case (the pending
+    // line, and CLAIM mode submits the claim) before the loop starts.
+    if auto_claim_mode >= 1 {
+        auto_claim_startup(
+            &node_rpc_current(),
+            &miner_addr,
+            &miner_sk,
+            &miner_pk_bytes,
+            auto_claim_mode,
+            &mut auto_claim_last,
+        );
     }
     // A hit answer in flight: (height, local hash, nonce, unit_ms, toks,
     // face hex, receiver). The submission runs on a background thread because
@@ -1313,6 +1345,22 @@
                         // range is a DoubleSeal slash).
                         record_mined(&mut mined, *ph, &bh);
                         append_mined_log(&mined_log_path, *ph, &bh);
+                        // L-01 batch B: the opt-in escrow faces at accept
+                        // time (claim-by line, pending probe, CLAIM-mode
+                        // pass); every miss degrades to silence and never
+                        // disturbs the bookkeeping below.
+                        auto_claim_on_accept(
+                            *ph,
+                            auto_claim_mode,
+                            &mined,
+                            seal_trigger,
+                            &seal_queue,
+                            &node_rpc_current(),
+                            &miner_addr,
+                            &miner_sk,
+                            &miner_pk_bytes,
+                            &mut auto_claim_last,
+                        );
                         // S2-b §4: the accepted block opens the forwarding
                         // obligation (settle pools, committed hello only —
                         // the liquidity-aware forwarder below moves the
@@ -1359,6 +1407,20 @@
                             );
                             record_mined(&mut mined, *ph, pbh);
                             append_mined_log(&mined_log_path, *ph, pbh);
+                            // L-01 batch B: same opt-in escrow faces on the
+                            // recovered landing (the block is real).
+                            auto_claim_on_accept(
+                                *ph,
+                                auto_claim_mode,
+                                &mined,
+                                seal_trigger,
+                                &seal_queue,
+                                &node_rpc_current(),
+                                &miner_addr,
+                                &miner_sk,
+                                &miner_pk_bytes,
+                                &mut auto_claim_last,
+                            );
                             // S2-b §4: same obligation hook on the recovered
                             // landing (hitr said stale but the chain has our
                             // hash — the block is real, the forward is owed)
@@ -1972,6 +2034,20 @@
                     );
                     record_mined(&mut mined, ph2, &pbh2);
                     append_mined_log(&mined_log_path, ph2, &pbh2);
+                    // L-01 batch B: same opt-in escrow faces on the pool
+                    // landing (ack or tip-reconciled — the block is real).
+                    auto_claim_on_accept(
+                        ph2,
+                        auto_claim_mode,
+                        &mined,
+                        seal_trigger,
+                        &seal_queue,
+                        &node_rpc_current(),
+                        &miner_addr,
+                        &miner_sk,
+                        &miner_pk_bytes,
+                        &mut auto_claim_last,
+                    );
                     if let Some((_, qf, ql)) = seal_queue.first().cloned() {
                         mined.retain(|(mh, _)| *mh > ql);
                         rewrite_mined_log(&mined_log_path, &mined);
@@ -2018,6 +2094,20 @@
                                 );
                                 record_mined(&mut mined, ph2, &pbh2);
                                 append_mined_log(&mined_log_path, ph2, &pbh2);
+                                // L-01 batch B: same opt-in escrow faces on
+                                // the direct-resubmit landing.
+                                auto_claim_on_accept(
+                                    ph2,
+                                    auto_claim_mode,
+                                    &mined,
+                                    seal_trigger,
+                                    &seal_queue,
+                                    &node_rpc_current(),
+                                    &miner_addr,
+                                    &miner_sk,
+                                    &miner_pk_bytes,
+                                    &mut auto_claim_last,
+                                );
                                 if let Some((_, qf, ql)) = seal_queue.first().cloned() {
                                     mined.retain(|(mh, _)| *mh > ql);
                                     rewrite_mined_log(&mined_log_path, &mined);
@@ -2697,8 +2787,12 @@
         // inside the first 30-block epoch and off checkpoints; beyond that the
         // C3: build a seal when enough own-mined blocks sit unsealed —
         // trigger default 16 of the 32 cap (TN_SEAL_TRIGGER overrides), far
-        // inside the 64-block burn line.
-        if mined.len() >= seal_trigger && seal_queue.is_empty() {
+        // inside the 64-block burn line. L-01 batch B: CLAIM mode
+        // (TN_AUTO_CLAIM=2) disarms this block — it claims the same heights
+        // through the node's {"seal"} verb per accepted block, and two
+        // active seal paths over overlapping ranges with different roots is
+        // the same-block DoubleSeal confiscation hazard (§4.3).
+        if auto_claim_mode < 2 && mined.len() >= seal_trigger && seal_queue.is_empty() {
             match build_seal_hex_range(
                 &mined,
                 &miner_addr,
@@ -8508,6 +8602,556 @@ fn rebuild_mined_from_chain(
     Ok((excluded, corrected, pruned, collapsed))
 }
 
+// ---- L-01 batch B: opt-in escrow auto-claim faces ------------------------
+// TN_AUTO_CLAIM (default OFF — unset changes nothing, byte for byte):
+//   1 = WARN  — the per-accept claim-by deadline line plus the escrow
+//               pending line from one acct-face probe per accepted block
+//   2 = CLAIM — WARN plus the wallet claim path invoked internally: the
+//               outstanding escrow is read from the acct face, partitioned
+//               against the tip, walled by the mine face's sealed list,
+//               grouped under the count/span caps, and submitted through
+//               the node's {"seal"} verb (the v0.4.0 claim transport —
+//               free, no nonce). This SUPERSEDES the TN_SEAL_TRIGGER
+//               template-ride path: two active seal paths over overlapping
+//               ranges with different roots is the same-block DoubleSeal
+//               confiscation hazard (state_v03 §4.3), so the trigger
+//               block is disarmed while CLAIM mode runs. Re-submitting a
+//               still-pooled identical seal is idempotent node-side
+//               (duplicate -> ok:true); the session dedup key only keeps
+//               the log quiet.
+//
+// The chain faces decide everything (the wallet's stance, mirrored): no
+// claim is ever built without the sealed wall, an entry the wall already
+// covers refuses the pass loudly, and any face miss means "no claim this
+// pass" — these faces are advisory (WARN) or best-effort (CLAIM) and must
+// never disturb the accept bookkeeping they ride on.
+
+/// Parsed TN_AUTO_CLAIM: 0 = off, 1 = warn, 2 = warn + claim. Junk values
+/// fail loud (the caller exits 2, the argument-parse face) instead of
+/// silently mining with an unintended mode.
+fn auto_claim_mode_parse(raw: Option<String>) -> Result<u8, String> {
+    match raw.as_deref() {
+        None | Some("") | Some("0") => Ok(0),
+        Some("1") => Ok(1),
+        Some("2") => Ok(2),
+        Some(other) => Err(format!("TN_AUTO_CLAIM expects unset|0|1|2, got {other:?}")),
+    }
+}
+
+/// The node's escrow projection for this miner, decoded from the acct
+/// face. `list` is None when the node predates the claim-transport build's
+/// additive `escrow_list` (the v0.4.0 line): the count still warns, but no
+/// claim can be planned — the heights are unknown and are never
+/// reconstructed by guesswork (the wallet's typed refusal, mirrored).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EscrowFace {
+    entries: u64,
+    list: Option<Vec<(u64, u64)>>,
+}
+
+/// Typed decode of the acct face's escrow projection. The `escrow_list`
+/// shape is an array of exactly `[height, amount]` u64 pairs (the wallet's
+/// parse, mirrored); any other shape is version drift or corruption and
+/// refuses — never guesses. The list is cross-checked against the two
+/// aggregate projections of the same state (`escrow_entries`, `escrow`):
+/// a disagreement is a node bug neither a warning nor a claim may build on.
+fn escrow_face_decode(v: &serde_json::Value) -> Result<EscrowFace, String> {
+    let a = v["acct"]
+        .as_object()
+        .ok_or_else(|| "acct answer has no acct object".to_string())?;
+    let entries = a
+        .get("escrow_entries")
+        .and_then(|x| x.as_u64())
+        .ok_or_else(|| "acct answer has no escrow_entries".to_string())?;
+    let list = match a.get("escrow_list") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(raw) => {
+            let arr = raw
+                .as_array()
+                .ok_or_else(|| "\"escrow_list\" must be an array of [height, amount] pairs")?;
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, e) in arr.iter().enumerate() {
+                let pair = e
+                    .as_array()
+                    .ok_or_else(|| format!("escrow entry {i} must be a [height, amount] pair"))?;
+                if pair.len() != 2 {
+                    return Err(format!(
+                        "escrow entry {i} must be exactly [height, amount], got {} fields",
+                        pair.len()
+                    ));
+                }
+                let h = pair[0]
+                    .as_u64()
+                    .ok_or_else(|| format!("escrow entry {i} height is not a u64"))?;
+                let amt = pair[1]
+                    .as_u64()
+                    .ok_or_else(|| format!("escrow entry {i} amount is not a u64"))?;
+                out.push((h, amt));
+            }
+            if entries != out.len() as u64 {
+                return Err(format!(
+                    "node faces disagree: acct escrow_entries {entries} != escrow_list length {}",
+                    out.len()
+                ));
+            }
+            if let Some(sum) = a.get("escrow").and_then(|x| x.as_u64()) {
+                let total = out
+                    .iter()
+                    .try_fold(0u64, |acc, (_, amt)| acc.checked_add(*amt))
+                    .ok_or_else(|| "escrow amounts overflow u64".to_string())?;
+                if sum != total {
+                    return Err(format!(
+                        "node faces disagree: acct escrow sum {sum} != escrow_list total {total}"
+                    ));
+                }
+            }
+            Some(out)
+        }
+    };
+    Ok(EscrowFace { entries, list })
+}
+
+/// One acct-face probe over a fresh link (same timeout shape as the mine
+/// face): the escrow projection for this miner, or the typed reason it
+/// could not be read.
+fn escrow_face(node_rpc: &str, miner_addr: &[u8; 33]) -> Result<EscrowFace, String> {
+    use std::io::Write as _;
+    let mut link = dial_node(node_rpc, Some(std::time::Duration::from_secs(3)))
+        .map_err(|e| format!("connect: {e}"))?;
+    link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    let req = serde_json::json!({"acct": {"a": hexs(miner_addr)}});
+    link.write_all(format!("{req}\n").as_bytes())
+        .map_err(|e| format!("send: {e}"))?;
+    let mut r = std::io::BufReader::new(link);
+    let mut line = String::new();
+    read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e}"))?;
+    escrow_face_decode(&v)
+}
+
+/// The claim-by deadline for an entry credited at `h`: the burn sweep
+/// removes an entry when `tip - credited_height > ESCROW_WINDOW`, so the
+/// last height the entry is still claimable at is `h + ESCROW_WINDOW` —
+/// from `h + ESCROW_WINDOW + 1` on it is burned.
+fn claim_by_height(h: u64) -> u64 {
+    h.saturating_add(tnet_core::v03::ESCROW_WINDOW)
+}
+
+/// The per-accept claim-by warning line (the documented face). The window
+/// figure interpolates the core constant so the line follows the protocol
+/// value if it ever moves.
+fn claim_by_line(h: u64) -> String {
+    format!(
+        "M8NET claim-by: this block's escrow entry expires at block height {} (ESCROW_WINDOW={}); run vidi-wallet claim if TN_SEAL_TRIGGER hasn't sealed it yet",
+        claim_by_height(h),
+        tnet_core::v03::ESCROW_WINDOW
+    )
+}
+
+/// Whether the just-accepted entry at `h` is already covered by the
+/// miner's own auto-sealing — an in-flight queued seal whose range
+/// contains `h`, or (queue empty) a workset that already meets the
+/// TN_SEAL_TRIGGER, because the trigger block fires later in this same
+/// loop pass and seals the whole workset. The claim-by warning stays
+/// silent when this answers true: the entry is sealing itself and the
+/// "run vidi-wallet claim" advice would be noise. WARN mode only — CLAIM
+/// mode disarms the trigger, so nothing but the claim path covers the
+/// entry, and suppressing the line would hide the one window (a miner
+/// that stops winning) where the entry burns.
+fn hit_entry_sealing_covered(
+    h: u64,
+    mode: u8,
+    mined_len: usize,
+    seal_trigger: usize,
+    seal_queue: &[(Vec<String>, u64, u64)],
+) -> bool {
+    if mode >= 2 {
+        return false;
+    }
+    match seal_queue.first() {
+        Some((_, qf, ql)) => h >= *qf && h <= *ql,
+        None => mined_len >= seal_trigger,
+    }
+}
+
+/// The pending line for one acct-probe outcome: None when nothing is
+/// pending; the oldest entry's burn deadline when the node carries
+/// `escrow_list`; the typed unknown-face wording when it does not.
+fn escrow_pending_line(esc: &EscrowFace) -> Option<String> {
+    if esc.entries == 0 {
+        return None;
+    }
+    match &esc.list {
+        Some(list) if !list.is_empty() => {
+            let oldest = list.iter().map(|(eh, _)| *eh).min()?;
+            Some(format!(
+                "M8NET AUTO_CLAIM: {} escrow entries pending; claim-by block {}; run vidi-wallet claim to seal",
+                esc.entries,
+                claim_by_height(oldest)
+            ))
+        }
+        _ => Some(format!(
+            "M8NET AUTO_CLAIM: {} escrow entries pending; claim-by block unknown (node carries no escrow_list face); run vidi-wallet claim to seal",
+            esc.entries
+        )),
+    }
+}
+
+/// The accept-time decision, split from its execution so every face is
+/// unit-testable without a node: what the hook would print and whether it
+/// would claim. `esc` is the acct-probe outcome (None = the probe failed —
+/// the hook degrades to silence).
+#[derive(Debug, PartialEq, Eq)]
+struct AutoClaimPlan {
+    claim_by: Option<String>,
+    pending: Option<String>,
+    claim: bool,
+}
+
+fn auto_claim_accept_plan(
+    h: u64,
+    mode: u8,
+    mined_len: usize,
+    seal_trigger: usize,
+    seal_queue: &[(Vec<String>, u64, u64)],
+    esc: Option<&EscrowFace>,
+) -> AutoClaimPlan {
+    if mode == 0 {
+        return AutoClaimPlan {
+            claim_by: None,
+            pending: None,
+            claim: false,
+        };
+    }
+    let claim_by = if hit_entry_sealing_covered(h, mode, mined_len, seal_trigger, seal_queue) {
+        None
+    } else {
+        Some(claim_by_line(h))
+    };
+    let pending = esc.and_then(escrow_pending_line);
+    let claimable = esc
+        .map(|e| {
+            e.entries > 0
+                && e.list.as_ref().map(|l| !l.is_empty()).unwrap_or(false)
+        })
+        .unwrap_or(false);
+    AutoClaimPlan {
+        claim_by,
+        pending,
+        claim: mode >= 2 && claimable,
+    }
+}
+
+/// The tip height probe the claim pass partitions against (the wallet's
+/// `tip_height_for_claim`, mirrored): an unusable tip means no claim this
+/// pass — never a claim planned against a guessed height.
+fn tip_height_probe(node_rpc: &str) -> Result<u64, String> {
+    use std::io::Write as _;
+    let mut link = dial_node(node_rpc, Some(std::time::Duration::from_secs(3)))
+        .map_err(|e| format!("connect: {e}"))?;
+    link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    link.write_all(b"{\"tip\":null}\n")
+        .map_err(|e| format!("send: {e}"))?;
+    let mut r = std::io::BufReader::new(link);
+    let mut line = String::new();
+    read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e}"))?;
+    v["tip"]["height"]
+        .as_u64()
+        .ok_or_else(|| "tip answer has no usable height".to_string())
+}
+
+/// One direct `{"seal"}` submit (the v0.4.0 claim transport): the wire
+/// face is pooled node-side for a later template to carry — pooling is
+/// transport-only, the authoritative seal validation stays at block
+/// acceptance. The ack is `{"sealr":{"ok":…,"id":…,"err":…}}`; Ok carries
+/// (ok, err text); a transport or decode miss is Err.
+fn seal_submit_direct(node_rpc: &str, face_hex: &str) -> Result<(bool, Option<String>), String> {
+    use std::io::Write as _;
+    let mut link = dial_node(node_rpc, Some(std::time::Duration::from_secs(3)))
+        .map_err(|e| format!("connect: {e}"))?;
+    link.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    let req = serde_json::json!({"seal": {"face": face_hex}});
+    link.write_all(format!("{req}\n").as_bytes())
+        .map_err(|e| format!("send: {e}"))?;
+    let mut r = std::io::BufReader::new(link);
+    let mut line = String::new();
+    read_line_capped(&mut r, &mut line).map_err(|e| format!("read: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(line.trim()).map_err(|e| format!("decode: {e}"))?;
+    let sr = v.get("sealr").ok_or_else(|| {
+        v["err"].as_str().map(|e| e.to_string())
+            .unwrap_or_else(|| "no sealr answer".to_string())
+    })?;
+    let ok = sr["ok"].as_bool().unwrap_or(false);
+    let err = sr["err"].as_str().map(|e| e.to_string());
+    Ok((ok, err))
+}
+
+/// Greedy grouping of ascending unique claimable heights into seal ranges
+/// the chain accepts: at most SEAL_RUN_MAX leaves per group (the count
+/// gate), span at most ESCROW_WINDOW (the bounded-recount gate), and a
+/// sealed height strictly inside the span closes the group before it (the
+/// overlap gate — a seal over a covered range with a different root is
+/// the DoubleSeal slash). Heights are pre-validated by the caller: an
+/// entry height that is itself sealed is node-face corruption (the
+/// release sweep removes sealed entries) and the caller refuses the whole
+/// pass — the wallet's stance — instead of building on it.
+fn group_claim_heights(heights: &[u64], sealed: &[u64]) -> Vec<Vec<u64>> {
+    let mut groups: Vec<Vec<u64>> = Vec::new();
+    let mut cur: Vec<u64> = Vec::new();
+    for &h in heights {
+        if let Some(&first) = cur.first() {
+            let count_ok = cur.len() as u64 + 1 <= tnet_core::v03::SEAL_RUN_MAX;
+            let span_ok = h
+                .checked_sub(first)
+                .and_then(|d| d.checked_add(1))
+                .map(|s| s <= tnet_core::v03::ESCROW_WINDOW)
+                .unwrap_or(false);
+            let last = *cur.last().expect("group non-empty");
+            let walled = sealed.iter().any(|&s| s > last && s < h);
+            if !count_ok || !span_ok || walled {
+                groups.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push(h);
+    }
+    if !cur.is_empty() {
+        groups.push(cur);
+    }
+    groups
+}
+
+/// One wallet-equivalent escrow claim pass (CLAIM mode): the outstanding
+/// entries from the acct face, partitioned against the tip (strictly in
+/// the past, inside the window), walled by the mine face's sealed list,
+/// grouped under the count/span caps, built with the miner's own seal
+/// builder and submitted through the node's {"seal"} verb. Returns the
+/// number of seal submissions ATTEMPTED. `last_claim` carries the last
+/// submitted group set (first, last, count per group): an unchanged set
+/// is skipped — the identical seal is already pooled, and re-submitting
+/// it is idempotent node-side anyway; the key only keeps the log quiet
+/// (it is recorded after ANY attempt, so a refused face does not spin
+/// against the same refusal every accept). Every face miss degrades to 0 —
+/// the next accept retries, mining is never disturbed.
+fn escrow_claim_pass(
+    node_rpc: &str,
+    miner_addr: &[u8; 33],
+    miner_sk: &[u8],
+    miner_pk: &[u8],
+    esc: &EscrowFace,
+    last_claim: &mut Option<Vec<(u64, u64, usize)>>,
+) -> usize {
+    // the transport faces are injected (the A3 liveness precedent) so the
+    // decision path is drivable end-to-end without a live node: the bin's
+    // test pass shares one process with the TLS-latch dial test, whose
+    // process-global TN_NODE_TLS latch would flip every in-process dial,
+    // so a true-socket stub here would race it either way. The dial+decode
+    // wrappers below stay the production faces; the decode halves carry
+    // their own typed tests.
+    escrow_claim_pass_with(
+        node_rpc,
+        miner_addr,
+        miner_sk,
+        miner_pk,
+        esc,
+        last_claim,
+        &mut tip_height_probe,
+        &mut chain_own_mined_face,
+        &mut seal_submit_direct,
+    )
+}
+
+/// The claim pass core with the three transport faces injected, in call
+/// order: tip probe -> mine face -> seal submit (each dial goes through
+/// exactly one of them, once per use).
+fn escrow_claim_pass_with(
+    node_rpc: &str,
+    miner_addr: &[u8; 33],
+    miner_sk: &[u8],
+    miner_pk: &[u8],
+    esc: &EscrowFace,
+    last_claim: &mut Option<Vec<(u64, u64, usize)>>,
+    tip_probe: &mut dyn FnMut(&str) -> Result<u64, String>,
+    mine_face: &mut dyn FnMut(&str, &[u8; 33], u64, u64) -> Result<MinedFace, String>,
+    seal_submit: &mut dyn FnMut(&str, &str) -> Result<(bool, Option<String>), String>,
+) -> usize {
+    let Some(list) = &esc.list else {
+        return 0; // face-less node: no claim (the pending line says unknown)
+    };
+    if list.is_empty() {
+        return 0;
+    }
+    let tip = match tip_probe(node_rpc) {
+        Ok(t) => t,
+        Err(_) => return 0,
+    };
+    // the wallet's partition boundaries: strictly past and inside the
+    // window (an older entry would burn at the next sweep — never claimed;
+    // a not-yet-past entry fails the circularity guard — claimed at the
+    // next accept once the tip advances)
+    let mut claimable: Vec<u64> = list
+        .iter()
+        .filter(|(eh, _)| *eh < tip && tip.saturating_sub(*eh) <= tnet_core::v03::ESCROW_WINDOW)
+        .map(|(eh, _)| *eh)
+        .collect();
+    if claimable.is_empty() {
+        return 0;
+    }
+    claimable.sort_unstable();
+    claimable.dedup();
+    // the chain's sealed wall over the claimable window (the DoubleSeal
+    // guard — the claim never builds without it; a pre-face node answers
+    // None and the pass refuses, exactly like seal_precise)
+    let qf = claimable[0];
+    let ql = claimable[claimable.len() - 1];
+    let (pairs, sealed) = match mine_face(node_rpc, miner_addr, qf, ql) {
+        Ok(v) => v,
+        Err(_) => return 0,
+    };
+    let Some(sealed) = sealed else {
+        return 0; // no seal-state face: refuse (DoubleSeal unknown)
+    };
+    if claimable.iter().any(|h| sealed.contains(h)) {
+        eprintln!(
+            "M8NET auto-claim: node faces disagree (an escrow entry sits inside the sealed wall) — claim pass refused"
+        );
+        return 0;
+    }
+    let groups = group_claim_heights(&claimable, &sealed);
+    let key: Vec<(u64, u64, usize)> = groups
+        .iter()
+        .map(|g| (g[0], g[g.len() - 1], g.len()))
+        .collect();
+    if *last_claim == Some(key.clone()) {
+        return 0; // identical set already pooled this session
+    }
+    let mut attempted = 0usize;
+    for g in &groups {
+        let gfirst = g[0];
+        let glast = g[g.len() - 1];
+        // chain-authoritative hashes for the leaves; a height the mine face
+        // did not answer is skipped this pass (under-claim, safe direction —
+        // the wallet's per-block fallback face is not mirrored here)
+        let mut gpairs: Vec<(u64, String)> = Vec::with_capacity(g.len());
+        for &h in g {
+            match pairs.iter().find(|(ph, _)| *ph == h) {
+                Some((_, hs)) => gpairs.push((h, hs.clone())),
+                None => eprintln!(
+                    "M8NET auto-claim: h={h} has no mine-face hash — skipped this pass"
+                ),
+            }
+        }
+        if gpairs.is_empty() {
+            continue;
+        }
+        let (hexes, actual_last) = match build_seal_hex_range(
+            &gpairs,
+            miner_addr,
+            miner_sk,
+            miner_pk,
+            gfirst,
+            glast,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("M8NET auto-claim: seal build failed over [{gfirst}..={glast}]: {e}");
+                continue;
+            }
+        };
+        for face in &hexes {
+            attempted += 1;
+            match seal_submit(node_rpc, face) {
+                Ok((true, _)) => println!(
+                    "M8NET auto-claim: seal pooled over [{gfirst}..={actual_last}] ({} leaf(ves)) via the {{\"seal\"}} verb",
+                    gpairs.len()
+                ),
+                Ok((false, err)) => eprintln!(
+                    "M8NET auto-claim: seal refused over [{gfirst}..={actual_last}]: {}",
+                    err.unwrap_or_else(|| "no err".to_string())
+                ),
+                Err(e) => eprintln!("M8NET auto-claim: seal submit failed: {e}"),
+            }
+        }
+    }
+    if attempted > 0 {
+        *last_claim = Some(key);
+    }
+    attempted
+}
+
+/// The accept-time auto-claim hook (WARN/CLAIM modes): the claim-by line
+/// (unless auto-sealing covers the entry), the pending line from the acct
+/// probe, and — CLAIM mode — the claim pass. Probe misses degrade to
+/// silence; nothing here can fail the accept bookkeeping it rides on.
+#[allow(clippy::too_many_arguments)]
+fn auto_claim_on_accept(
+    h: u64,
+    mode: u8,
+    mined: &[(u64, String)],
+    seal_trigger: usize,
+    seal_queue: &[(Vec<String>, u64, u64)],
+    node_rpc: &str,
+    miner_addr: &[u8; 33],
+    miner_sk: &[u8],
+    miner_pk: &[u8],
+    last_claim: &mut Option<Vec<(u64, u64, usize)>>,
+) {
+    if mode == 0 {
+        return;
+    }
+    let esc = escrow_face(node_rpc, miner_addr).ok();
+    let plan =
+        auto_claim_accept_plan(h, mode, mined.len(), seal_trigger, seal_queue, esc.as_ref());
+    if let Some(line) = plan.claim_by {
+        println!("{line}");
+    }
+    if let Some(line) = plan.pending {
+        println!("{line}");
+    }
+    if plan.claim {
+        if let Some(esc) = &esc {
+            escrow_claim_pass(node_rpc, miner_addr, miner_sk, miner_pk, esc, last_claim);
+        }
+    }
+}
+
+/// The startup auto-claim pass: a restart may hold unsealed entries from
+/// the previous run and the accept-time hook only fires on the NEXT win,
+/// so the restart case is covered once here (after the seal-memory
+/// rebuild, before the loop). WARN mode prints the pending line; CLAIM
+/// mode also runs the claim pass. Probe misses log once and degrade.
+fn auto_claim_startup(
+    node_rpc: &str,
+    miner_addr: &[u8; 33],
+    miner_sk: &[u8],
+    miner_pk: &[u8],
+    mode: u8,
+    last_claim: &mut Option<Vec<(u64, u64, usize)>>,
+) {
+    if mode == 0 {
+        return;
+    }
+    let esc = match escrow_face(node_rpc, miner_addr) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("M8NET auto-claim: startup escrow probe skipped ({e})");
+            return;
+        }
+    };
+    if let Some(line) = escrow_pending_line(&esc) {
+        println!("{line}");
+    }
+    if mode >= 2 && esc.entries > 0 {
+        escrow_claim_pass(node_rpc, miner_addr, miner_sk, miner_pk, &esc, last_claim);
+    }
+}
+
 /// Record a mined block in the seal workset: one entry per height. An ack
 /// for a height already recorded (a double-hit relay race: two candidates,
 /// one landed) must not duplicate the leaf — the seal count would claim two
@@ -9699,6 +10343,320 @@ mod hitr_gate_tests {
     #[test]
     fn hashless_without_forwarded_is_an_unknown_face_fatal() {
         assert!(hitr_gate("", false, "abcd1234").is_err());
+    }
+}
+
+#[cfg(test)]
+mod auto_claim_tests {
+    // L-01 batch B: the opt-in escrow auto-claim faces. The decision faces
+    // (mode parse, claim-by line, sealing-coverage suppression, accept plan,
+    // acct decode, claim grouping) are pure and pinned exactly; the CLAIM
+    // path is driven end-to-end against a stub node answering the four
+    // faces the pass consumes (tip -> mine -> seal), and the pooled face is
+    // decoded back and checked as the seal the miner intended.
+    use super::{
+        auto_claim_accept_plan, auto_claim_mode_parse, claim_by_height, claim_by_line,
+        escrow_claim_pass_with, escrow_face_decode, group_claim_heights,
+        hit_entry_sealing_covered, AutoClaimPlan, EscrowFace,
+    };
+
+    #[test]
+    fn l01_default_off_when_env_unset_or_zero() {
+        assert_eq!(auto_claim_mode_parse(None), Ok(0));
+        assert_eq!(auto_claim_mode_parse(Some(String::new())), Ok(0));
+        assert_eq!(auto_claim_mode_parse(Some("0".into())), Ok(0));
+        // mode 0 prints nothing, claims nothing, probes nothing: the plan
+        // is the all-silent face for every accept shape
+        let queue = vec![(vec![String::new()], 10u64, 20u64)];
+        let esc = EscrowFace {
+            entries: 7,
+            list: Some(vec![(10, 50)]),
+        };
+        for esc in [None, Some(&esc)] {
+            let plan = auto_claim_accept_plan(30, 0, 3, 16, &queue, esc);
+            assert_eq!(
+                plan,
+                AutoClaimPlan {
+                    claim_by: None,
+                    pending: None,
+                    claim: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn l01_junk_mode_fails_loud_typed() {
+        assert!(auto_claim_mode_parse(Some("3".into())).is_err());
+        assert!(auto_claim_mode_parse(Some("banana".into())).is_err());
+        assert!(auto_claim_mode_parse(Some("-1".into())).is_err());
+    }
+
+    #[test]
+    fn l01_claim_by_line_fires_with_the_exact_height() {
+        // the documented face: credited at h -> expires at h + ESCROW_WINDOW
+        assert_eq!(
+            claim_by_line(1000),
+            "M8NET claim-by: this block's escrow entry expires at block height 1064 (ESCROW_WINDOW=64); run vidi-wallet claim if TN_SEAL_TRIGGER hasn't sealed it yet"
+        );
+        assert_eq!(claim_by_height(0), 64);
+        assert_eq!(claim_by_height(u64::MAX), u64::MAX, "saturating, never panics");
+    }
+
+    #[test]
+    fn l01_claim_by_suppressed_when_auto_sealing_covers_the_entry() {
+        // queue empty + workset at the trigger: the trigger block fires in
+        // this same loop pass and seals the whole workset
+        assert!(hit_entry_sealing_covered(30, 1, 16, 16, &[]));
+        assert!(!hit_entry_sealing_covered(30, 1, 15, 16, &[]));
+        // an in-flight queued seal covers exactly its own range: inside is
+        // covered, above it (the fresh entry) is NOT — the trigger cannot
+        // fire while the queue holds, so the entry may burn unclaimed and
+        // the warning must say so
+        let queue = vec![(Vec::<String>::new(), 10u64, 20u64)];
+        assert!(hit_entry_sealing_covered(15, 1, 3, 16, &queue));
+        assert!(!hit_entry_sealing_covered(25, 1, 40, 16, &queue));
+        // CLAIM mode: the trigger is disarmed, nothing but the claim path
+        // covers the entry — never suppressed
+        assert!(!hit_entry_sealing_covered(30, 2, 16, 16, &[]));
+        assert!(!hit_entry_sealing_covered(15, 2, 3, 16, &queue));
+    }
+
+    #[test]
+    fn l01_warn_mode_plan_prints_claim_by_and_pending_lines() {
+        let esc = EscrowFace {
+            entries: 3,
+            list: Some(vec![(900, 50), (1000, 50), (1005, 50)]),
+        };
+        let plan = auto_claim_accept_plan(1005, 1, 2, 16, &[], Some(&esc));
+        assert_eq!(
+            plan.claim_by.as_deref(),
+            Some(
+                "M8NET claim-by: this block's escrow entry expires at block height 1069 (ESCROW_WINDOW=64); run vidi-wallet claim if TN_SEAL_TRIGGER hasn't sealed it yet"
+            )
+        );
+        // the pending line counts the chain's outstanding entries and the
+        // deadline is the OLDEST entry's burn height
+        assert_eq!(
+            plan.pending.as_deref(),
+            Some("M8NET AUTO_CLAIM: 3 escrow entries pending; claim-by block 964; run vidi-wallet claim to seal")
+        );
+        assert!(!plan.claim);
+        // trigger-met workset: the claim-by line is suppressed, the pending
+        // line still tells the chain truth
+        let plan = auto_claim_accept_plan(1005, 1, 16, 16, &[], Some(&esc));
+        assert_eq!(plan.claim_by, None);
+        assert!(plan.pending.is_some());
+    }
+
+    #[test]
+    fn l01_claim_mode_plan_submits_and_suppresses_nothing() {
+        let esc = EscrowFace {
+            entries: 2,
+            list: Some(vec![(900, 50), (1005, 50)]),
+        };
+        let plan = auto_claim_accept_plan(1005, 2, 2, 16, &[], Some(&esc));
+        assert!(plan.claim);
+        assert!(plan.claim_by.is_some());
+        assert!(plan.pending.is_some());
+        // nothing pending: no pending line, no claim — the claim-by line
+        // still fires (the just-credited entry is visible on the acct face
+        // only after the node's own accounting catches up)
+        let esc0 = EscrowFace {
+            entries: 0,
+            list: Some(vec![]),
+        };
+        let plan = auto_claim_accept_plan(1005, 2, 0, 16, &[], Some(&esc0));
+        assert!(plan.claim_by.is_some());
+        assert_eq!(plan.pending, None);
+        assert!(!plan.claim);
+    }
+
+    #[test]
+    fn l01_pending_line_wording_when_the_node_has_no_escrow_list() {
+        let esc = EscrowFace {
+            entries: 4,
+            list: None,
+        };
+        let plan = auto_claim_accept_plan(100, 1, 0, 16, &[], Some(&esc));
+        assert_eq!(
+            plan.pending.as_deref(),
+            Some("M8NET AUTO_CLAIM: 4 escrow entries pending; claim-by block unknown (node carries no escrow_list face); run vidi-wallet claim to seal")
+        );
+        assert!(!plan.claim);
+    }
+
+    #[test]
+    fn l01_escrow_face_decode_accepts_the_documented_shape_and_refuses_drift() {
+        // entries vs list length disagree -> typed refusal (node bug; the
+        // wallet's stance)
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"acct":{"escrow":120,"escrow_entries":3,"escrow_list":[[900,50],[1000,70]]}}"#,
+        )
+        .unwrap();
+        assert!(escrow_face_decode(&v).is_err());
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"acct":{"escrow":120,"escrow_entries":2,"escrow_list":[[900,50],[1000,70]]}}"#,
+        )
+        .unwrap();
+        let esc = escrow_face_decode(&v).expect("documented shape decodes");
+        assert_eq!(esc.entries, 2);
+        assert_eq!(esc.list, Some(vec![(900, 50), (1000, 70)]));
+        // aggregate sum disagreement -> typed refusal
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"acct":{"escrow":999,"escrow_entries":2,"escrow_list":[[900,50],[1000,70]]}}"#,
+        )
+        .unwrap();
+        assert!(escrow_face_decode(&v).is_err());
+        // a node without the projection answers err -> typed refusal
+        let v: serde_json::Value = serde_json::from_str(r#"{"err":"unknown rpc"}"#).unwrap();
+        assert!(escrow_face_decode(&v).is_err());
+        // junk list shape -> typed refusal
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"acct":{"escrow":50,"escrow_entries":1,"escrow_list":[[900]]}}"#,
+        )
+        .unwrap();
+        assert!(escrow_face_decode(&v).is_err());
+    }
+
+    #[test]
+    fn l01_group_claim_heights_splits_at_the_count_span_and_wall_caps() {
+        // count cap: 33 contiguous claimable heights -> 32 + 1
+        let hs: Vec<u64> = (900..933).collect();
+        let g = group_claim_heights(&hs, &[]);
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0].len(), 32);
+        assert_eq!(g[1], vec![932]);
+        // span cap: span 64 fits one group, span 65 splits
+        assert_eq!(group_claim_heights(&[900, 963], &[]).len(), 1);
+        assert_eq!(group_claim_heights(&[900, 964], &[]).len(), 2);
+        // wall: a sealed height strictly inside the span closes the group
+        // before it (overlap gate)
+        let g = group_claim_heights(&[900, 901, 903, 904], &[902]);
+        assert_eq!(g, vec![vec![900, 901], vec![903, 904]]);
+        // sealed heights outside all spans change nothing
+        let g = group_claim_heights(&[900, 901], &[899, 905]);
+        assert_eq!(g, vec![vec![900, 901]]);
+    }
+
+    /// Scripted transport faces for one claim pass (the A3 liveness
+    /// injection precedent): tip answers, mine answers and the captured
+    /// seal-submit calls, consumed in call order.
+    struct ScriptedFaces {
+        tips: Vec<Result<u64, String>>,
+        mines: Vec<Result<(Vec<(u64, String)>, Option<Vec<u64>>), String>>,
+        submitted: Vec<String>,
+    }
+
+    impl ScriptedFaces {
+        fn run(
+            &mut self,
+            miner_addr: &[u8; 33],
+            sk: &[u8],
+            pk: &[u8],
+            esc: &EscrowFace,
+            last_claim: &mut Option<Vec<(u64, u64, usize)>>,
+        ) -> usize {
+            // disjoint borrows: each closure owns one script list
+            let tips = &mut self.tips;
+            let mines = &mut self.mines;
+            let submitted = &mut self.submitted;
+            escrow_claim_pass_with(
+                "stub-not-dialed",
+                miner_addr,
+                sk,
+                pk,
+                esc,
+                last_claim,
+                &mut |_: &str| tips.remove(0),
+                &mut |_: &str, _: &[u8; 33], _: u64, _: u64| mines.remove(0),
+                &mut |_: &str, face: &str| {
+                    submitted.push(face.to_string());
+                    Ok((true, None))
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn l01_claim_pass_builds_a_wall_guarded_seal_end_to_end() {
+        // deterministic TEST key (fixed seed, no real key material — the
+        // spawn-pin fixture discipline)
+        let seed = [0x5Au8; 32];
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&seed);
+        let miner_addr = tnet_core::v03::addr_bytes_of_pk(&pk);
+        // the chain face: one own-mined unsealed block at h=900, tip 905 —
+        // the entry is strictly past, inside the window, and the wall is
+        // empty, so the pass builds and submits one 1-leaf seal
+        let block_hash = "ab".repeat(32);
+        let mut fx = ScriptedFaces {
+            tips: vec![Ok(905)],
+            mines: vec![Ok((vec![(900, block_hash.clone())], Some(vec![])))],
+            submitted: Vec::new(),
+        };
+        let esc = EscrowFace {
+            entries: 1,
+            list: Some(vec![(900, 50)]),
+        };
+        let mut last_claim = None;
+        let submitted = fx.run(&miner_addr, &sk, &pk, &esc, &mut last_claim);
+        assert_eq!(submitted, 1, "one seal submitted");
+        assert_eq!(last_claim, Some(vec![(900u64, 900u64, 1usize)]));
+        assert_eq!(fx.submitted.len(), 1, "tip and mine were probed, then one submit");
+        // the submitted face decodes back as the intended seal: our key,
+        // one leaf over exactly [900..=900]
+        let face_hex = &fx.submitted[0];
+        let wire = (0..face_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&face_hex[i..i + 2], 16).expect("seal hex byte"))
+            .collect::<Vec<u8>>();
+        let seal = tnet_core::v03::decode_seal_v03(&wire).expect("seal face decodes");
+        assert_eq!(seal.miner, miner_addr, "seal binds the miner address");
+        assert_eq!((seal.first_height, seal.last_height, seal.count), (900, 900, 1));
+        assert!(seal.carries_pk && seal.pk.as_deref() == Some(pk.as_slice()));
+        assert_eq!(seal.sig.len(), 4627, "the ML-DSA-87 signature rode along");
+    }
+
+    #[test]
+    fn l01_claim_pass_degrades_on_a_sealed_wall_and_dedups_the_session() {
+        let seed = [0xA7u8; 32];
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&seed);
+        let miner_addr = tnet_core::v03::addr_bytes_of_pk(&pk);
+        let block_hash = "cd".repeat(32);
+        let esc = EscrowFace {
+            entries: 1,
+            list: Some(vec![(900, 50)]),
+        };
+        // the wall covers h=900 already: the pass refuses (the escrow entry
+        // inside the sealed wall is node-face corruption) and submits nothing
+        let mut fx = ScriptedFaces {
+            tips: vec![Ok(905)],
+            mines: vec![Ok((vec![(900, block_hash.clone())], Some(vec![900])))],
+            submitted: Vec::new(),
+        };
+        let mut last_claim = None;
+        let submitted = fx.run(&miner_addr, &sk, &pk, &esc, &mut last_claim);
+        assert_eq!(submitted, 0, "walled pass submits nothing");
+        assert_eq!(last_claim, None);
+        assert!(fx.submitted.is_empty());
+
+        // a clean pass followed by an identical face set: the second pass
+        // skips the submit (the identical seal is already pooled) — the
+        // session dedup key fires after the mine face
+        let mut fx = ScriptedFaces {
+            tips: vec![Ok(905), Ok(905)],
+            mines: vec![
+                Ok((vec![(900, block_hash.clone())], Some(vec![]))),
+                Ok((vec![(900, block_hash.clone())], Some(vec![]))),
+            ],
+            submitted: Vec::new(),
+        };
+        let mut last_claim = None;
+        let submitted = fx.run(&miner_addr, &sk, &pk, &esc, &mut last_claim);
+        assert_eq!(submitted, 1);
+        let submitted = fx.run(&miner_addr, &sk, &pk, &esc, &mut last_claim);
+        assert_eq!(submitted, 0, "identical face set is skipped, not re-submitted");
+        assert_eq!(fx.submitted.len(), 1, "pass 1 submits, pass 2 touches nothing");
     }
 }
 
