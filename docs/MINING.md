@@ -23,10 +23,10 @@ of hidden.
   run `sha256sum -c SHA256SUMS.volumes.txt` and every volume must report
   OK. The on-chain anchor for the `SHA256SUMS` digest ships with the
   launch announcement. Do not trust a pack from anywhere else.
-- **Release v0.3.2 of this miner is published** with a Windows MSI
-  (`vidi-mine-0.3.2-x64.msi`), a Debian package
-  (`vidi-mine_0.3.2-1_amd64.deb`), `mine-SHA256SUMS.txt` and a detached GPG
-  signature (`mine-SHA256SUMS.txt.sig`). The live mining page at
+- **Releases of this miner are published on the GitHub releases page** with
+  a Windows MSI (`vidi-mine-<version>-x64.msi`), a Debian package
+  (`vidi-mine_<version>-1_amd64.deb`), `SHA256SUMS.txt` and a detached GPG
+  signature (`SHA256SUMS.txt.asc`). The live mining page at
   [vidichain.com/mine](https://vidichain.com/mine) carries the current
   downloads, checksums and release signing key fingerprint.
 
@@ -59,18 +59,26 @@ backend is the reference implementation and has no streaming — it is the
 
 ### 2.1 Option A — the release package (recommended)
 
-Download the package, `mine-SHA256SUMS.txt` and `mine-SHA256SUMS.txt.sig`
-from the release page, then verify before installing:
+Download the package, `SHA256SUMS.txt` and `SHA256SUMS.txt.asc` from the
+latest release, then verify before installing. The `latest/download`
+permalink always points at the current release, so no version number can go
+stale in a link:
 
 ```sh
-sha256sum -c mine-SHA256SUMS.txt        # every file must report OK
-gpg --verify mine-SHA256SUMS.txt.sig mine-SHA256SUMS.txt
+BASE=https://github.com/vidichain/vidi-mine/releases/latest/download
+curl -LO "$BASE/SHA256SUMS.txt"
+curl -LO "$BASE/SHA256SUMS.txt.asc"
+
+sha256sum -c SHA256SUMS.txt             # every file must report OK
+gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt
 ```
 
-- **Windows:** run the MSI (`vidi-mine-0.3.2-x64.msi`). It installs
+- **Windows:** download the MSI from the same permalink
+  (`vidi-mine-<version>-x64.msi`). It installs
   per-machine (administrator approval prompt) to
   `C:\Program Files\vidi-mine\mine_8b_net.exe`.
-- **Linux:** `sudo dpkg -i vidi-mine_0.3.2-1_amd64.deb`, then
+- **Linux:** `curl -LO "$BASE/vidi-mine_<version>-1_amd64.deb"`, then
+  `sudo dpkg -i vidi-mine_<version>-1_amd64.deb`, then
   `mine_8b_net` is on `PATH`. The package declares its floor
   (`libc6 >= 2.34`, `libvulkan1`) and the package manager refuses older
   distributions instead of letting them crash later. The CUDA driver API is
@@ -102,7 +110,7 @@ freshness test turns red when the artifact drifts from the generator.
 ### 2.3 Verify you got what was signed
 
 A release you cannot check is a release you should not run. The verification
-above is the whole point of the `mine-SHA256SUMS.txt.sig` asset: `sha256sum -c`
+above is the whole point of the `SHA256SUMS.txt.asc` asset: `sha256sum -c`
 proves transport integrity, `gpg --verify` proves the list is the one that
 was released. The release signing key's public half ships in this
 repository at [`docs/release-key.asc`](release-key.asc) (ed25519,
