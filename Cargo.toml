@@ -4,6 +4,16 @@ members = ["crates/vidi-mine"]
 
 [profile.release]
 opt-level = 3
+# Compiler-level integer-overflow safety net over the hand-written checked
+# arithmetic in the consensus path (audit 2026-12-24 R1): a silent wrap in
+# release must stay impossible, any overflow panics fail-closed instead.
+overflow-checks = true
+# Compute-hot repos (audit 2026-12-24 G1): fat LTO and one codegen unit buy
+# cross-crate inlining on the GEMM/hot-loop faces. Integer semantics are
+# untouched (no fast-math, no float shortcuts); the replay gate must stay
+# bit-exact.
+lto = "fat"
+codegen-units = 1
 
 # vidi-mine — GPU miner for the VIDI testnet (application repo: "mine VIDI
 # with real inference"). The shipped miner binary is a generated artifact
