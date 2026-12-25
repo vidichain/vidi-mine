@@ -13,7 +13,13 @@
 //! TN_PACK_DIR / TN_U4DIR / TN_NODE_RPC / TN_MINER_RPC / TN_MINER_ID / TN_KEY /
 //! TN_STOP_FILE. The node-RPC dial face is TLS-capable: TN_NODE_TLS=1 +
 //! TN_NODE_PIN (comma-separated cert fingerprints) dial the node through the
-//! node's own transport module (path-included before main); unset = plaintext.]
+//! node's own transport module (path-included before main); unset = plaintext.
+//! TN_POOL_ADDR opts into pool mode; TN_PACK_MIRROR / TN_RELEASE_API override
+//! the pack mirror and the release-check API (sane defaults shipped).
+//! Subcommands: `init [--download] [--download-volumes]` and `--doctor` —
+//! the fresh-machine readiness face (env/pack/u4/RPC/pin checks, pack
+//! mirror fetch/verify, release currency; see crates/vidi-mine/src/doctor.rs
+//! and docs/MINING.md).]
 // The frozen judge-loop base predates the manual_is_multiple_of lint and is
 // copied verbatim from kernels (mine_8b.rs); its two `% N == 0` spellings
 // live in kernels-owned code this repo must not hand-edit, so the lint is
@@ -1479,6 +1485,13 @@ fn consume(p: &[i64], idx: &[usize], draw: u64, q: i32) -> usize {
 #[path = "../../../../../vidi-node/crates/tnet-node/src/transport_tls.rs"]
 mod tls;
 
+// Doctor/init readiness face (batch C+D+I): the fresh-machine checks,
+// the pack-mirror download/verify and the release-currency hint live in
+// the maintained module — the artifact carries only the include and the
+// two dispatch call sites (argument parse + startup hint).
+#[path = "../doctor.rs"]
+mod doctor;
+
 fn main() {
     // --print-pk ops face — load TN_KEY, print the ML-DSA-87 public
     // key hex + address, exit 0. Runs BEFORE any pack/model initialization
@@ -1519,6 +1532,37 @@ fn main() {
         let mut picked: Option<Backend> = None;
         while let Some(a) = it.next() {
             match a.as_str() {
+                // doctor/init readiness face (batch C+D+I): the six env
+                // faces + pack/u4/RPC/pin checks, judged in milliseconds —
+                // before any pack/model/GPU init. Exit codes are the
+                // shipped table (0 green, 1 any FAIL, 2 usage); no new
+                // codes. `init` writes miner.env and (with --download /
+                // --download-volumes) pulls the checksum faces / the pack
+                // volumes from the mirror; `--doctor` only reports.
+                "init" | "--doctor" => {
+                    let mut download = false;
+                    let mut volumes = false;
+                    if a == "init" {
+                        for f in it.by_ref() {
+                            match f.as_str() {
+                                "--download" => download = true,
+                                "--download-volumes" => volumes = true,
+                                other => {
+                                    eprintln!(
+                                        "M8NET FATAL: init expects --download|--download-volumes, got {other:?}"
+                                    );
+                                    std::process::exit(2);
+                                }
+                            }
+                        }
+                    }
+                    let mode = if a == "--doctor" {
+                        doctor::Mode::Doctor
+                    } else {
+                        doctor::Mode::Init { download, volumes }
+                    };
+                    std::process::exit(doctor::run(mode));
+                }
                 "--backend" => {
                     let v = it.next().unwrap_or_default();
                     picked = Some(match v.as_str() {
@@ -1532,7 +1576,9 @@ fn main() {
                     });
                 }
                 x => {
-                    eprintln!("M8NET FATAL: unknown argument {x} (supported: --backend wgsl|cuda|auto)");
+                    eprintln!(
+                        "M8NET FATAL: unknown argument {x} (supported: init, --doctor, --backend wgsl|cuda|auto)"
+                    );
                     std::process::exit(2);
                 }
             }
@@ -1552,6 +1598,12 @@ fn main() {
         }
         picked
     };
+    // Batch I release-currency hint: a best-effort background check that
+    // prints one stderr line when a newer release exists and degrades
+    // SILENTLY on any failure. Spawned only on the mining path (the
+    // init/--doctor faces above exit before this line); never joined, so
+    // startup never waits on the network.
+    doctor::spawn_release_hint();
     let dir = PathBuf::from(std::env::var("TN_PACK_DIR")
         .unwrap_or_else(|_| format!("{}/../../../vidi-kernels/vectors/p0-8b", env!("CARGO_MANIFEST_DIR"))));
     let man: serde_json::Value =

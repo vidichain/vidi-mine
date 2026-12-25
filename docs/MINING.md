@@ -134,6 +134,44 @@ An explicit `--backend cuda` destroys the WGSL buffer stack at startup
 alive as the fallback. On a tight card, `auto` can hold both stacks — use
 explicit `cuda` once you know the card is CUDA-capable.
 
+## 2.5 Configure and check: `init` and `--doctor`
+
+One command does the configuration and one command proves it:
+
+```sh
+mine_8b_net init --download        # fetch the pack checksum faces + manifest
+                                   # from the mirror, verify what is on disk,
+                                   # write ./miner.env with the resolved values
+mine_8b_net --doctor               # check-only report: no writes, no downloads
+```
+
+Both print the same per-face report (pack dir, pack verify, u4 fixtures,
+node rpc, pin pairing, pool, key, release currency) and reuse the shipped
+exit-code table: `0` every face green, `1` any FAIL row (a corrupt pack,
+an unreachable node, a refused TLS face), `2` bad usage — no new codes.
+
+- `init --download` fetches `SHA256SUMS` and `manifest.json` from the pack
+  mirror ([vidilab.vidichain.com/packs/](https://vidilab.vidichain.com/packs/,
+  override with `TN_PACK_MIRROR` for a private mirror) and verifies every
+  file already on disk against them. Print the `SHA256SUMS` digest it
+  reports and compare it with the on-chain anchor in the launch
+  announcement before trusting a pack — the doctor quotes the digest, the
+  anchor is the trust.
+- `init --download --download-volumes` additionally downloads every file
+  the `SHA256SUMS` lists that is missing on disk (resumable; tens of
+  gigabytes — explicit intent). Every downloaded file is digest-checked
+  and a mismatch deletes the partial and fails closed.
+- `miner.env` is written into the working directory with the resolved six
+  values; source it once (`export $(grep -v '^#' miner.env | xargs)` in
+  bash, or set them per line in PowerShell) and the miner is configured.
+- The release row (and a one-line startup note) consults the GitHub
+  releases API read-only; offline or rate-limited it degrades to an
+  informational line and never blocks or fails anything. Override with
+  `TN_RELEASE_API` (tests and mirrors).
+- A fresh machine with an empty pack directory reports the missing
+  volumes as PENDING (a warning, not a failure) — the configuration is
+  complete, the volume pull is an explicit data operation.
+
 ## 3. Fetch and verify the weight pack
 
 Weights are never committed to git. They ship as a `vidi-models` dist:
@@ -165,6 +203,7 @@ Then point the miner at both directories:
 |---|---|---|
 | `TN_PACK_DIR` | int8 weight pack | `manifest.json`, `expected/` |
 | `TN_U4DIR` | mining fixtures | `fixtures.json` |
+
 
 The fixtures directory ships as its own small artifact — `fixtures.json`
 and `prompts.bin` with their own `SHA256SUMS` — published alongside the

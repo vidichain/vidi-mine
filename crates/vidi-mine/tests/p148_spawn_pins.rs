@@ -133,7 +133,7 @@ fn p148_unknown_argument_judged_before_the_pack_read() {
     assert!(out.is_empty());
     assert_eq!(
         err,
-        "M8NET FATAL: unknown argument --bogus (supported: --backend wgsl|cuda|auto)\n",
+        "M8NET FATAL: unknown argument --bogus (supported: init, --doctor, --backend wgsl|cuda|auto)\n",
         "the refusal names the argument and the supported set verbatim"
     );
     assert!(
